@@ -3,7 +3,7 @@
 A tabbed web browser for Windows written in Rust. Pages are drawn by WebView2 (the engine inside Microsoft Edge),
 so real sites work. The tabs, address bar and buttons are the browser's own.
 
-**Download:** [OxideBrowserSetup.exe](https://github.com/maddreer/oxide-browser/raw/main/download/OxideBrowserSetup.exe) (Windows 10/11, 64-bit).
+**Download:** get `OxideBrowserSetup.exe` from the [latest release](https://github.com/maddreer/oxide-browser/releases/latest) (Windows 10/11, 64-bit).
 It installs for your user only (no admin needed) and adds Start menu and desktop shortcuts. Windows may warn about an
 unknown publisher because the installer isn't code-signed.
 
