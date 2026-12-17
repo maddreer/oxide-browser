@@ -20,6 +20,9 @@ unknown publisher because the installer isn't code-signed.
 ## Features
 
 - Tabs (Ctrl+T new, Ctrl+W close, Ctrl+Tab / Ctrl+Shift+Tab switch, middle-click a tab to close it)
+- **Windows and tab dragging**: drag a tab along the strip to reorder it, drag it off the strip to open it in its own
+  window, or drop it on another Oxide window's tabs to move it there. The page moves without reloading (videos keep
+  playing). Ctrl+N opens a new window.
 - Address bar that also searches (Ctrl+L), back / forward / reload / home, F12 developer tools
 - Bookmarks (★ or Ctrl+D) and history, with pages at `oxide://bookmarks` and `oxide://history`
 - **Built-in ad blocker** using Brave's `adblock` engine with EasyList, EasyPrivacy, Peter Lowe's list and the uBlock filters.
@@ -68,7 +71,7 @@ adds Start menu and desktop shortcuts and registers Oxide with Windows so you ca
 
 ## Everyday shortcuts
 
-Ctrl+T new tab · Ctrl+Shift+N private tab · Ctrl+W close · Ctrl+Shift+T reopen closed tab · Ctrl+Tab / Ctrl+1–9 switch tabs ·
+Ctrl+T new tab · Ctrl+N new window · Ctrl+Shift+N private tab · Ctrl+W close · Ctrl+Shift+T reopen closed tab · Ctrl+Tab / Ctrl+1–9 switch tabs ·
 Ctrl+L address bar · Ctrl+F find · Ctrl+D bookmark · Ctrl+Shift+B bookmarks bar · Ctrl+H history · Ctrl+J downloads ·
 Ctrl+plus / minus / 0 zoom · F11 fullscreen · F12 developer tools · Ctrl+P print · Shift+Esc task manager
 

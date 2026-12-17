@@ -13,7 +13,8 @@
     if (cs && k === 'n') return 'private';
     if (cs && k === 'b') return 'bbar';
     if (cs && k === 'delete') return 'clear';
-    if (c && !e.shiftKey && (k === 't' || k === 'n')) return 'newtab';
+    if (c && !e.shiftKey && k === 't') return 'newtab';
+    if (c && !e.shiftKey && k === 'n') return 'newwindow';
     if (c && (k === 'w' || k === 'f4')) return 'close';
     if (c && k === 'l' || k === 'f6' || (e.altKey && k === 'd')) return 'focus';
     if (c && k === 'tab') return e.shiftKey ? 'prev' : 'next';

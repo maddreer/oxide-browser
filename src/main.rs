@@ -77,8 +77,8 @@ fn youtube_flag_js(off: bool) -> String {
 }
 
 enum UserEvent {
-    /// A message from the toolbar (tabs, address bar, buttons).
-    Toolbar(String),
+    /// A message from a window's toolbar (tabs, address bar, buttons).
+    Toolbar(tao::window::WindowId, String),
     /// A message from a web page in a tab. `source` is the page that sent it.
     Page { tab: u32, source: String, body: String },
     Title(u32, String),
@@ -103,6 +103,10 @@ enum UserEvent {
     FindCount(String, u64),
     /// Every 5 seconds: update the memory figure; every 30: check which background tabs should sleep.
     Tick(u64),
+    /// While a tab is being dragged between windows: the mouse position (physical pixels), polled by Oxide.
+    TearMove(i32, i32),
+    /// The mouse button came up: the drag is over.
+    TearEnd(i32, i32),
 }
 
 /// State that the built-in pages need. Shared with the custom-protocol handler, so it must be thread-safe.
@@ -185,6 +189,140 @@ struct App {
     /// A page is fullscreen (video) / F11 fullscreen.
     page_fullscreen: bool,
     f11: bool,
+    /// Oxide's other windows. The fields above (window, toolbar, tabs…) belong to the window being worked on;
+    /// `make_current_*` swaps another window's state in.
+    others: Vec<WinState>,
+    /// The window the user is using; it is made current again after every event.
+    focused: tao::window::WindowId,
+    /// A new window to open once the event loop can (a torn-off tab, or Ctrl+N).
+    pending_window: Option<PendingWindow>,
+    /// A tab being dragged out of / between windows.
+    tear: Option<Tear>,
+    /// A hidden, ready-made window, so a tab pulled off the strip gets a window instantly (made when a tab drag starts).
+    spare: Option<WinState>,
+    want_spare: bool,
+}
+
+/// A tab dragged off its tab strip. While the mouse button is down it's either in its own window that follows
+/// the mouse (`floating`), or docked in some window's tab strip, moving along it (`docked`).
+struct Tear {
+    tab: u32,
+    /// Where the mouse holds the tab, from the window's top-left corner (physical pixels).
+    grab: (i32, i32),
+    floating: Option<tao::window::WindowId>,
+    docked: Option<tao::window::WindowId>,
+    /// A window for it is being created.
+    opening: bool,
+}
+
+/// One browser window's own state (see `App::others`).
+struct WinState {
+    window: Window,
+    toolbar: WebView,
+    tabs: Vec<Tab>,
+    active: usize,
+    find_open: bool,
+    suggest_rows: usize,
+    page_fullscreen: bool,
+    f11: bool,
+}
+
+struct PendingWindow {
+    /// Tab to move into the new window (None: a new window with a new tab).
+    tab: Option<u32>,
+    /// Where to put the window (screen position, physical pixels).
+    at: Option<(i32, i32)>,
+    /// The mouse button is still down: the new window follows the mouse until it's let go.
+    drag: bool,
+}
+
+/// Is the left mouse button held down right now?
+fn left_button_down() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+        (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// The mouse position on the screen (physical pixels).
+fn cursor_position() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    unsafe {
+        let mut p = windows::Win32::Foundation::POINT::default();
+        windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p).ok()?;
+        Some((p.x, p.y))
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+/// Creates a browser window (no title bar: the tab strip is the title bar).
+fn build_window(
+    target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+    at: Option<(i32, i32)>,
+    size: Option<tao::dpi::PhysicalSize<u32>>,
+    focused: bool,
+) -> Window {
+    let builder = WindowBuilder::new().with_decorations(false).with_focused(focused);
+    #[cfg(windows)]
+    let builder = {
+        use tao::platform::windows::WindowBuilderExtWindows;
+        builder.with_undecorated_shadow(true)
+    };
+    let builder = builder
+        .with_title(APP_NAME)
+        .with_min_inner_size(tao::dpi::LogicalSize::new(520.0, 320.0));
+    let builder = match size {
+        Some(sz) => builder.with_inner_size(sz),
+        None => builder.with_inner_size(tao::dpi::LogicalSize::new(1280.0, 820.0)),
+    };
+    let builder = match at {
+        Some((x, y)) => builder.with_position(tao::dpi::PhysicalPosition::new(x, y)),
+        None => builder,
+    };
+    let window = builder.build(target).expect("could not create the window");
+    if let Ok(icon) = tao::window::Icon::from_rgba(ICON_RGBA.to_vec(), 64, 64) {
+        window.set_window_icon(Some(icon));
+    }
+    window
+}
+
+/// Creates a window's tab strip and toolbar.
+fn build_toolbar(
+    context: &mut WebContext,
+    window: &Window,
+    shared: &Arc<Shared>,
+    proxy: &EventLoopProxy<UserEvent>,
+) -> wry::Result<WebView> {
+    let p = proxy.clone();
+    let wid = window.id();
+    let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+    let skip_protocol = cfg!(target_os = "linux") && context.is_custom_protocol_registered("oxide");
+    let builder = WebViewBuilder::new_with_web_context(context)
+        .with_url(format!("{INTERNAL_PREFIX}toolbar"))
+        .with_bounds(Rect {
+            position: LogicalPosition::new(0.0, 0.0).into(),
+            size: LogicalSize::new(size.width, TOOLBAR_HEIGHT).into(),
+        })
+        .with_background_color((27, 28, 33, 255))
+        .with_ipc_handler(move |request: Request<String>| {
+            let _ = p.send_event(UserEvent::Toolbar(wid, request.body().clone()));
+        });
+    // Theme images for the tab strip and toolbar come from http://oxide.localhost/theme-image/.
+    let builder = if skip_protocol {
+        builder
+    } else {
+        let shared = shared.clone();
+        builder.with_custom_protocol("oxide".into(), move |_id, request| serve_internal(&shared, request))
+    };
+    #[cfg(windows)]
+    let builder = builder
+        .with_browser_extensions_enabled(true)
+        .with_additional_browser_args(shared.started_args.clone());
+    builder.build_as_child(window)
 }
 
 fn data_dir() -> PathBuf {
@@ -364,6 +502,453 @@ impl App {
         if let Some(tab) = self.tabs.get(self.active) {
             let _ = tab.webview.set_bounds(self.content_rect());
         }
+    }
+
+    // ---- Windows -------------------------------------------------------------------------------
+
+    /// Swaps the current window's state with `others[k]`, making that window current.
+    fn swap_with(&mut self, k: usize) {
+        let w = &mut self.others[k];
+        std::mem::swap(&mut self.window, &mut w.window);
+        std::mem::swap(&mut self.toolbar, &mut w.toolbar);
+        std::mem::swap(&mut self.tabs, &mut w.tabs);
+        std::mem::swap(&mut self.active, &mut w.active);
+        std::mem::swap(&mut self.find_open, &mut w.find_open);
+        std::mem::swap(&mut self.suggest_rows, &mut w.suggest_rows);
+        std::mem::swap(&mut self.page_fullscreen, &mut w.page_fullscreen);
+        std::mem::swap(&mut self.f11, &mut w.f11);
+    }
+
+    /// Makes the window with this id current. False if there is no such window.
+    fn make_current_window(&mut self, wid: tao::window::WindowId) -> bool {
+        if self.window.id() == wid {
+            return true;
+        }
+        match self.others.iter().position(|w| w.window.id() == wid) {
+            Some(k) => {
+                self.swap_with(k);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Makes the window holding this tab current. False if no window has it.
+    fn make_current_for_tab(&mut self, tab: u32) -> bool {
+        if self.tab_index(tab).is_some() {
+            return true;
+        }
+        match self.others.iter().position(|w| w.tabs.iter().any(|t| t.id == tab)) {
+            Some(k) => {
+                self.swap_with(k);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Runs `f` with each window current in turn, then makes the starting window current again.
+    fn for_all_windows(&mut self, f: impl Fn(&mut App)) {
+        f(self);
+        for k in 0..self.others.len() {
+            self.swap_with(k);
+            f(self);
+            self.swap_with(k);
+        }
+    }
+
+    /// The window whose tab strip is under this screen point (physical pixels), other than the current one.
+    fn window_strip_at(&self, x: i32, y: i32) -> Option<tao::window::WindowId> {
+        self.others.iter().find_map(|w| {
+            let pos = w.window.inner_position().ok()?;
+            let size = w.window.inner_size();
+            let strip = (44.0 * w.window.scale_factor()) as i32;
+            let inside = x >= pos.x && x < pos.x + size.width as i32 && y >= pos.y - 8 && y < pos.y + strip;
+            (inside && !w.window.is_minimized()).then(|| w.window.id())
+        })
+    }
+
+    /// Takes a tab out of the current window (its page keeps running) and shows the next tab there.
+    fn detach_tab(&mut self, id: u32) -> Option<Tab> {
+        let index = self.tab_index(id)?;
+        let tab = self.tabs.remove(index);
+        let _ = tab.webview.set_visible(false);
+        if !self.tabs.is_empty() {
+            let next = if index < self.active || self.active >= self.tabs.len() { self.active.saturating_sub(1) } else { self.active };
+            self.active = next.min(self.tabs.len() - 1);
+            self.activate(self.active);
+        }
+        Some(tab)
+    }
+
+    /// Puts a tab (taken from another window) into the current window and shows it.
+    fn attach_tab(&mut self, tab: Tab) {
+        let at = self.tabs.len();
+        self.attach_tab_at(tab, at);
+    }
+
+    fn attach_tab_at(&mut self, tab: Tab, index: usize) {
+        #[cfg(windows)]
+        {
+            use tao::platform::windows::WindowExtWindows;
+            use wry::WebViewExtWindows;
+            let _ = tab.webview.reparent(self.window.hwnd());
+        }
+        let index = index.min(self.tabs.len());
+        self.tabs.insert(index, tab);
+        self.active = index;
+        self.activate(index);
+    }
+
+    /// A tab was dragged off the tab strip and let go at (x, y) on the screen.
+    fn tear_off(&mut self, id: u32, x: i32, y: i32) {
+        // Dropped on another window's tab strip: move it there.
+        if let Some(target) = self.window_strip_at(x, y) {
+            if let Some(tab) = self.detach_tab(id) {
+                let source_empty = self.tabs.is_empty();
+                let source = self.window.id();
+                self.make_current_window(target);
+                self.attach_tab(tab);
+                self.window.set_focus();
+                self.focused = target;
+                if source_empty {
+                    self.close_window(source);
+                    self.make_current_window(target);
+                    self.focused = target;
+                    self.window.set_focus();
+                }
+                self.save_session();
+            }
+            return;
+        }
+        if self.tabs.len() == 1 {
+            // Its only tab: just move the window there, like Chrome.
+            let scale = self.window.scale_factor();
+            self.window.set_outer_position(tao::dpi::PhysicalPosition::new(x - (120.0 * scale) as i32, y - (18.0 * scale) as i32));
+            return;
+        }
+        let scale = self.window.scale_factor();
+        self.pending_window = Some(PendingWindow {
+            tab: Some(id),
+            at: Some((x - (120.0 * scale) as i32, y - (18.0 * scale) as i32)),
+            drag: false,
+        });
+    }
+
+    /// Opens the window asked for in `pending_window` (needs the event loop, so it runs after the event).
+    fn open_pending_window(&mut self, target: &tao::event_loop::EventLoopWindowTarget<UserEvent>) {
+        let Some(pending) = self.pending_window.take() else { return };
+        let moved = match pending.tab {
+            Some(id) => {
+                if !self.make_current_for_tab(id) {
+                    return;
+                }
+                let Some(tab) = self.detach_tab(id) else { return };
+                Some(tab)
+            }
+            None => None,
+        };
+        // Same size as the window it came from.
+        let size = Some(self.window.inner_size()).filter(|_| !self.window.is_maximized());
+        let window = build_window(target, pending.at, size, !pending.drag);
+        let toolbar = match build_toolbar(&mut self.context, &window, &self.shared, &self.proxy) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("could not open a window: {e}");
+                if let Some(tab) = moved {
+                    self.attach_tab(tab);
+                }
+                return;
+            }
+        };
+        let wid = window.id();
+        self.others.push(WinState {
+            window,
+            toolbar,
+            tabs: Vec::new(),
+            active: 0,
+            find_open: false,
+            suggest_rows: 0,
+            page_fullscreen: false,
+            f11: false,
+        });
+        let k = self.others.len() - 1;
+        self.swap_with(k);
+        match moved {
+            Some(tab) => self.attach_tab(tab),
+            None => self.new_tab(HOME),
+        }
+        self.layout();
+        if pending.drag {
+            // Still being dragged: it follows the mouse (see `tear_move`) and gets focus when it's let go.
+            if let Some(t) = self.tear.as_mut() {
+                t.floating = Some(wid);
+                t.docked = None;
+                t.opening = false;
+            }
+        } else {
+            self.window.set_focus();
+            self.focused = wid;
+        }
+        self.save_session();
+    }
+
+    /// Notes each step of a tab drag in tear.log (in Oxide's data folder), to find out what went wrong if it misbehaves.
+    fn tear_log(&self, msg: &str) {
+        use std::io::Write;
+        let path = self.shared.data_dir.join("tear.log");
+        if msg.starts_with("start") {
+            let _ = fs::write(&path, b"");
+        }
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "{msg}");
+        }
+    }
+
+    /// Builds the hidden spare window (see `spare`).
+    fn make_spare(&mut self, target: &tao::event_loop::EventLoopWindowTarget<UserEvent>) {
+        self.want_spare = false;
+        if self.spare.is_some() {
+            return;
+        }
+        let size = Some(self.window.inner_size()).filter(|_| !self.window.is_maximized());
+        let window = build_window(target, Some((-32000, -32000)), size, false);
+        window.set_visible(false);
+        match build_toolbar(&mut self.context, &window, &self.shared, &self.proxy) {
+            Ok(toolbar) => {
+                self.spare = Some(WinState {
+                    window,
+                    toolbar,
+                    tabs: Vec::new(),
+                    active: 0,
+                    find_open: false,
+                    suggest_rows: 0,
+                    page_fullscreen: false,
+                    f11: false,
+                })
+            }
+            Err(e) => eprintln!("could not prepare a window: {e}"),
+        }
+    }
+
+    /// Puts tab `id` (from the current window) into the spare window at (x, y) and shows it. False if there's no spare.
+    fn float_in_spare(&mut self, id: u32, at: (i32, i32)) -> bool {
+        let Some(spare) = self.spare.take() else { return false };
+        let Some(tab) = self.detach_tab(id) else {
+            self.spare = Some(spare);
+            return false;
+        };
+        let wid = spare.window.id();
+        spare.window.set_outer_position(tao::dpi::PhysicalPosition::new(at.0, at.1));
+        spare.window.set_visible(true);
+        self.others.push(spare);
+        let k = self.others.len() - 1;
+        self.swap_with(k);
+        self.attach_tab(tab);
+        self.layout();
+        self.sync_toolbar();
+        if let Some(t) = self.tear.as_mut() {
+            t.floating = Some(wid);
+            t.docked = None;
+            t.opening = false;
+        }
+        true
+    }
+
+    /// A window by id, current or not.
+    fn window_by_id(&self, wid: tao::window::WindowId) -> Option<&Window> {
+        if self.window.id() == wid {
+            return Some(&self.window);
+        }
+        self.others.iter().find(|w| w.window.id() == wid).map(|w| &w.window)
+    }
+
+    /// The window whose tab strip is at this screen point, ignoring `except`. `slack` widens the strip
+    /// up and down (physical pixels scale with the window).
+    fn strip_window_at(&self, x: i32, y: i32, except: Option<tao::window::WindowId>, slack: f64) -> Option<tao::window::WindowId> {
+        std::iter::once(&self.window)
+            .chain(self.others.iter().map(|w| &w.window))
+            .filter(|w| Some(w.id()) != except && !w.is_minimized() && w.is_visible())
+            .find(|w| {
+                let Ok(pos) = w.inner_position() else { return false };
+                let size = w.inner_size();
+                let s = w.scale_factor();
+                let (top, bottom) = (pos.y - (slack * s) as i32, pos.y + ((36.0 + slack) * s) as i32);
+                x >= pos.x && x < pos.x + size.width as i32 && y >= top && y < bottom
+            })
+            .map(|w| w.id())
+    }
+
+    /// Where a tab dropped at screen x would go in the current window's tab strip (matches the strip's CSS:
+    /// 8 px padding, tabs up to 220 px wide with 2 px gaps, then the + button).
+    fn strip_index_at(&self, x: i32) -> usize {
+        let s = self.window.scale_factor();
+        let left = self.window.inner_position().map(|p| p.x).unwrap_or(0);
+        let width = self.window.inner_size().width as f64 / s;
+        let n = self.tabs.len().max(1) as f64;
+        let tab = ((width - 8.0 - 44.0 - 150.0) / n - 2.0).clamp(48.0, 220.0) + 2.0;
+        let local = (x - left) as f64 / s - 8.0;
+        ((local / tab).floor().max(0.0) as usize).min(self.tabs.len())
+    }
+
+    /// Starts dragging a tab out of the current window's tab strip.
+    fn tear_start(&mut self, id: u32, x: i32, y: i32, grab: (i32, i32)) {
+        if self.tear.is_some() || self.tab_index(id).is_none() {
+            return;
+        }
+        // The new window opens with its (first and only) tab right under the mouse: the strip starts 8 px in and
+        // the middle of a tab is about 70 px from there; the strip is 36 px tall. (What the page measured is ignored:
+        // it can be off when the tab has moved, which put the window away from the mouse.)
+        let _ = grab;
+        if self.tabs.len() == 1 && self.window.is_maximized() {
+            // Maximized: let Windows drag it, which also restores it to its normal size.
+            let _ = self.window.drag_window();
+            return;
+        }
+        if self.tabs.len() == 1 {
+            // The window's only tab: the whole window follows the mouse (keeping where it was grabbed), and snaps
+            // into another window's tab strip if the tab is brought over one, like Chrome.
+            let pos = self.window.outer_position().map(|p| (p.x, p.y)).unwrap_or((0, 0));
+            let grab = (x - pos.0, y - pos.1);
+            self.tear = Some(Tear { tab: id, grab, floating: Some(self.window.id()), docked: None, opening: false });
+        } else {
+            let s = self.window.scale_factor();
+            let grab = ((78.0 * s) as i32, (18.0 * s) as i32);
+            self.tear = Some(Tear { tab: id, grab, floating: None, docked: Some(self.window.id()), opening: false });
+        }
+        self.tear_log(&format!("start tab {id} at {x},{y} grab {grab:?}, {} windows", self.others.len() + 1));
+        // Follow the mouse until its button comes up.
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(12));
+            let (x, y) = cursor_position().unwrap_or((0, 0));
+            let event = if left_button_down() { UserEvent::TearMove(x, y) } else { UserEvent::TearEnd(x, y) };
+            let done = matches!(event, UserEvent::TearEnd(..));
+            if proxy.send_event(event).is_err() || done {
+                break;
+            }
+        });
+        self.tear_move(x, y);
+    }
+
+    fn tear_move(&mut self, x: i32, y: i32) {
+        let Some(t) = self.tear.as_ref() else { return };
+        if t.opening {
+            return;
+        }
+        let (id, grab) = (t.tab, t.grab);
+        let state = format!("move {x},{y} floating={} docked={}", t.floating.is_some(), t.docked.is_some());
+        if let Some(floating) = t.floating {
+            // In its own window: move the window with the mouse.
+            if let Some(w) = self.window_by_id(floating) {
+                w.set_outer_position(tao::dpi::PhysicalPosition::new(x - grab.0, y - grab.1));
+            }
+            // Over a tab strip (including the one it came from): snap into it.
+            let over = self.strip_window_at(x, y, Some(floating), 14.0);
+            if over.is_some() {
+                self.tear_log(&format!("{state} -> over a tab strip, snapping in"));
+            }
+            if let Some(target) = over {
+                if self.make_current_window(floating) {
+                    if let Some(tab) = self.detach_tab(id) {
+                        let alone = self.tabs.is_empty();
+                        self.make_current_window(target);
+                        let index = self.strip_index_at(x);
+                        self.attach_tab_at(tab, index);
+                        if alone {
+                            self.close_window(floating);
+                            self.make_current_window(target);
+                        }
+                        if let Some(t) = self.tear.as_mut() {
+                            t.floating = None;
+                            t.docked = Some(target);
+                        }
+                        self.sync_toolbar();
+                        self.tear_log("snapped in");
+                    } else {
+                        self.tear_log("snap failed: tab not in its window");
+                    }
+                } else {
+                    self.tear_log("snap failed: its window is gone");
+                }
+            }
+            return;
+        }
+        let Some(docked) = t.docked else { return };
+        if !self.make_current_window(docked) {
+            return;
+        }
+        if self.strip_window_at(x, y, None, 30.0) == Some(docked) {
+            // Along the strip: slide it into place.
+            let Some(from) = self.tab_index(id) else { return };
+            let to = self.strip_index_at(x).min(self.tabs.len() - 1);
+            if to != from {
+                let tab = self.tabs.remove(from);
+                self.tabs.insert(to, tab);
+                self.active = to;
+                self.sync_toolbar();
+            }
+            return;
+        }
+        // Pulled off the strip.
+        self.tear_log(&format!("{state} -> pulled off"));
+        if self.tabs.len() == 1 {
+            // Its window's only tab: the whole window follows the mouse.
+            if let Some(t) = self.tear.as_mut() {
+                t.floating = Some(docked);
+                t.docked = None;
+            }
+            return;
+        }
+        if self.float_in_spare(id, (x - grab.0, y - grab.1)) {
+            self.tear_log("floating in the ready window");
+            return;
+        }
+        if let Some(t) = self.tear.as_mut() {
+            t.opening = true;
+            t.docked = None;
+        }
+        self.tear_log("no ready window: making one");
+        self.pending_window = Some(PendingWindow { tab: Some(id), at: Some((x - grab.0, y - grab.1)), drag: true });
+    }
+
+    fn tear_end(&mut self, x: i32, y: i32) {
+        self.tear_move(x, y);
+        self.tear_log(&format!("end {x},{y}"));
+        let Some(t) = self.tear.take() else { return };
+        let wid = t.floating.or(t.docked);
+        if let Some(wid) = wid {
+            if self.make_current_window(wid) {
+                self.window.set_focus();
+                self.focused = wid;
+                self.sync_toolbar();
+            }
+        }
+        self.save_session();
+    }
+
+    /// Closes a window and its tabs. Closing the last window quits Oxide.
+    fn close_window(&mut self, wid: tao::window::WindowId) {
+        if self.others.is_empty() {
+            self.quit = true;
+            return;
+        }
+        if !self.make_current_window(wid) {
+            return;
+        }
+        for tab in &self.tabs {
+            if !tab.private && tab.url != HOME {
+                self.closed_tabs.push(tab.url.clone());
+            }
+        }
+        let excess = self.closed_tabs.len().saturating_sub(25);
+        self.closed_tabs.drain(..excess);
+        // Swap another window in; the closed one ends up in others[0] and is dropped (closing it).
+        self.swap_with(0);
+        drop(self.others.remove(0));
+        self.focused = self.window.id();
+        self.window.set_focus();
+        self.save_session();
     }
 
     fn active_tab(&self) -> Option<&Tab> {
@@ -565,15 +1150,14 @@ impl App {
 
     /// Asks WebView2 which process is which, and notes each tab's state, for the task manager.
     fn refresh_process_labels(&self) {
-        let info = self
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(i, t)| memory::TabInfo {
+        let windows = std::iter::once((&self.tabs, self.active)).chain(self.others.iter().map(|w| (&w.tabs, w.active)));
+        let info = windows
+            .flat_map(|(tabs, active)| tabs.iter().enumerate().map(move |(i, t)| (i == active, t)))
+            .map(|(is_active, t)| memory::TabInfo {
                 id: t.id,
                 title: t.title.clone(),
                 url: t.url.clone(),
-                active: i == self.active,
+                active: is_active,
                 sleeping: t.sleeping && !t.discarded,
                 unloaded: t.discarded,
                 loading: t.loading,
@@ -587,7 +1171,13 @@ impl App {
         *self.shared.tab_info.lock().unwrap() = info;
         #[cfg(windows)]
         {
-            let tabs = self.tabs.iter().filter(|t| !t.discarded).map(|t| (t.id, t.url.clone(), t.title.clone())).collect();
+            let tabs = self
+                .tabs
+                .iter()
+                .chain(self.others.iter().flat_map(|w| w.tabs.iter()))
+                .filter(|t| !t.discarded)
+                .map(|t| (t.id, t.url.clone(), t.title.clone()))
+                .collect();
             let extensions = self
                 .shared
                 .extensions
@@ -699,15 +1289,23 @@ impl App {
 
     /// Remembers the open tabs (not private ones) so they come back next time.
     fn save_session(&self) {
+        // All windows' tabs; they come back together in one window. The focused window's active tab stays active.
         let mut session = storage::Session::default();
-        for (i, tab) in self.tabs.iter().enumerate() {
-            if tab.private {
-                continue;
+        let focused_is_current = self.window.id() == self.focused;
+        let mut add = |tabs: &[Tab], active: usize, is_focused: bool| {
+            for (i, tab) in tabs.iter().enumerate() {
+                if tab.private {
+                    continue;
+                }
+                if i == active && is_focused {
+                    session.active = session.tabs.len();
+                }
+                session.tabs.push(tab.url.clone());
             }
-            if i == self.active {
-                session.active = session.tabs.len();
-            }
-            session.tabs.push(tab.url.clone());
+        };
+        add(&self.tabs, self.active, focused_is_current);
+        for w in &self.others {
+            add(&w.tabs, w.active, w.window.id() == self.focused);
         }
         self.shared.store.lock().unwrap().save_session(&session);
     }
@@ -727,7 +1325,12 @@ impl App {
             self.apply_fullscreen();
         }
         if self.tabs.is_empty() {
-            self.new_tab(HOME);
+            if self.others.is_empty() {
+                self.new_tab(HOME);
+            } else {
+                let wid = self.window.id();
+                self.close_window(wid);
+            }
             return;
         }
         let next = if index < self.active || self.active >= self.tabs.len() {
@@ -880,6 +1483,7 @@ impl App {
                     "fav": favicon_for(&t.url),
                     "private": t.private,
                     "sleeping": t.sleeping || t.discarded,
+                    "held": self.tear.as_ref().map_or(false, |d| d.tab == t.id && d.docked.is_some()),
                 })
             })
             .collect();
@@ -939,6 +1543,7 @@ impl App {
     fn shortcut(&mut self, key: &str) {
         match key {
             "newtab" => self.new_tab(HOME),
+            "newwindow" => self.pending_window = Some(PendingWindow { tab: None, at: None, drag: false }),
             "close" => {
                 if let Some(id) = self.active_tab().map(|t| t.id) {
                     self.close_tab(id);
@@ -1021,6 +1626,40 @@ impl App {
                 self.apply_theme();
             }
             "new" => self.new_tab(HOME),
+            // A tab dragged to a new place in the tab strip.
+            "move_tab" => {
+                let to = msg.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                if let Some(from) = id.and_then(|id| self.tab_index(id)) {
+                    let active_id = self.tabs.get(self.active).map(|t| t.id);
+                    let tab = self.tabs.remove(from);
+                    self.tabs.insert(to.min(self.tabs.len()), tab);
+                    if let Some(aid) = active_id {
+                        self.active = self.tab_index(aid).unwrap_or(0);
+                    }
+                    self.sync_toolbar();
+                    self.save_session();
+                }
+            }
+            // A tab drag started in the strip: get a window ready in case it's pulled off.
+            "drag_begin" => self.want_spare = true,
+            // A tab pulled off the tab strip (mouse still down): it becomes a window that follows the mouse.
+            "tear_start" => {
+                if let Some(id) = id {
+                    let x = msg.get("x").and_then(Value::as_f64).unwrap_or(0.0) as i32;
+                    let y = msg.get("y").and_then(Value::as_f64).unwrap_or(0.0) as i32;
+                    let gx = msg.get("gx").and_then(Value::as_f64).unwrap_or(110.0) as i32;
+                    let gy = msg.get("gy").and_then(Value::as_f64).unwrap_or(18.0) as i32;
+                    self.tear_start(id, x, y, (gx, gy));
+                }
+            }
+            // A tab dragged out of the tab strip: into its own window, or onto another window's tabs.
+            "tear_off" => {
+                if let Some(id) = id {
+                    let x = msg.get("x").and_then(Value::as_f64).unwrap_or(0.0) as i32;
+                    let y = msg.get("y").and_then(Value::as_f64).unwrap_or(0.0) as i32;
+                    self.tear_off(id, x, y);
+                }
+            }
             "close" => {
                 if let Some(id) = id {
                     self.close_tab(id);
@@ -1134,7 +1773,10 @@ impl App {
                     self.window.set_maximized(!self.window.is_maximized());
                     self.sync_toolbar();
                 }
-                "close" => self.quit = true,
+                "close" => {
+                    let wid = self.window.id();
+                    self.close_window(wid);
+                }
                 _ => {}
             },
             "pw" => {
@@ -1258,9 +1900,16 @@ impl App {
             // Task manager buttons.
             "tm_activate" | "tm_sleep" | "tm_close" => {
                 let id = msg.get("id").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let home = self.window.id();
+                self.make_current_for_tab(id);
                 if let Some(index) = self.tab_index(id) {
                     match s("a").as_str() {
-                        "tm_activate" => self.activate(index),
+                        "tm_activate" => {
+                            self.activate(index);
+                            self.window.set_minimized(false);
+                            self.window.set_focus();
+                            self.focused = self.window.id();
+                        }
                         "tm_sleep" => {
                             if index != self.active && !self.tabs[index].discarded {
                                 #[cfg(windows)]
@@ -1274,6 +1923,9 @@ impl App {
                         }
                         _ => self.close_tab(id),
                     }
+                }
+                if self.focused != self.window.id() || s("a") != "tm_activate" {
+                    self.make_current_window(home);
                 }
                 self.refresh_process_labels();
             }
@@ -1650,7 +2302,7 @@ impl App {
             store.settings.theme = id.to_string();
             store.save_settings();
         }
-        self.apply_theme();
+        self.for_all_windows(|app| app.apply_theme());
         self.reload_internal_pages("settings");
     }
 
@@ -1770,7 +2422,7 @@ impl App {
 
     fn handle(&mut self, event: UserEvent) {
         match event {
-            UserEvent::Toolbar(body) => {
+            UserEvent::Toolbar(_, body) => {
                 if let Ok(msg) = serde_json::from_str(&body) {
                     self.handle_toolbar(msg);
                 }
@@ -1864,12 +2516,16 @@ impl App {
                 drop(list);
                 self.reload_internal_pages("downloads");
             }
+            UserEvent::TearMove(x, y) => self.tear_move(x, y),
+            UserEvent::TearEnd(x, y) => self.tear_end(x, y),
             UserEvent::Tick(n) => {
-                self.enforce_ram_limit();
-                self.update_memory_chip();
-                if n % 6 == 0 {
-                    self.sleep_idle_tabs();
-                }
+                self.for_all_windows(|app| {
+                    app.enforce_ram_limit();
+                    app.update_memory_chip();
+                    if n % 6 == 0 {
+                        app.sleep_idle_tabs();
+                    }
+                });
             }
             UserEvent::FindCount(q, n) => {
                 let _ = self.toolbar.evaluate_script(&format!("window.rbFindCount({}, {n})", json!(q)));
@@ -2021,46 +2677,11 @@ fn main() -> wry::Result<()> {
 
     // No Windows title bar: the tab strip is the title bar, like Chrome. The undecorated shadow
     // keeps the normal window shadow and resizable edges.
-    let window_builder = WindowBuilder::new().with_decorations(false);
-    #[cfg(windows)]
-    let window_builder = {
-        use tao::platform::windows::WindowBuilderExtWindows;
-        window_builder.with_undecorated_shadow(true)
-    };
-    let window = window_builder
-        .with_title(APP_NAME)
-        .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 820.0))
-        .with_min_inner_size(tao::dpi::LogicalSize::new(520.0, 320.0))
-        .build(&event_loop)
-        .expect("could not create the window");
+    let window = build_window(&event_loop, None, None, true);
 
-    // All web views share one data folder, so cookies and logins are shared between tabs.
+    // All web views share one data folder, so cookies and logins are shared between tabs and windows.
     let mut context = WebContext::new(Some(data_dir.join("webview")));
-
-    let toolbar = {
-        let p = proxy.clone();
-        let size = window.inner_size().to_logical::<f64>(window.scale_factor());
-        let builder = WebViewBuilder::new_with_web_context(&mut context)
-            .with_url(format!("{INTERNAL_PREFIX}toolbar"))
-            // Theme images for the tab strip and toolbar come from http://oxide.localhost/theme-image/.
-            .with_custom_protocol("oxide".into(), {
-                let shared = shared.clone();
-                move |_id, request| serve_internal(&shared, request)
-            })
-            .with_bounds(Rect {
-                position: LogicalPosition::new(0.0, 0.0).into(),
-                size: LogicalSize::new(size.width, TOOLBAR_HEIGHT).into(),
-            })
-            .with_background_color((27, 28, 33, 255))
-            .with_ipc_handler(move |request: Request<String>| {
-                let _ = p.send_event(UserEvent::Toolbar(request.body().clone()));
-            });
-        #[cfg(windows)]
-        let builder = builder
-            .with_browser_extensions_enabled(true)
-            .with_additional_browser_args(shared.started_args.clone());
-        builder.build_as_child(&window)?
-    };
+    let toolbar = build_toolbar(&mut context, &window, &shared, &proxy)?;
 
     #[cfg(windows)]
     {
@@ -2089,6 +2710,7 @@ fn main() -> wry::Result<()> {
     let engine: SharedEngine = Default::default();
     start_filters(&shared, &engine, &proxy, false);
 
+    let window_id = window.id();
     let mut app = App {
         window,
         toolbar,
@@ -2106,10 +2728,13 @@ fn main() -> wry::Result<()> {
         suggest_rows: 0,
         page_fullscreen: false,
         f11: false,
+        others: Vec::new(),
+        focused: window_id,
+        pending_window: None,
+        tear: None,
+        spare: None,
+        want_spare: false,
     };
-    if let Ok(icon) = tao::window::Icon::from_rgba(ICON_RGBA.to_vec(), 64, 64) {
-        app.window.set_window_icon(Some(icon));
-    }
     {
         // Memory figure every 5 seconds; memory saver checks the background tabs twice a minute.
         let proxy = app.proxy.clone();
@@ -2158,36 +2783,70 @@ fn main() -> wry::Result<()> {
         app.new_tab(url);
     }
 
-    event_loop.run(move |event, _, control_flow| {
+    event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                app.save_session();
-                app.shared.store.lock().unwrap().save_history();
-                *control_flow = ControlFlow::Exit;
-            }
-            Event::WindowEvent { event: WindowEvent::Resized(_), .. }
-            | Event::WindowEvent { event: WindowEvent::ScaleFactorChanged { .. }, .. } => {
-                app.layout();
-                app.sync_toolbar(); // maximize / restore icon
-            }
-            Event::UserEvent(event) => {
-                app.handle(event);
-                if app.quit {
-                    app.save_session();
-                    app.shared.store.lock().unwrap().save_history();
-                    if app.restart {
-                        // The new Oxide waits for this one (and its WebView2 processes) to close first.
-                        if let Ok(exe) = std::env::current_exe() {
-                            let _ = std::process::Command::new(exe)
-                                .arg(format!("--after-restart={}", std::process::id()))
-                                .spawn();
-                        }
+            Event::WindowEvent { window_id, event, .. } => {
+                if !app.make_current_window(window_id) {
+                    return;
+                }
+                match event {
+                    WindowEvent::CloseRequested => app.close_window(window_id),
+                    WindowEvent::Focused(true) => app.focused = window_id,
+                    WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                        app.layout();
+                        app.sync_toolbar(); // maximize / restore icon
                     }
-                    *control_flow = ControlFlow::Exit;
+                    _ => {}
                 }
             }
-            _ => {}
+            Event::UserEvent(event) => {
+                // Work in the window the event belongs to.
+                match &event {
+                    UserEvent::Toolbar(wid, _) => {
+                        if !app.make_current_window(*wid) {
+                            return;
+                        }
+                    }
+                    UserEvent::Page { tab, .. }
+                    | UserEvent::Title(tab, _)
+                    | UserEvent::Load { tab, .. }
+                    | UserEvent::Blocked(tab)
+                    | UserEvent::Fullscreen(tab, _) => {
+                        if !app.make_current_for_tab(*tab) {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+                app.handle(event);
+            }
+            _ => return,
+        }
+        if app.pending_window.is_some() && !app.quit {
+            app.open_pending_window(target);
+        }
+        if app.want_spare && !app.quit {
+            app.make_spare(target);
+        }
+        if app.quit {
+            app.save_session();
+            app.shared.store.lock().unwrap().save_history();
+            if app.restart {
+                // The new Oxide waits for this one (and its WebView2 processes) to close first.
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe)
+                        .arg(format!("--after-restart={}", std::process::id()))
+                        .spawn();
+                }
+            }
+            *control_flow = ControlFlow::Exit;
+            return;
+        }
+        // Back to the window the user is in, for links from other apps, new tabs and so on.
+        let focused = app.focused;
+        if !app.make_current_window(focused) {
+            app.focused = app.window.id();
         }
     });
 }
