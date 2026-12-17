@@ -37,6 +37,20 @@ pub struct Settings {
     pub weather_unit: String,
     /// "off", "balanced" (background tabs sleep after 10 minutes) or "maximum" (after 2 minutes).
     pub memory_saver: String,
+    /// "system" (Windows' proxy settings, the default), "direct", "manual" or "tor".
+    pub proxy_mode: String,
+    /// "http", "https" or "socks5".
+    pub proxy_scheme: String,
+    pub proxy_host: String,
+    pub proxy_port: String,
+    /// Sites that skip the proxy, separated by commas.
+    pub proxy_bypass: String,
+    /// 9150 for Tor Browser, 9050 for the Tor service.
+    pub tor_port: String,
+    /// Keep WebRTC from showing the real IP address while a proxy is on.
+    pub webrtc_protect: bool,
+    /// Microsoft Defender SmartScreen warnings for phishing and malware sites and downloads.
+    pub smartscreen: bool,
 }
 
 impl Default for Settings {
@@ -56,6 +70,14 @@ impl Default for Settings {
             weather_city: String::new(),
             weather_unit: "auto".into(),
             memory_saver: "balanced".into(),
+            proxy_mode: "system".into(),
+            proxy_scheme: "http".into(),
+            proxy_host: String::new(),
+            proxy_port: String::new(),
+            proxy_bypass: String::new(),
+            tor_port: "9150".into(),
+            webrtc_protect: true,
+            smartscreen: true,
         }
     }
 }

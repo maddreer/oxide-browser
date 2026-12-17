@@ -3,6 +3,7 @@
 
 mod filters;
 mod memory;
+mod network;
 mod importer;
 mod instance;
 mod pages;
@@ -120,6 +121,8 @@ struct Shared {
     themes_dir: PathBuf,
     /// What each WebView2 process is (for the task manager), refreshed by the app.
     procs: Arc<Mutex<std::collections::HashMap<u32, memory::ProcessLabel>>>,
+    /// The WebView2 start-up arguments Oxide is running with (proxy, SmartScreen…).
+    started_args: String,
 }
 
 impl Shared {
@@ -168,6 +171,8 @@ struct App {
     shared: Arc<Shared>,
     engine: SharedEngine,
     quit: bool,
+    /// Start Oxide again after quitting (to apply network settings).
+    restart: bool,
     /// Recently closed tabs, for Ctrl+Shift+T.
     closed_tabs: Vec<String>,
     find_open: bool,
@@ -268,6 +273,7 @@ fn serve_internal(shared: &Shared, request: Request<Vec<u8>>) -> Response<Cow<'s
             themes: &theme_list,
             ntp_css: &ntp_css,
             installed: shared.installed,
+            restart_needed: network::browser_args(&store.settings) != shared.started_args,
         };
         pages::render(&path, &ctx)
     };
@@ -432,7 +438,9 @@ impl App {
                 builder.with_custom_protocol("oxide".into(), move |_id, request| serve_internal(&shared, request))
             };
             #[cfg(windows)]
-            let builder = builder.with_browser_extensions_enabled(true);
+            let builder = builder
+                .with_browser_extensions_enabled(true)
+                .with_additional_browser_args(self.shared.started_args.clone());
             builder
         };
 
@@ -1248,6 +1256,38 @@ impl App {
                     }
                 }
             }
+            "set_network" => {
+                {
+                    let mut st = store.lock().unwrap();
+                    let set = &mut st.settings;
+                    let mode = s("mode");
+                    set.proxy_mode = if ["system", "direct", "manual", "tor"].contains(&mode.as_str()) { mode } else { "system".into() };
+                    let scheme = s("scheme");
+                    if network::SCHEMES.contains(&scheme.as_str()) {
+                        set.proxy_scheme = scheme;
+                    }
+                    set.proxy_host = s("host").chars().take(253).collect();
+                    set.proxy_port = s("port").chars().take(5).collect();
+                    set.proxy_bypass = s("bypass").chars().take(2000).collect();
+                    let tor_port = s("tor_port");
+                    set.tor_port = if network::valid_port(&tor_port) { tor_port } else { "9150".into() };
+                    set.webrtc_protect = msg.get("webrtc").and_then(Value::as_bool).unwrap_or(true);
+                    st.save_settings();
+                }
+                self.reload_internal_pages("settings");
+            }
+            "set_smartscreen" => {
+                {
+                    let mut st = store.lock().unwrap();
+                    st.settings.smartscreen = msg.get("on").and_then(Value::as_bool).unwrap_or(true);
+                    st.save_settings();
+                }
+                self.reload_internal_pages("settings");
+            }
+            "restart_browser" => {
+                self.restart = true;
+                self.quit = true;
+            }
             "set_memory_saver" => {
                 let mode = s("mode");
                 if ["off", "balanced", "maximum"].contains(&mode.as_str()) {
@@ -1731,6 +1771,28 @@ impl App {
 /// WebView2's engine died, so every tab is blank: save and start Oxide again.
 /// Gives up after 3 restarts in a row so a crash at startup can't loop forever.
 #[cfg_attr(not(windows), allow(dead_code))]
+/// For `--after-restart=<pid>`: waits (up to 15 s) for that Oxide to quit. Returns true if this is a restart.
+fn wait_for_previous_instance() -> bool {
+    let Some(pid) = std::env::args().find_map(|a| a.strip_prefix("--after-restart=").and_then(|n| n.parse::<u32>().ok())) else {
+        return false;
+    };
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+        };
+        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            let _ = WaitForSingleObject(handle, 15_000);
+            let _ = CloseHandle(handle);
+        }
+    }
+    let _ = pid;
+    // Give its WebView2 processes a moment to close too, so the new start-up options apply.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    true
+}
+
 fn restart_after_crash(store: &Arc<Mutex<Store>>) -> ! {
     if let Ok(store) = store.lock() {
         store.save_history();
@@ -1755,7 +1817,12 @@ fn main() -> wry::Result<()> {
     let _ = fs::create_dir_all(&data_dir);
     // Links from other apps arrive as command-line arguments. If Oxide is already open, hand them over.
     let start_urls = instance::urls_from_args();
-    if !std::env::args().any(|a| a.starts_with("--crash-restart")) && instance::forward_to_running(&data_dir, &start_urls) {
+    // Restarted from Settings: wait for the old Oxide to close, then reopen its tabs.
+    let restarted = wait_for_previous_instance();
+    if !restarted
+        && !std::env::args().any(|a| a.starts_with("--crash-restart"))
+        && instance::forward_to_running(&data_dir, &start_urls)
+    {
         return Ok(());
     }
     let ext_dir = data_dir.join("extensions");
@@ -1782,6 +1849,7 @@ fn main() -> wry::Result<()> {
         filters_dir,
         themes_dir: data_dir.join("themes"),
         procs: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        started_args: network::browser_args(&Store::load(&data_dir).settings),
     });
     // Themes installed as extensions by older versions move to the themes folder.
     let _ = fs::create_dir_all(&shared.themes_dir);
@@ -1842,7 +1910,9 @@ fn main() -> wry::Result<()> {
                 let _ = p.send_event(UserEvent::Toolbar(request.body().clone()));
             });
         #[cfg(windows)]
-        let builder = builder.with_browser_extensions_enabled(true);
+        let builder = builder
+            .with_browser_extensions_enabled(true)
+            .with_additional_browser_args(shared.started_args.clone());
         builder.build_as_child(&window)?
     };
 
@@ -1884,6 +1954,7 @@ fn main() -> wry::Result<()> {
         shared,
         engine,
         quit: false,
+        restart: false,
         closed_tabs: Vec::new(),
         find_open: false,
         suggest_rows: 0,
@@ -1923,7 +1994,7 @@ fn main() -> wry::Result<()> {
     };
     let session = {
         let store = app.shared.store.lock().unwrap();
-        if store.settings.restore_session { store.load_session() } else { storage::Session::default() }
+        if store.settings.restore_session || restarted { store.load_session() } else { storage::Session::default() }
     };
     if first_run && !importer::detect().is_empty() {
         app.new_tab(&format!("{INTERNAL_PREFIX}import"));
@@ -1959,6 +2030,14 @@ fn main() -> wry::Result<()> {
                 if app.quit {
                     app.save_session();
                     app.shared.store.lock().unwrap().save_history();
+                    if app.restart {
+                        // The new Oxide waits for this one (and its WebView2 processes) to close first.
+                        if let Ok(exe) = std::env::current_exe() {
+                            let _ = std::process::Command::new(exe)
+                                .arg(format!("--after-restart={}", std::process::id()))
+                                .spawn();
+                        }
+                    }
                     *control_flow = ControlFlow::Exit;
                 }
             }

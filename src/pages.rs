@@ -88,6 +88,8 @@ pub struct PageContext<'a> {
     pub ntp_css: &'a str,
     /// Oxide was set up with the installer (so Windows knows it as a browser).
     pub installed: bool,
+    /// Network settings were changed and take effect after a restart.
+    pub restart_needed: bool,
 }
 
 /// Returns (status, html) for a path like "/history".
@@ -515,6 +517,7 @@ fn settings(ctx: &PageContext) -> String {
   <p class="muted" style="margin-left:24px">Weather comes from Open-Meteo. With no city set, your rough location
      (city level) is worked out from your internet connection by GeoJS.</p>
 </div>
+{network}
 <h2>Memory saver</h2>
 <div class="card">
   <p>Tabs you aren't using go to sleep and give their memory back. They wake up when you click them.
@@ -560,6 +563,7 @@ fn settings(ctx: &PageContext) -> String {
         mem_off = if s.memory_saver == "off" { "checked" } else { "" },
         mem_bal = if s.memory_saver != "off" && s.memory_saver != "maximum" { "checked" } else { "" },
         mem_max = if s.memory_saver == "maximum" { "checked" } else { "" },
+        network = network_section(ctx),
         show_weather = if s.show_weather { "checked" } else { "" },
         weather_city = escape(&s.weather_city),
         clock_options = [("auto", "Like Windows"), ("12", "12-hour"), ("24", "24-hour")]
@@ -706,6 +710,86 @@ draw();"#,
         script_json(&json!(never))
     );
     page("Passwords", body, &script)
+}
+
+/// Settings → Proxy & VPN, and Security.
+fn network_section(ctx: &PageContext) -> String {
+    let s = &ctx.store.settings;
+    let mode = |m: &str| if s.proxy_mode == m || (m == "system" && !["direct", "manual", "tor"].contains(&s.proxy_mode.as_str())) { "checked" } else { "" };
+    let schemes: String = [("http", "HTTP"), ("https", "HTTPS"), ("socks5", "SOCKS5")]
+        .iter()
+        .map(|(v, n)| format!("<option value=\"{v}\"{}>{n}</option>", if s.proxy_scheme == *v { " selected" } else { "" }))
+        .collect();
+    let checked = |b: bool| if b { "checked" } else { "" };
+    let banner = if ctx.restart_needed {
+        r#"<div class="card" id="restartbar" style="border:1px solid #e0a43a; display:flex; align-items:center; gap:12px">
+  <span style="flex:1">Restart Oxide to use the new network settings. Your tabs will reopen.</span>
+  <button class="primary" id="restartnow">Restart now</button></div>"#
+    } else {
+        ""
+    };
+    format!(
+        r#"<h2 id="network">Proxy &amp; VPN</h2>
+{banner}
+<div class="card">
+  <label style="display:block; margin:6px 0"><input type="radio" name="pmode" value="system" {m_system}> <b>Use Windows proxy settings</b>
+    <div class="muted" style="margin-left:24px">The normal choice. If you use a VPN app (NordVPN, Proton VPN, Mullvad, WireGuard…), it protects
+    everything on your PC, Oxide included, with nothing to set here.</div></label>
+  <label style="display:block; margin:6px 0"><input type="radio" name="pmode" value="direct" {m_direct}> No proxy (ignore Windows' proxy settings)</label>
+  <label style="display:block; margin:6px 0"><input type="radio" name="pmode" value="manual" {m_manual}> <b>Use a proxy server</b></label>
+  <div style="margin:4px 0 8px 24px; display:flex; gap:8px; flex-wrap:wrap; align-items:center">
+    <select id="pscheme">{schemes}</select>
+    <input type="text" id="phost" value="{host}" placeholder="Proxy address (e.g. proxy.example.com)" style="width:260px">
+    <input type="text" id="pport" value="{port}" placeholder="Port" style="width:70px">
+  </div>
+  <div style="margin:0 0 8px 24px">
+    <input type="text" id="pbypass" value="{bypass}" placeholder="Don't use the proxy for (e.g. *.local, 192.168.*)" style="width:420px">
+    <div class="muted">If the proxy needs a user name and password, Oxide asks the first time you go online.</div>
+  </div>
+  <label style="display:block; margin:6px 0"><input type="radio" name="pmode" value="tor" {m_tor}> <b>Use Tor</b>
+    (Tor Browser or the Tor service must be running) — port <input type="text" id="torport" value="{tor_port}" style="width:60px"></label>
+  <div class="muted" style="margin-left:24px">9150 if Tor Browser is open, 9050 for the Tor service. This hides your IP address,
+    but sites can still recognise Oxide more easily than Tor Browser, so use Tor Browser when anonymity really matters.</div>
+  <label style="display:block; margin:12px 0 4px"><input type="checkbox" id="webrtc" {webrtc}> Stop WebRTC (video calls) from revealing my real IP address when a proxy is on</label>
+  <div style="margin-top:12px; display:flex; gap:8px; align-items:center; flex-wrap:wrap">
+    <button class="primary" id="proxysave">Save</button>
+    <button id="checkip">Check my IP address</button>
+    <span id="ipresult" class="muted"></span>
+  </div>
+</div>
+<h2>Security</h2>
+<div class="card">
+  <label style="display:block; margin:4px 0"><input type="checkbox" id="smartscreen" {smartscreen}> Warn me about dangerous sites and downloads (Microsoft Defender SmartScreen)</label>
+  <div class="muted" style="margin-left:24px">Checks sites and downloads against Microsoft's list of phishing and malware. Takes effect after a restart.</div>
+</div>
+<script>
+const $n = id => document.getElementById(id);
+$n('proxysave').onclick = () => {{
+  const mode = (document.querySelector('input[name=pmode]:checked') || {{}}).value || 'system';
+  act('set_network', {{ mode, scheme: $n('pscheme').value, host: $n('phost').value.trim(), port: $n('pport').value.trim(),
+    bypass: $n('pbypass').value, tor_port: $n('torport').value.trim(), webrtc: $n('webrtc').checked }});
+}};
+$n('smartscreen').onchange = e => act('set_smartscreen', {{ on: e.target.checked }});
+if ($n('restartnow')) $n('restartnow').onclick = () => act('restart_browser');
+$n('checkip').onclick = async () => {{
+  const out = $n('ipresult'); out.textContent = 'Checking…';
+  try {{
+    const r = await (await fetch('https://get.geojs.io/v1/ip/geo.json', {{ cache: 'no-store' }})).json();
+    out.textContent = 'Sites see you as ' + r.ip + ' (' + [r.city, r.country].filter(Boolean).join(', ') + ')';
+  }} catch (e) {{ out.textContent = 'Couldn\'t reach the internet. Check the proxy address and port.'; }}
+}};
+</script>"#,
+        m_system = mode("system"),
+        m_direct = mode("direct"),
+        m_manual = mode("manual"),
+        m_tor = mode("tor"),
+        host = escape(&s.proxy_host),
+        port = escape(&s.proxy_port),
+        bypass = escape(&s.proxy_bypass),
+        tor_port = escape(&s.tor_port),
+        webrtc = checked(s.webrtc_protect),
+        smartscreen = checked(s.smartscreen),
+    )
 }
 
 /// Chrome-style task manager (Shift+Esc): every Oxide process and its memory, with the real total.

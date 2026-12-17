@@ -45,6 +45,11 @@ unknown publisher because the installer isn't code-signed.
   Switch or remove themes in Settings → Theme.
 - **Clock and weather** on the New Tab page. Weather comes from Open-Meteo (free, no account). The location is the
   city you set in Settings → New Tab page, or else roughly worked out from your internet connection (GeoJS).
+- **Proxy & VPN** (Settings): follow Windows' proxy settings and any VPN app (default), go direct, use your own
+  HTTP / HTTPS / SOCKS5 proxy, or route through Tor. WebRTC leak protection keeps your real IP hidden while a proxy
+  is on, and "Check my IP address" shows what sites see. Changes apply after a one-click restart that reopens your tabs.
+- **SmartScreen**: Microsoft Defender SmartScreen warnings for phishing and malware sites and downloads are on
+  (the wry library turns them off by default; Oxide turns them back on). It can be switched off in Settings.
 - **Task manager** (Shift+Esc, or click the memory figure in the toolbar): Oxide's real total memory, every process included.
 - **Memory saver**: background tabs drop to low memory right away and go to sleep after 10 minutes unused
   (2 minutes on "Maximum", for low-end PCs). They wake when clicked; tabs playing sound never sleep.
@@ -52,7 +57,7 @@ unknown publisher because the installer isn't code-signed.
 
 ## Install
 
-Run `dist\OxideBrowserSetup.exe`. It installs Oxide for your Windows account (no administrator rights),
+Download `OxideBrowserSetup.exe` from the [latest release](https://github.com/maddreer/oxide-browser/releases/latest) and run it. It installs Oxide for your Windows account (no administrator rights),
 adds Start menu and desktop shortcuts and registers Oxide with Windows so you can make it your default browser
 (Oxide Settings → Default browser). Uninstall it from Windows Settings → Apps → Installed apps.
 
@@ -60,16 +65,7 @@ adds Start menu and desktop shortcuts and registers Oxide with Windows so you ca
 
 Ctrl+T new tab · Ctrl+Shift+N private tab · Ctrl+W close · Ctrl+Shift+T reopen closed tab · Ctrl+Tab / Ctrl+1–9 switch tabs ·
 Ctrl+L address bar · Ctrl+F find · Ctrl+D bookmark · Ctrl+Shift+B bookmarks bar · Ctrl+H history · Ctrl+J downloads ·
-Ctrl+plus / minus / 0 zoom · F11 fullscreen · F12 developer tools · Ctrl+P print
-
-## Build and run
-
-Requires Rust (rustup, MSVC toolchain) and the WebView2 runtime (included with Windows 10/11).
-
-- Double-click `build.bat` to build the browser and the installer (`dist\OxideBrowserSetup.exe`), then start the browser. Compiler output goes to `build.log`.
-- `make-installer.bat` builds just the installer, in its own folder, so it works while Oxide is open.
-- After that, `run.bat` (or `target\release\oxide-browser.exe`) starts it without rebuilding.
-- From a terminal: `cargo run --release`.
+Ctrl+plus / minus / 0 zoom · F11 fullscreen · F12 developer tools · Ctrl+P print · Shift+Esc task manager
 
 ## Where your data lives
 
