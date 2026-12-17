@@ -51,6 +51,10 @@ pub struct Settings {
     pub webrtc_protect: bool,
     /// Microsoft Defender SmartScreen warnings for phishing and malware sites and downloads.
     pub smartscreen: bool,
+    /// RAM limiter: Oxide's total memory target in MB (0 = off).
+    pub ram_limit_mb: u32,
+    /// When sleeping tabs isn't enough, unload them entirely.
+    pub ram_hard_limit: bool,
 }
 
 impl Default for Settings {
@@ -78,6 +82,8 @@ impl Default for Settings {
             tor_port: "9150".into(),
             webrtc_protect: true,
             smartscreen: true,
+            ram_limit_mb: 0,
+            ram_hard_limit: false,
         }
     }
 }

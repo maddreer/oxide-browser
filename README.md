@@ -45,6 +45,9 @@ unknown publisher because the installer isn't code-signed.
   Switch or remove themes in Settings → Theme.
 - **Clock and weather** on the New Tab page. Weather comes from Open-Meteo (free, no account). The location is the
   city you set in Settings → New Tab page, or else roughly worked out from your internet connection (GeoJS).
+- **RAM limiter** (like Opera GX): set a memory limit in Settings. When Oxide goes over it, the least recently used
+  background tabs go to sleep; with "hard limit" on, tabs are unloaded completely if that isn't enough and reload
+  when clicked. The toolbar shows usage against the limit and turns orange near it.
 - **Proxy & VPN** (Settings): follow Windows' proxy settings and any VPN app (default), go direct, use your own
   HTTP / HTTPS / SOCKS5 proxy, or route through Tor. WebRTC leak protection keeps your real IP hidden while a proxy
   is on, and "Check my IP address" shows what sites see. Changes apply after a one-click restart that reopens your tabs.

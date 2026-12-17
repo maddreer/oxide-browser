@@ -158,6 +158,8 @@ struct Tab {
     /// When the tab was last on screen, and whether memory saver has put it to sleep.
     last_active: std::time::Instant,
     sleeping: bool,
+    /// Unloaded by the RAM limiter: its page was closed to free memory and reloads when the tab is clicked.
+    discarded: bool,
 }
 
 struct App {
@@ -375,8 +377,30 @@ impl App {
     fn open_tab(&mut self, url: &str, private: bool) {
         let id = self.next_id;
         self.next_id += 1;
-        let rect = self.content_rect();
         let blocked = Rc::new(Cell::new(0u32));
+        let Some(webview) = self.build_tab_webview(id, url, private, blocked.clone()) else { return };
+        self.tabs.push(Tab {
+            id,
+            webview,
+            title: String::new(),
+            url: url.to_string(),
+            loading: true,
+            blocked,
+            cosmetic_exceptions: HashSet::new(),
+            generichide: false,
+            private,
+            pw_token: None,
+            pending_login: None,
+            last_active: std::time::Instant::now(),
+            sleeping: false,
+            discarded: false,
+        });
+        self.activate(self.tabs.len() - 1);
+    }
+
+    /// Creates the web view for a tab (a new tab, or an unloaded tab being loaded again).
+    fn build_tab_webview(&mut self, id: u32, url: &str, private: bool, blocked: Rc<Cell<u32>>) -> Option<WebView> {
+        let rect = self.content_rect();
         let pending_main_url = Rc::new(RefCell::new(String::new()));
 
         let youtube_off = self.shared.store.lock().unwrap().youtube_blocking_off();
@@ -448,7 +472,7 @@ impl App {
             Ok(w) => w,
             Err(e) => {
                 eprintln!("could not create tab: {e}");
-                return;
+                return None;
             }
         };
 
@@ -473,24 +497,8 @@ impl App {
             }
         }
         #[cfg(not(windows))]
-        let _ = (&pending_main_url, &self.engine);
-
-        self.tabs.push(Tab {
-            id,
-            webview,
-            title: String::new(),
-            url: url.to_string(),
-            loading: true,
-            blocked,
-            cosmetic_exceptions: HashSet::new(),
-            generichide: false,
-            private,
-            pw_token: None,
-            pending_login: None,
-            last_active: std::time::Instant::now(),
-            sleeping: false,
-        });
-        self.activate(self.tabs.len() - 1);
+        let _ = (&pending_main_url, &self.engine, &blocked);
+        Some(webview)
     }
 
     fn activate(&mut self, index: usize) {
@@ -511,6 +519,20 @@ impl App {
                 if saver_on {
                     win::set_low_memory(&old.webview, true);
                 }
+            }
+        }
+        if self.tabs[index].discarded {
+            // Unloaded by the RAM limiter: build its page again.
+            let (id, url, private, blocked) = {
+                let t = &self.tabs[index];
+                (t.id, t.url.clone(), t.private, t.blocked.clone())
+            };
+            if let Some(webview) = self.build_tab_webview(id, &url, private, blocked) {
+                let t = &mut self.tabs[index];
+                t.webview = webview; // the empty stand-in closes here
+                t.discarded = false;
+                t.sleeping = false;
+                t.loading = true;
             }
         }
         {
@@ -546,10 +568,67 @@ impl App {
         }
     }
 
-    /// Shows Oxide's real total memory (all its processes) in the toolbar.
+    /// Shows Oxide's real total memory (all its processes) in the toolbar, with the RAM limit if one is set.
     fn update_memory_chip(&self) {
-        let text = memory::format_bytes(memory::total());
-        let _ = self.toolbar.evaluate_script(&format!("window.rbMemory && rbMemory({})", Value::from(text)));
+        let total = memory::total();
+        let limit_mb = self.shared.store.lock().unwrap().settings.ram_limit_mb as u64;
+        let (text, warn) = if limit_mb > 0 {
+            let limit = limit_mb * 1024 * 1024;
+            (format!("{} / {}", memory::format_bytes(total), memory::format_bytes(limit)), total * 10 >= limit * 9)
+        } else {
+            (memory::format_bytes(total), false)
+        };
+        let _ = self
+            .toolbar
+            .evaluate_script(&format!("window.rbMemory && rbMemory({}, {warn})", Value::from(text)));
+    }
+
+    /// RAM limiter (like Opera GX): while Oxide is over its limit, put the least recently used background
+    /// tab to sleep; with the hard limit on, unload tabs when sleeping them all isn't enough.
+    /// One tab per check, so the memory figure can settle in between.
+    fn enforce_ram_limit(&mut self) {
+        let (limit_mb, hard) = {
+            let st = self.shared.store.lock().unwrap();
+            (st.settings.ram_limit_mb as u64, st.settings.ram_hard_limit)
+        };
+        if limit_mb == 0 || memory::total() <= limit_mb * 1024 * 1024 {
+            return;
+        }
+        let mut candidates: Vec<usize> = (0..self.tabs.len())
+            .filter(|&i| i != self.active && !self.tabs[i].loading && !self.tabs[i].discarded)
+            .collect();
+        #[cfg(windows)]
+        candidates.retain(|&i| !win::is_playing_audio(&self.tabs[i].webview));
+        candidates.sort_by_key(|&i| self.tabs[i].last_active);
+
+        if let Some(&i) = candidates.iter().find(|&&i| !self.tabs[i].sleeping) {
+            #[cfg(windows)]
+            {
+                win::set_low_memory(&self.tabs[i].webview, true);
+                win::sleep_tab(&self.tabs[i].webview);
+            }
+            self.tabs[i].sleeping = true;
+            self.sync_toolbar();
+            return;
+        }
+        if hard {
+            if let Some(&i) = candidates.first() {
+                let (id, private, blocked) = (self.tabs[i].id, self.tabs[i].private, self.tabs[i].blocked.clone());
+                // Swap the page for an empty stand-in; the page's process closes. It reloads when clicked.
+                self.tabs[i].discarded = true;
+                if let Some(blank) = self.build_tab_webview(id, "about:blank", private, blocked) {
+                    let _ = blank.set_visible(false);
+                    self.tabs[i].webview = blank;
+                } else {
+                    self.tabs[i].discarded = false;
+                }
+                // Building a web view shows it; keep the current tab in front.
+                if let Some(active) = self.tabs.get(self.active) {
+                    let _ = active.webview.set_visible(true);
+                }
+                self.sync_toolbar();
+            }
+        }
     }
 
     /// How long a background tab waits before it sleeps, or None when memory saver is off.
@@ -767,7 +846,7 @@ impl App {
                     "active": i == self.active,
                     "fav": favicon_for(&t.url),
                     "private": t.private,
-                    "sleeping": t.sleeping,
+                    "sleeping": t.sleeping || t.discarded,
                 })
             })
             .collect();
@@ -1288,6 +1367,13 @@ impl App {
                 self.restart = true;
                 self.quit = true;
             }
+            "set_ram_limit" => {
+                let mb = msg.get("mb").and_then(Value::as_u64).unwrap_or(0).min(65536) as u32;
+                let mut st = store.lock().unwrap();
+                st.settings.ram_limit_mb = if mb == 0 { 0 } else { mb.max(512) };
+                st.settings.ram_hard_limit = msg.get("hard").and_then(Value::as_bool).unwrap_or(false);
+                st.save_settings();
+            }
             "set_memory_saver" => {
                 let mode = s("mode");
                 if ["off", "balanced", "maximum"].contains(&mode.as_str()) {
@@ -1640,7 +1726,7 @@ impl App {
                 }
             }
             UserEvent::Title(id, title) => {
-                if let Some(index) = self.tab_index(id) {
+                if let Some(index) = self.tab_index(id).filter(|&i| !self.tabs[i].discarded) {
                     let url = self.tabs[index].url.clone();
                     self.tabs[index].title = title.clone();
                     if is_web_page(&url) && !title.is_empty() {
@@ -1653,6 +1739,9 @@ impl App {
             }
             UserEvent::Load { tab, started, url } => {
                 let Some(index) = self.tab_index(tab) else { return };
+                if self.tabs[index].discarded {
+                    return; // the empty stand-in for an unloaded tab
+                }
                 {
                     let t = &mut self.tabs[index];
                     t.loading = started;
@@ -1721,6 +1810,7 @@ impl App {
                 self.reload_internal_pages("downloads");
             }
             UserEvent::Tick(n) => {
+                self.enforce_ram_limit();
                 self.update_memory_chip();
                 if n % 6 == 0 {
                     self.sleep_idle_tabs();

@@ -526,6 +526,17 @@ fn settings(ctx: &PageContext) -> String {
   <label style="display:block; margin:4px 0"><input type="radio" name="memsaver" value="balanced" {mem_bal}> Balanced: sleep after 10 minutes</label>
   <label style="display:block; margin:4px 0"><input type="radio" name="memsaver" value="maximum" {mem_max}> Maximum: sleep after 2 minutes (best for low-end PCs)</label>
 </div>
+<h2>RAM limiter</h2>
+<div class="card">
+  <p>Keeps Oxide under a memory limit. When it goes over, the tabs you used least recently go to sleep first.
+     The tab you're on and tabs playing sound are left alone.</p>
+  <label style="display:block; margin:4px 0">Limit
+    <select id="ramlimit">{ram_options}</select></label>
+  <label style="display:block; margin:8px 0 4px"><input type="checkbox" id="ramhard" {ram_hard}> Hard limit: unload tabs completely if sleeping isn't enough</label>
+  <div class="muted" style="margin-left:24px">An unloaded tab frees almost all its memory and reloads when you click it,
+    but loses anything typed into it, its scroll position and its back/forward history.
+    Oxide always needs a few hundred MB for the tab you're on.</div>
+</div>
 <h2>Theme</h2>
 <div class="card" id="themes">{themes}</div>
 <p class="muted">Get more from the <a href="https://chromewebstore.google.com/category/themes">Chrome Web Store themes</a>:
@@ -564,6 +575,19 @@ fn settings(ctx: &PageContext) -> String {
         mem_bal = if s.memory_saver != "off" && s.memory_saver != "maximum" { "checked" } else { "" },
         mem_max = if s.memory_saver == "maximum" { "checked" } else { "" },
         network = network_section(ctx),
+        ram_options = [0u32, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384]
+            .iter()
+            .map(|&mb| {
+                let label = match mb {
+                    0 => "Off".to_string(),
+                    m if m < 1024 => format!("{m} MB"),
+                    m if m % 1024 == 0 => format!("{} GB", m / 1024),
+                    m => format!("{:.1} GB", m as f64 / 1024.0),
+                };
+                format!("<option value=\"{mb}\"{}>{label}</option>", if s.ram_limit_mb == mb { " selected" } else { "" })
+            })
+            .collect::<String>(),
+        ram_hard = if s.ram_hard_limit { "checked" } else { "" },
         show_weather = if s.show_weather { "checked" } else { "" },
         weather_city = escape(&s.weather_city),
         clock_options = [("auto", "Like Windows"), ("12", "12-hour"), ("24", "24-hour")]
@@ -611,6 +635,9 @@ fn settings(ctx: &PageContext) -> String {
     let script = r#"
 document.getElementById('ab').addEventListener('change', e => act('set_adblock', {on: e.target.checked}));
 document.querySelectorAll('input[name=startup]').forEach(r => r.addEventListener('change', e => act('set_restore', {on: e.target.value === 'restore'})));
+const ramSave = () => act('set_ram_limit', {mb: +document.getElementById('ramlimit').value, hard: document.getElementById('ramhard').checked});
+document.getElementById('ramlimit').addEventListener('change', ramSave);
+document.getElementById('ramhard').addEventListener('change', ramSave);
 document.querySelectorAll('input[name=memsaver]').forEach(r => r.addEventListener('change', e => act('set_memory_saver', {mode: e.target.value})));
 const ntp = (key, value) => act('set_ntp', {key, value});
 document.getElementById('ntclock').addEventListener('change', e => ntp('show_clock', e.target.checked));
