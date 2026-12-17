@@ -197,8 +197,28 @@ const WIDGETS_JS: &str = r#"
 
   async function locate() {
     if (W.city) {
-      const r = await fetch('https://geocoding-api.open-meteo.com/v1/search?count=1&language=en&format=json&name=' + encodeURIComponent(W.city));
-      const p = ((await r.json()).results || [])[0];
+      // Coordinates ("37.38, -89.67") are used as they are.
+      const ll = W.city.match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
+      if (ll) return { lat: +ll[1], lon: +ll[2], name: '', country: '' };
+      // "City, State" or "City, State, Country": Open-Meteo searches by place name only, so look up the
+      // name and pick the match in that state / country (US states can be written as MO, TX…).
+      const [place, ...rest] = W.city.split(',').map(x => x.trim()).filter(Boolean);
+      const r = await fetch('https://geocoding-api.open-meteo.com/v1/search?count=50&language=en&format=json&name=' + encodeURIComponent(place));
+      const results = (await r.json()).results || [];
+      const US = { AL:'Alabama', AK:'Alaska', AZ:'Arizona', AR:'Arkansas', CA:'California', CO:'Colorado', CT:'Connecticut', DE:'Delaware',
+        FL:'Florida', GA:'Georgia', HI:'Hawaii', ID:'Idaho', IL:'Illinois', IN:'Indiana', IA:'Iowa', KS:'Kansas', KY:'Kentucky', LA:'Louisiana',
+        ME:'Maine', MD:'Maryland', MA:'Massachusetts', MI:'Michigan', MN:'Minnesota', MS:'Mississippi', MO:'Missouri', MT:'Montana',
+        NE:'Nebraska', NV:'Nevada', NH:'New Hampshire', NJ:'New Jersey', NM:'New Mexico', NY:'New York', NC:'North Carolina',
+        ND:'North Dakota', OH:'Ohio', OK:'Oklahoma', OR:'Oregon', PA:'Pennsylvania', RI:'Rhode Island', SC:'South Carolina',
+        SD:'South Dakota', TN:'Tennessee', TX:'Texas', UT:'Utah', VT:'Vermont', VA:'Virginia', WA:'Washington', WV:'West Virginia',
+        WI:'Wisconsin', WY:'Wyoming', DC:'District of Columbia' };
+      const norm = x => (x || '').toLowerCase().replace(/[^a-z]/g, '');
+      const wanted = rest.map(x => norm(US[x.toUpperCase()] || x));
+      const fits = p => wanted.every(w => [p.admin1, p.admin2, p.country, p.country_code].some(v => {
+        const n = norm(v);
+        return n && (n === w || n.startsWith(w) || (w === 'usa' || w === 'us' ? p.country_code === 'US' : false));
+      }));
+      const p = results.find(fits) || (rest.length ? null : results[0]);
       if (!p) throw new Error('City not found: ' + W.city);
       return { lat: p.latitude, lon: p.longitude, name: p.name, country: p.country_code };
     }
@@ -511,7 +531,7 @@ fn settings(ctx: &PageContext) -> String {
     <select id="ntformat">{clock_options}</select></label>
   <label style="display:block; margin:4px 0"><input type="checkbox" id="ntweather" {show_weather}> Show the weather</label>
   <div style="margin:6px 0 4px 24px; display:flex; gap:8px; align-items:center; flex-wrap:wrap">
-    <input type="text" id="ntcity" value="{weather_city}" placeholder="City (leave empty to detect it)" style="width:260px">
+    <input type="text" id="ntcity" value="{weather_city}" placeholder="City, State (e.g. Jackson, MO). Empty: detect it" style="width:260px">
     <button id="ntcitysave">Save</button>
     <select id="ntunit">{unit_options}</select>
   </div>
