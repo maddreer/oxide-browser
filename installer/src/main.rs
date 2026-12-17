@@ -2,6 +2,8 @@
 // adds Start menu / desktop shortcuts, registers Oxide with Windows as a web browser (so it can be
 // picked as the default browser), and registers an uninstaller under Settings > Apps.
 // Run with --uninstall (Installed apps does this) to remove it again.
+// Oxide's updater runs it with --update --pid=<Oxide's process id>: no window; it waits for Oxide to close,
+// installs, and starts Oxide again (which reopens its tabs).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::{
@@ -150,9 +152,12 @@ fn register_browser(exe: &Path) -> Result<(), String> {
 }
 
 fn install(desktop: bool, proxy: &EventLoopProxy<Msg>) -> Result<String, String> {
-    let status = |s: &str| {
+    install_with(desktop, &|s: &str| {
         let _ = proxy.send_event(Msg::Status(s.to_string()));
-    };
+    })
+}
+
+fn install_with(desktop: bool, status: &dyn Fn(&str)) -> Result<String, String> {
     if PAYLOAD.is_empty() {
         return Err("This installer was built without Oxide inside it. Build Oxide first, then the installer.".into());
     }
@@ -328,7 +333,33 @@ window.done = (ok, text, uninstalling, notes) => {{
     )
 }
 
+/// --update: install without a window once Oxide has closed, then start it again. True if that worked;
+/// otherwise the normal setup window opens so the problem can be seen.
+fn quiet_update() -> bool {
+    let old_pid = std::env::args()
+        .find_map(|a| a.strip_prefix("--pid=").map(str::to_string))
+        .unwrap_or_default();
+    // Oxide is closing; its program file stays locked until it has. Try for up to 30 seconds.
+    for _ in 0..60 {
+        if install_with(false, &|_| {}).is_ok() {
+            let exe = install_dir().join(EXE);
+            let mut cmd = Command::new(exe);
+            if !old_pid.is_empty() {
+                // Makes the new Oxide wait for the old one and reopen its tabs.
+                cmd.arg(format!("--after-restart={old_pid}"));
+            }
+            let _ = cmd.spawn();
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    false
+}
+
 fn main() -> wry::Result<()> {
+    if std::env::args().any(|a| a == "--update") && quiet_update() {
+        return Ok(());
+    }
     let uninstalling = std::env::args().any(|a| a == "--uninstall");
     let already_installed = install_dir().join(EXE).exists();
     let event_loop = EventLoopBuilder::<Msg>::with_user_event().build();

@@ -55,6 +55,10 @@ pub struct Settings {
     pub ram_limit_mb: u32,
     /// When sleeping tabs isn't enough, unload them entirely.
     pub ram_hard_limit: bool,
+    /// Check GitHub for new versions (Oxide always asks before installing one).
+    pub auto_update: bool,
+    /// A version the user chose to skip.
+    pub skipped_version: String,
 }
 
 impl Default for Settings {
@@ -84,6 +88,8 @@ impl Default for Settings {
             smartscreen: true,
             ram_limit_mb: 0,
             ram_hard_limit: false,
+            auto_update: true,
+            skipped_version: String::new(),
         }
     }
 }

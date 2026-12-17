@@ -90,6 +90,7 @@ pub struct PageContext<'a> {
     pub installed: bool,
     /// Network settings were changed and take effect after a restart.
     pub restart_needed: bool,
+    pub update: &'a crate::updater::Status,
 }
 
 /// Returns (status, html) for a path like "/history".
@@ -541,6 +542,7 @@ fn settings(ctx: &PageContext) -> String {
 <div class="card" id="themes">{themes}</div>
 <p class="muted">Get more from the <a href="https://chromewebstore.google.com/category/themes">Chrome Web Store themes</a>:
    open a theme and click <b>Add to Oxide Browser</b> next to the address bar.</p>
+{updates}
 <h2>Default browser</h2>
 <div class="card">{default_browser}</div>
 <h2>Passwords</h2>
@@ -588,6 +590,7 @@ fn settings(ctx: &PageContext) -> String {
             })
             .collect::<String>(),
         ram_hard = if s.ram_hard_limit { "checked" } else { "" },
+        updates = updates_section(ctx),
         show_weather = if s.show_weather { "checked" } else { "" },
         weather_city = escape(&s.weather_city),
         clock_options = [("auto", "Like Windows"), ("12", "12-hour"), ("24", "24-hour")]
@@ -737,6 +740,43 @@ draw();"#,
         script_json(&json!(never))
     );
     page("Passwords", body, &script)
+}
+
+/// Settings → Updates.
+fn updates_section(ctx: &PageContext) -> String {
+    use crate::updater::{Status, CURRENT, REPO};
+    let (status, button) = match ctx.update {
+        Status::Idle => ("".to_string(), r#"<button id="updcheck">Check for updates</button>"#.to_string()),
+        Status::Checking => ("Checking for updates…".to_string(), String::new()),
+        Status::UpToDate => ("Oxide Browser is up to date.".to_string(), r#"<button id="updcheck">Check again</button>"#.to_string()),
+        Status::Available(r) => (
+            format!("Oxide Browser {} is available.", escape(&r.version)),
+            format!(r#"<button class="primary" id="updinstall">Update to {}</button> <a href="{}">What's new</a>"#, escape(&r.version), escape(&r.page)),
+        ),
+        Status::Downloading(r, pct) => (format!("Downloading Oxide Browser {}… {pct}%", escape(&r.version)), String::new()),
+        Status::Installing => ("Installing the update. Oxide will restart.".to_string(), String::new()),
+        Status::Failed(e) => (format!("The update didn't work: {}", escape(e)), r#"<button id="updcheck">Try again</button>"#.to_string()),
+    };
+    format!(
+        r#"<h2>Updates</h2>
+<div class="card">
+  <p><b>Oxide Browser {CURRENT}</b> · <a href="https://github.com/{REPO}/releases">All releases</a></p>
+  <p id="updstatus">{status}</p>
+  <div style="display:flex; gap:10px; align-items:center">{button}</div>
+  <label style="display:block; margin:12px 0 0"><input type="checkbox" id="updauto" {auto}> Check for updates automatically</label>
+  <div class="muted" style="margin-left:24px">Oxide asks before installing anything. Updates come from Oxide's GitHub releases and are
+    checked against GitHub's fingerprint (SHA-256) before they run.</div>
+</div>
+<script>
+(() => {{
+  const g = id => document.getElementById(id);
+  if (g('updcheck')) g('updcheck').onclick = () => act('check_updates');
+  if (g('updinstall')) g('updinstall').onclick = () => act('install_update');
+  g('updauto').onchange = e => act('set_auto_update', {{ on: e.target.checked }});
+}})();
+</script>"#,
+        auto = if ctx.store.settings.auto_update { "checked" } else { "" },
+    )
 }
 
 /// Settings → Proxy & VPN, and Security.

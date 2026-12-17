@@ -4,6 +4,7 @@
 mod filters;
 mod memory;
 mod network;
+mod updater;
 mod importer;
 mod instance;
 mod pages;
@@ -52,6 +53,7 @@ const PASSWORDS_JS: &str = include_str!("passwords.js");
 const PASSWORD_BAR_HEIGHT: f64 = 44.0;
 const BOOKMARKS_BAR_HEIGHT: f64 = 33.0;
 const FIND_BAR_HEIGHT: f64 = 41.0;
+const UPDATE_BAR_HEIGHT: f64 = 44.0;
 const SUGGESTION_ROW_HEIGHT: f64 = 34.0;
 const LOGO_PNG: &[u8] = include_bytes!("../assets/logo-128.png");
 const ICON_RGBA: &[u8] = include_bytes!("../assets/icon-64.rgba");
@@ -107,6 +109,12 @@ enum UserEvent {
     TearMove(i32, i32),
     /// The mouse button came up: the drag is over.
     TearEnd(i32, i32),
+    /// An update check finished (`manual`: the user clicked "Check for updates").
+    UpdateChecked { result: Result<Option<updater::Release>, String>, manual: bool },
+    /// Update download progress, in percent.
+    UpdateProgress(u8),
+    /// The update's installer was downloaded and checked (or failed).
+    UpdateDownloaded(Result<PathBuf, String>),
 }
 
 /// State that the built-in pages need. Shared with the custom-protocol handler, so it must be thread-safe.
@@ -127,6 +135,8 @@ struct Shared {
     procs: Arc<Mutex<std::collections::HashMap<u32, memory::ProcessLabel>>>,
     /// The open tabs, for the task manager.
     tab_info: Mutex<Vec<memory::TabInfo>>,
+    /// Update check / download state, for the update bar and Settings.
+    update: Mutex<updater::Status>,
     /// The WebView2 start-up arguments Oxide is running with (proxy, SmartScreen…).
     started_args: String,
 }
@@ -201,6 +211,8 @@ struct App {
     /// A hidden, ready-made window, so a tab pulled off the strip gets a window instantly (made when a tab drag starts).
     spare: Option<WinState>,
     want_spare: bool,
+    /// The update bar was closed with "Later" (it comes back at the next check).
+    update_bar_hidden: bool,
 }
 
 /// A tab dragged off its tab strip. While the mouse button is down it's either in its own window that follows
@@ -405,6 +417,7 @@ fn serve_internal(shared: &Shared, request: Request<Vec<u8>>) -> Response<Cow<'s
         let import = shared.import.lock().unwrap();
         let vault = shared.vault.lock().unwrap();
         let downloads = shared.downloads.lock().unwrap();
+        let update_status = shared.update.lock().unwrap().clone();
         let ctx = pages::PageContext {
             store: &store,
             extensions: &extensions,
@@ -418,6 +431,7 @@ fn serve_internal(shared: &Shared, request: Request<Vec<u8>>) -> Response<Cow<'s
             ntp_css: &ntp_css,
             installed: shared.installed,
             restart_needed: network::browser_args(&store.settings) != shared.started_args,
+            update: &update_status,
         };
         pages::render(&path, &ctx)
     };
@@ -473,7 +487,67 @@ impl App {
         if self.find_open {
             h += FIND_BAR_HEIGHT;
         }
+        if self.update_bar_state().is_some() {
+            h += UPDATE_BAR_HEIGHT;
+        }
         h
+    }
+
+    /// What the update bar shows, or None when it's hidden.
+    fn update_bar_state(&self) -> Option<Value> {
+        if self.update_bar_hidden {
+            return None;
+        }
+        match &*self.shared.update.lock().unwrap() {
+            updater::Status::Available(r) => Some(json!({"phase": "available", "version": r.version})),
+            updater::Status::Downloading(r, pct) => Some(json!({"phase": "downloading", "version": r.version, "progress": pct})),
+            updater::Status::Installing => Some(json!({"phase": "installing"})),
+            _ => None,
+        }
+    }
+
+    /// Asks GitHub for a newer version, in the background.
+    fn check_for_updates(&self, manual: bool) {
+        {
+            let mut status = self.shared.update.lock().unwrap();
+            if matches!(*status, updater::Status::Checking | updater::Status::Downloading(..) | updater::Status::Installing) {
+                return;
+            }
+            *status = updater::Status::Checking;
+        }
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = updater::check();
+            let _ = proxy.send_event(UserEvent::UpdateChecked { result, manual });
+        });
+    }
+
+    /// Downloads the available update and checks it; then `UpdateDownloaded` runs it.
+    fn start_update(&mut self) {
+        let release = match &*self.shared.update.lock().unwrap() {
+            updater::Status::Available(r) => r.clone(),
+            _ => return,
+        };
+        *self.shared.update.lock().unwrap() = updater::Status::Downloading(release.clone(), 0);
+        self.update_bar_hidden = false;
+        self.refresh_update_ui();
+        let p1 = self.proxy.clone();
+        let p2 = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = updater::download(&release, move |pct| {
+                let _ = p1.send_event(UserEvent::UpdateProgress(pct));
+            });
+            let _ = p2.send_event(UserEvent::UpdateDownloaded(result));
+        });
+    }
+
+    /// Redraws every window's toolbar (and its height) and the Settings page after an update state change.
+    fn refresh_update_ui(&mut self) {
+        self.for_all_windows(|app| {
+            app.layout();
+            app.sync_toolbar();
+        });
+        self.reload_internal_pages("settings");
     }
 
     fn toolbar_rect(&self) -> Rect {
@@ -1520,6 +1594,7 @@ impl App {
             "maximized": self.window.is_maximized(),
             "login": login,
             "store": store_state,
+            "update": self.update_bar_state(),
             "url": pages::display_url(&active.url),
             "canBack": can_back,
             "canForward": can_forward,
@@ -1779,6 +1854,31 @@ impl App {
                 }
                 _ => {}
             },
+            "upd" => match s("a").as_str() {
+                "install" => self.start_update(),
+                "notes" => {
+                    let page = match &*self.shared.update.lock().unwrap() {
+                        updater::Status::Available(r) | updater::Status::Downloading(r, _) => Some(r.page.clone()),
+                        _ => None,
+                    };
+                    if let Some(page) = page.filter(|p| p.starts_with("https://github.com/")) {
+                        self.new_tab(&page);
+                    }
+                }
+                "skip" => {
+                    if let updater::Status::Available(r) = &*self.shared.update.lock().unwrap() {
+                        let mut st = self.shared.store.lock().unwrap();
+                        st.settings.skipped_version = r.version.clone();
+                        st.save_settings();
+                    }
+                    self.update_bar_hidden = true;
+                    self.refresh_update_ui();
+                }
+                _ => {
+                    self.update_bar_hidden = true;
+                    self.refresh_update_ui();
+                }
+            },
             "pw" => {
                 let action = s("a");
                 let Some(index) = self.tabs.get(self.active).map(|_| self.active) else { return };
@@ -1897,6 +1997,16 @@ impl App {
         let store = self.shared.store.clone();
         match s("a").as_str() {
             "refresh_processes" => self.refresh_process_labels(),
+            "check_updates" => {
+                self.check_for_updates(true);
+                self.reload_internal_pages("settings");
+            }
+            "install_update" => self.start_update(),
+            "set_auto_update" => {
+                let mut st = store.lock().unwrap();
+                st.settings.auto_update = msg.get("on").and_then(Value::as_bool).unwrap_or(true);
+                st.save_settings();
+            }
             // Task manager buttons.
             "tm_activate" | "tm_sleep" | "tm_close" => {
                 let id = msg.get("id").and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -2516,9 +2626,68 @@ impl App {
                 drop(list);
                 self.reload_internal_pages("downloads");
             }
+            UserEvent::UpdateChecked { result, manual } => {
+                let skipped = self.shared.store.lock().unwrap().settings.skipped_version.clone();
+                let status = match result {
+                    Ok(Some(r)) if manual || r.version != skipped => {
+                        self.update_bar_hidden = false;
+                        updater::Status::Available(r)
+                    }
+                    Ok(_) => updater::Status::UpToDate,
+                    // A failed automatic check stays quiet; a manual one says what went wrong.
+                    Err(e) if manual => updater::Status::Failed(e),
+                    Err(_) => updater::Status::Idle,
+                };
+                *self.shared.update.lock().unwrap() = status;
+                self.refresh_update_ui();
+            }
+            UserEvent::UpdateProgress(pct) => {
+                let changed = {
+                    let mut status = self.shared.update.lock().unwrap();
+                    match &mut *status {
+                        updater::Status::Downloading(_, p) if *p != pct => {
+                            *p = pct;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if changed {
+                    let bar = self.update_bar_state();
+                    self.for_all_windows(|app| {
+                        let _ = app.toolbar.evaluate_script(&format!("window.rbUpdateBar && rbUpdateBar({})", json!(bar)));
+                    });
+                }
+            }
+            UserEvent::UpdateDownloaded(result) => match result {
+                Ok(installer) => {
+                    *self.shared.update.lock().unwrap() = updater::Status::Installing;
+                    self.refresh_update_ui();
+                    // The installer waits for Oxide to close, installs, then starts Oxide again with these tabs.
+                    match std::process::Command::new(&installer)
+                        .arg("--update")
+                        .arg(format!("--pid={}", std::process::id()))
+                        .spawn()
+                    {
+                        Ok(_) => self.quit = true,
+                        Err(e) => {
+                            *self.shared.update.lock().unwrap() = updater::Status::Failed(format!("couldn't start the installer ({e})"));
+                            self.refresh_update_ui();
+                        }
+                    }
+                }
+                Err(e) => {
+                    *self.shared.update.lock().unwrap() = updater::Status::Failed(e);
+                    self.update_bar_hidden = true;
+                    self.refresh_update_ui();
+                }
+            },
             UserEvent::TearMove(x, y) => self.tear_move(x, y),
             UserEvent::TearEnd(x, y) => self.tear_end(x, y),
             UserEvent::Tick(n) => {
+                if (n == 4 || n % 4320 == 0) && self.shared.store.lock().unwrap().settings.auto_update {
+                    self.check_for_updates(false);
+                }
                 self.for_all_windows(|app| {
                     app.enforce_ram_limit();
                     app.update_memory_chip();
@@ -2651,6 +2820,7 @@ fn main() -> wry::Result<()> {
         themes_dir: data_dir.join("themes"),
         procs: Arc::new(Mutex::new(std::collections::HashMap::new())),
         tab_info: Mutex::new(Vec::new()),
+        update: Mutex::new(updater::Status::Idle),
         started_args: network::browser_args(&Store::load(&data_dir).settings),
     });
     // Themes installed as extensions by older versions move to the themes folder.
@@ -2734,6 +2904,7 @@ fn main() -> wry::Result<()> {
         tear: None,
         spare: None,
         want_spare: false,
+        update_bar_hidden: false,
     };
     {
         // Memory figure every 5 seconds; memory saver checks the background tabs twice a minute.

@@ -21,6 +21,18 @@
   #pwbar { display: none; height: 44px; align-items: center; gap: 10px; padding: 0 14px; background: #1f2330;
     border-bottom: 1px solid #2b2d35; font-size: 13px; }
   #pwbar.show { display: flex; }
+  /* Update bar: same look as the password bar. */
+  #updbar { display: none; height: 44px; align-items: center; gap: 10px; padding: 0 14px; background: #1c2a24;
+            border-bottom: 1px solid #2c3d35; color: #dfe9e3; font-size: 13px; }
+  #updbar.show { display: flex; }
+  #updbar .msg { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #updbar button { height: 28px; padding: 0 14px; border-radius: 6px; border: 1px solid #3a4a42; background: #26332d;
+                   color: inherit; font: inherit; cursor: pointer; }
+  #updbar button.primary { background: #2f9e6b; border-color: #2f9e6b; color: #fff; }
+  #updbar .prog { display: none; width: 160px; height: 6px; border-radius: 3px; background: #2c3d35; overflow: hidden; }
+  #updbar .prog div { height: 100%; width: 0; background: #2f9e6b; transition: width .2s; }
+  #updbar.busy .prog { display: block; }
+  #updbar.busy button { display: none; }
   #pwbar .msg { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #pwbar button { height: 28px; padding: 0 14px; border-radius: 6px; border: 1px solid #3a3d48; background: #2b2e37;
     color: #e7e8ec; font: 13px "Segoe UI", system-ui, sans-serif; cursor: pointer; }
@@ -134,6 +146,14 @@
   <button id="pwnever">Never for this site</button>
   <button id="pwclose" title="Not now">✕</button>
 </div>
+<div id="updbar">
+  <span>⬆</span><span class="msg" id="updmsg"></span>
+  <div class="prog" id="updprog"><div></div></div>
+  <button class="primary" id="updinstall">Update now</button>
+  <button id="updnotes">What's new</button>
+  <button id="updskip">Skip this version</button>
+  <button id="updlater" title="Later">✕</button>
+</div>
 <div id="findbar">
   <input id="findq" placeholder="Find in page" spellcheck="false">
   <span id="findcount"></span>
@@ -197,6 +217,7 @@ function renderTabs() {
   }
 }
 function updateBars(s) {
+  window.rbUpdateBar(s.update);
   $('back').disabled = !s.canBack;
   $('fwd').disabled = !s.canForward;
   const loading = s.tabs.some(t => t.active && t.loading);
@@ -248,6 +269,22 @@ window.rbTheme = css => {
   if (!s) { s = document.createElement('style'); s.id = 'theme'; document.head.appendChild(s); }
   s.textContent = css;
 };
+// Update bar: a new version is available / downloading / installing.
+window.rbUpdateBar = u => {
+  const bar = $('updbar');
+  bar.classList.toggle('show', !!u);
+  if (!u) return;
+  const busy = u.phase !== 'available';
+  bar.classList.toggle('busy', busy);
+  $('updmsg').textContent = u.phase === 'available' ? `Oxide Browser ${u.version} is available.`
+    : u.phase === 'downloading' ? `Downloading Oxide Browser ${u.version}… ${u.progress || 0}%`
+    : 'Installing the update. Oxide will restart in a moment…';
+  $('updprog').firstElementChild.style.width = (u.phase === 'installing' ? 100 : (u.progress || 0)) + '%';
+};
+$('updinstall').onclick = () => send('upd', { a: 'install' });
+$('updnotes').onclick = () => send('upd', { a: 'notes' });
+$('updskip').onclick = () => send('upd', { a: 'skip' });
+$('updlater').onclick = () => send('upd', { a: 'later' });
 window.rbFocusAddress = () => { const a = $('addr'); a.focus(); a.select(); };
 
 // Tabs: click to switch, drag along the strip to reorder, drag off the strip to open in its own window

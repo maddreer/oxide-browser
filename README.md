@@ -56,6 +56,10 @@ unknown publisher because the installer isn't code-signed.
   is on, and "Check my IP address" shows what sites see. Changes apply after a one-click restart that reopens your tabs.
 - **SmartScreen**: Microsoft Defender SmartScreen warnings for phishing and malware sites and downloads are on
   (the wry library turns them off by default; Oxide turns them back on). It can be switched off in Settings.
+- **Automatic updates**: Oxide checks its GitHub releases when it starts and every few hours. When there's a new
+  version a bar offers **Update now**, **What's new**, **Skip this version** or **Later**; nothing installs without asking.
+  The download is checked against GitHub's SHA-256 fingerprint, then Oxide updates and reopens your tabs.
+  Settings → Updates shows the version, has "Check for updates", and can turn automatic checks off.
 - **Task manager** (Shift+Esc, or click the memory figure in the toolbar): every tab with its status (open, running,
   sleeping, unloaded, playing sound), memory and CPU, with buttons to go to, sleep or close it; running extensions;
   and Oxide's own processes explained in plain words. The total includes every process, so it matches Windows.
