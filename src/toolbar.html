@@ -1,0 +1,352 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; user-select: none;
+    background: #1b1c21; color: #e7e8ec; font: 13px "Segoe UI", system-ui, sans-serif; }
+  /* The tab strip is also the window's title bar: drag its empty space to move the window. */
+  #tabs { height: 36px; display: flex; align-items: flex-end; padding: 0 0 0 8px; gap: 2px; background: #121317; position: relative; }
+  #tabs.maximized { padding-left: 4px; }
+  #drag { flex: 1; align-self: stretch; min-width: 40px; }
+  #topedge { position: absolute; left: 0; right: 0; top: 0; height: 5px; cursor: ns-resize; z-index: 5; }
+  #tabs.maximized #topedge { display: none; }
+  .cap { width: 46px; height: 36px; border: none; background: none; color: #d2d4dc; align-self: flex-start;
+    display: flex; align-items: center; justify-content: center; flex: none; padding: 0; }
+  .cap:hover { background: #2b2e37; }
+  .cap#wclose:hover { background: #c42b1c; color: #fff; }
+  .cap svg { width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1; }
+  #pwbar { display: none; height: 44px; align-items: center; gap: 10px; padding: 0 14px; background: #1f2330;
+    border-bottom: 1px solid #2b2d35; font-size: 13px; }
+  #pwbar.show { display: flex; }
+  #pwbar .msg { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #pwbar button { height: 28px; padding: 0 14px; border-radius: 6px; border: 1px solid #3a3d48; background: #2b2e37;
+    color: #e7e8ec; font: 13px "Segoe UI", system-ui, sans-serif; cursor: pointer; }
+  #pwbar button.primary { background: #3d6cf0; border-color: #3d6cf0; color: #fff; }
+  #pwbar button:hover { filter: brightness(1.15); }
+  .tab { position: relative; height: 30px; flex: 0 1 220px; min-width: 48px; display: flex; align-items: center; gap: 8px;
+    padding: 0 6px 0 10px; border-radius: 8px 8px 0 0; color: #a9abb5; cursor: default; overflow: hidden; }
+  .tab:hover { background: #1f2026; color: #e7e8ec; }
+  .tab.active { background: #1b1c21; color: #e7e8ec; }
+  .tab img, .tab .spin { width: 16px; height: 16px; flex: none; }
+  .tab .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tab .c { flex: none; width: 20px; height: 20px; border: none; border-radius: 5px; background: none; color: inherit;
+    font-size: 14px; line-height: 20px; padding: 0; cursor: pointer; opacity: .7; }
+  .tab .c:hover { background: #3a3d48; opacity: 1; }
+  .spin { border: 2px solid #3a3d48; border-top-color: #5b8cff; border-radius: 50%; animation: s .8s linear infinite; }
+  @keyframes s { to { transform: rotate(360deg); } }
+  #newtab { height: 28px; width: 28px; margin-bottom: 2px; flex: none; border: none; border-radius: 7px; background: none;
+    color: #a9abb5; font-size: 20px; line-height: 26px; cursor: pointer; }
+  #newtab:hover { background: #2b2e37; color: #fff; }
+  #nav { height: 42px; display: flex; align-items: center; gap: 4px; padding: 0 8px; border-bottom: 1px solid #2b2d35; }
+  .b { height: 32px; min-width: 32px; border: none; border-radius: 8px; background: none; color: #d2d4dc; font-size: 17px;
+    cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0 6px; gap: 4px; }
+  .b:hover:not(:disabled) { background: #2b2e37; }
+  .b:disabled { opacity: .3; cursor: default; }
+  #mem { font-size: 12px; padding: 0 8px; opacity: .8; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #mem:empty { display: none; }
+  .b svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  #addr { flex: 1; height: 32px; border: 1px solid transparent; border-radius: 16px; background: #121317; color: #e7e8ec;
+    padding: 0 14px; font: 14px "Segoe UI", system-ui, sans-serif; outline: none; min-width: 80px; }
+  #addr:focus { border-color: #5b8cff; background: #0e0f12; }
+  #star.on { color: #ffc94d; }
+  #shield .n { font-size: 11px; font-weight: 600; min-width: 14px; }
+  #shield.on { color: #7fd99a; }
+  #shield.off { color: #8b8d96; }
+  #store { height: 28px; padding: 0 12px; border: none; border-radius: 14px; background: #3d6cf0; color: #fff;
+    font: 600 12px "Segoe UI", system-ui, sans-serif; cursor: pointer; white-space: nowrap; margin-left: 2px; }
+  #store:hover:not(:disabled) { background: #5580ff; }
+  #store:disabled { background: #2b2e37; color: #9fe0b4; cursor: default; }
+  #store[hidden] { display: none; }
+  .sep { width: 1px; height: 20px; background: #2e3038; margin: 0 4px; }
+  .tab.private .t::before { content: "🕶 "; }
+  /* Sleeping tabs (memory saver) are faded, like Edge. */
+  .tab.sleeping:not(.active) { opacity: .5; }
+  /* Bookmarks bar */
+  #bbar { display: none; height: 32px; align-items: center; gap: 2px; padding: 0 8px; border-bottom: 1px solid #2b2d35; overflow: hidden; }
+  #bbar.show { display: flex; }
+  #bbar a { display: flex; align-items: center; gap: 6px; max-width: 180px; height: 26px; padding: 0 8px; border-radius: 6px;
+    color: #d2d4dc; text-decoration: none; font-size: 12px; white-space: nowrap; flex: none; }
+  #bbar a:hover { background: #2b2e37; }
+  #bbar a img { width: 16px; height: 16px; }
+  #bbar a span { overflow: hidden; text-overflow: ellipsis; }
+  #bbar .empty { color: #8b8d96; font-size: 12px; }
+  /* Find bar */
+  #findbar { display: none; height: 40px; align-items: center; gap: 8px; padding: 0 14px; background: #1f2330; border-bottom: 1px solid #2b2d35; }
+  #findbar.show { display: flex; }
+  #findq { width: 280px; height: 28px; border-radius: 6px; border: 1px solid #3a3d48; background: #121317; color: #e7e8ec; padding: 0 10px; outline: none;
+    font: 13px "Segoe UI", system-ui, sans-serif; }
+  #findq:focus { border-color: #5b8cff; }
+  #findcount { color: #9a9ca6; font-size: 12px; min-width: 70px; }
+  /* Address bar suggestions (the toolbar grows over the page while these show) */
+  #suggest { display: none; position: absolute; left: 150px; right: 150px; background: #202228; border: 1px solid #3a3d48;
+    border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,.5); padding: 4px; z-index: 10; }
+  #suggest.show { display: block; }
+  .sg { display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 10px; border-radius: 7px; cursor: default; }
+  .sg.sel, .sg:hover { background: #2f3340; }
+  .sg .ic { width: 16px; text-align: center; color: #9a9ca6; flex: none; }
+  .sg .ti { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #e7e8ec; }
+  .sg .ur { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #7f9cff; font-size: 12px; flex: 1; min-width: 0; }
+</style>
+</head>
+<body>
+<div id="tabs">
+  <div id="topedge"></div>
+  <button id="newtab" title="New tab (Ctrl+T)">+</button>
+  <div id="drag"></div>
+  <button class="cap" id="wmin" title="Minimize"><svg viewBox="0 0 10 10"><path d="M0 5.5h10"/></svg></button>
+  <button class="cap" id="wmax" title="Maximize"></button>
+  <button class="cap" id="wclose" title="Close"><svg viewBox="0 0 10 10"><path d="M0 0l10 10M10 0L0 10"/></svg></button>
+</div>
+<div id="nav">
+  <button class="b" id="back" title="Back (Alt+Left)"><svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg></button>
+  <button class="b" id="fwd" title="Forward (Alt+Right)"><svg viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></svg></button>
+  <button class="b" id="reload" title="Reload (F5)"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg></button>
+  <button class="b" id="home" title="Home"><svg viewBox="0 0 24 24"><path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/></svg></button>
+  <input id="addr" spellcheck="false" placeholder="Search or type a web address">
+  <button id="store" hidden title="Install this extension">Add to Oxide Browser</button>
+  <button class="b" id="star" title="Bookmark this page">☆</button>
+  <button class="b" id="shield" title="Ad blocker"><svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/></svg><span class="n"></span></button>
+  <button class="b" id="mem" title="Memory used by Oxide (all processes). Click for the task manager (Shift+Esc)"></button>
+  <div class="sep"></div>
+  <button class="b" id="bookmarks" title="Bookmarks"><svg viewBox="0 0 24 24"><path d="M6 3h12v18l-6-4-6 4z"/></svg></button>
+  <button class="b" id="history" title="History"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></button>
+  <button class="b" id="extensions" title="Extensions"><svg viewBox="0 0 24 24"><path d="M9 3h4v3a2 2 0 1 0 4 0V3h4v8h-3a2 2 0 1 0 0 4h3v6H3V11h3a2 2 0 1 0 0-4H3V3z"/></svg></button>
+  <button class="b" id="downloads" title="Downloads (Ctrl+J)"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg></button>
+  <button class="b" id="passwords" title="Passwords"><svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3M15 8l2 2"/></svg></button>
+  <button class="b" id="settings" title="Settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0-1.2-2.9H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 2.9-1.2V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0 1.2 2.9H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.2 1.4z"/></svg></button>
+</div>
+<div id="bbar"></div>
+<div id="pwbar">
+  <span>🔑</span><span class="msg" id="pwmsg"></span>
+  <button class="primary" id="pwsave">Save</button>
+  <button id="pwnever">Never for this site</button>
+  <button id="pwclose" title="Not now">✕</button>
+</div>
+<div id="findbar">
+  <input id="findq" placeholder="Find in page" spellcheck="false">
+  <span id="findcount"></span>
+  <button class="b" id="findprev" title="Previous (Shift+Enter)"><svg viewBox="0 0 24 24"><path d="M18 15l-6-6-6 6"/></svg></button>
+  <button class="b" id="findnext" title="Next (Enter)"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button>
+  <button class="b" id="findclose" title="Close (Esc)"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+</div>
+<div id="suggest"></div>
+<script>
+const send = (t, extra) => window.ipc.postMessage(JSON.stringify(Object.assign({ t }, extra || {})));
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+let state = null;
+let editing = false;
+
+const RELOAD = $('reload').innerHTML;
+const STOP = '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+
+window.rbUpdate = s => {
+  state = s;
+  const tabs = $('tabs');
+  tabs.querySelectorAll('.tab').forEach(t => t.remove());
+  for (const t of s.tabs) {
+    const el = document.createElement('div');
+    el.className = 'tab' + (t.active ? ' active' : '') + (t.private ? ' private' : '') + (t.sleeping ? ' sleeping' : '');
+    if (t.sleeping) el.title = (t.title || t.url) + '\nSleeping to save memory. Click to wake it.';
+    el.dataset.id = t.id;
+    el.title = t.title || t.url;
+    const icon = t.loading
+      ? '<span class="spin"></span>'
+      : (t.fav ? `<img src="${esc(t.fav)}" onerror="this.style.visibility='hidden'">` : '<img style="visibility:hidden">');
+    el.innerHTML = `${icon}<span class="t">${esc(t.title || t.url || 'New Tab')}</span><button class="c" title="Close (Ctrl+W)">✕</button>`;
+    tabs.insertBefore(el, $('newtab'));
+  }
+  $('back').disabled = !s.canBack;
+  $('fwd').disabled = !s.canForward;
+  const loading = s.tabs.some(t => t.active && t.loading);
+  $('reload').innerHTML = loading ? STOP : RELOAD;
+  $('reload').title = loading ? 'Stop' : 'Reload (F5)';
+  if (!editing) $('addr').value = s.url;
+  $('star').textContent = s.bookmarked ? '★' : '☆';
+  $('star').className = 'b' + (s.bookmarked ? ' on' : '');
+  $('star').disabled = !s.canBookmark;
+  $('tabs').classList.toggle('maximized', !!s.maximized);
+  $('wmax').innerHTML = s.maximized
+    ? '<svg viewBox="0 0 10 10"><path d="M2 2V0h8v8H8M0 2h8v8H0z"/></svg>'
+    : '<svg viewBox="0 0 10 10"><path d="M0 0h10v10H0z"/></svg>';
+  $('wmax').title = s.maximized ? 'Restore' : 'Maximize';
+  const bar = $('pwbar');
+  bar.classList.toggle('show', !!s.login);
+  if (s.login) {
+    $('pwmsg').textContent = (s.login.update ? 'Update the saved password for ' : 'Save password for ')
+      + (s.login.username || 'this login') + ' on ' + s.login.host + '?';
+    $('pwsave').textContent = s.login.update ? 'Update' : 'Save';
+    $('pwnever').hidden = !!s.login.update;
+  }
+  const bb = $('bbar');
+  bb.classList.toggle('show', !!s.bookmarksBar);
+  if (s.bookmarksBar) {
+    bb.innerHTML = s.bookmarksBar.length
+      ? s.bookmarksBar.map(b => `<a href="#" data-url="${esc(b.url)}" title="${esc(b.title + '\n' + b.url)}"><img src="${esc(b.fav || '')}" onerror="this.style.visibility='hidden'"><span>${esc(b.title || b.url)}</span></a>`).join('')
+      : '<span class="empty">Bookmark pages with ☆ to see them here.</span>';
+  }
+  const fb = $('findbar');
+  const wasOpen = fb.classList.contains('show');
+  fb.classList.toggle('show', !!s.find);
+  if (s.find && !wasOpen) setTimeout(() => { $('findq').focus(); $('findq').select(); }, 0);
+  const store = $('store');
+  store.hidden = s.store === 'none';
+  store.disabled = s.store !== 'available';
+  store.textContent = s.store === 'installed' ? '✓ Installed' : s.store === 'installing' ? 'Installing…' : 'Add to Oxide Browser';
+  const sh = $('shield');
+  sh.className = 'b ' + (s.shield === 'on' ? 'on' : 'off');
+  sh.querySelector('.n').textContent = s.shield === 'on' && s.blocked ? s.blocked : '';
+  sh.title = s.shield === 'on' ? `Ad blocker is on (${s.blocked} blocked on this page). Click to turn it off for this site.`
+          : s.shield === 'site' ? 'Ad blocker is off for this site. Click to turn it back on.'
+          : 'Ad blocker is turned off in Settings.';
+};
+
+// Chrome theme: CSS made from the theme's colors and images (empty for Oxide's own look).
+window.rbTheme = css => {
+  let s = document.getElementById('theme');
+  if (!s) { s = document.createElement('style'); s.id = 'theme'; document.head.appendChild(s); }
+  s.textContent = css;
+};
+window.rbFocusAddress = () => { const a = $('addr'); a.focus(); a.select(); };
+
+$('tabs').addEventListener('mousedown', e => {
+  const tab = e.target.closest('.tab');
+  if (!tab) return;
+  const id = Number(tab.dataset.id);
+  if (e.button === 1 || e.target.classList.contains('c')) { e.preventDefault(); send('close', { id }); }
+  else if (e.button === 0) send('switch', { id });
+});
+$('newtab').onclick = () => send('new');
+$('wmin').onclick = () => send('win', { a: 'min' });
+$('wmax').onclick = () => send('win', { a: 'max' });
+$('wclose').onclick = () => send('win', { a: 'close' });
+$('topedge').addEventListener('mousedown', e => { if (e.button === 0) { e.preventDefault(); send('win', { a: 'resize_top' }); } });
+// Empty space in the tab strip moves the window; double-click maximizes, like Chrome.
+$('tabs').addEventListener('mousedown', e => {
+  if (e.button !== 0 || (e.target !== $('tabs') && e.target !== $('drag'))) return;
+  if (e.detail === 2) send('win', { a: 'max' });
+  else send('win', { a: 'drag' });
+});
+$('pwsave').onclick = () => send('pw', { a: 'save' });
+$('pwnever').onclick = () => send('pw', { a: 'never' });
+$('pwclose').onclick = () => send('pw', { a: 'dismiss' });
+$('back').onclick = () => send('back');
+$('fwd').onclick = () => send('forward');
+$('reload').onclick = () => send(state && state.tabs.some(t => t.active && t.loading) ? 'stop' : 'reload');
+$('home').onclick = () => send('home');
+$('star').onclick = () => send('bookmark');
+$('store').onclick = () => send('install_ext');
+$('shield').onclick = () => send('shield');
+window.rbMemory = text => { $('mem').textContent = text; };
+$('mem').onclick = () => send('key', { k: 'taskmgr' });
+for (const page of ['bookmarks', 'history', 'downloads', 'passwords', 'extensions', 'settings']) $(page).onclick = () => send('open', { url: 'oxide://' + page });
+
+const addr = $('addr');
+let suggestions = [], sel = -1, typed = '';
+function closeSuggest() {
+  if (!$('suggest').classList.contains('show')) return;
+  $('suggest').classList.remove('show');
+  suggestions = []; sel = -1;
+  send('suggest_close');
+}
+window.rbSuggest = (forText, list) => {
+  if (forText !== addr.value || document.activeElement !== addr) return;
+  suggestions = list; sel = -1;
+  const box = $('suggest');
+  box.style.top = ($('nav').offsetTop + 40) + 'px';
+  box.innerHTML = list.map((s, i) => `<div class="sg" data-i="${i}"><span class="ic">${s.kind === 'search' ? '🔍' : s.kind === 'bookmark' ? '★' : '🕘'}</span>
+    <span class="ti">${esc(s.title)}</span>${s.kind === 'search' ? '' : `<span class="ur">${esc(s.url)}</span>`}</div>`).join('');
+  box.classList.toggle('show', list.length > 0);
+};
+function highlight() {
+  document.querySelectorAll('.sg').forEach((el, i) => el.classList.toggle('sel', i === sel));
+  if (sel >= 0) addr.value = suggestions[sel].kind === 'search' ? typed : suggestions[sel].url;
+}
+function go(text) { editing = false; closeSuggest(); send('navigate', { text }); addr.blur(); }
+$('suggest').addEventListener('mousedown', e => {
+  e.preventDefault();
+  const row = e.target.closest('.sg'); if (!row) return;
+  const s = suggestions[Number(row.dataset.i)];
+  go(s.kind === 'search' ? typed : s.url);
+});
+addr.addEventListener('focus', () => { editing = true; setTimeout(() => addr.select(), 0); });
+addr.addEventListener('blur', () => { editing = false; closeSuggest(); if (state) addr.value = state.url; });
+let suggestTimer = null;
+addr.addEventListener('input', () => {
+  typed = addr.value;
+  clearTimeout(suggestTimer);
+  if (!typed.trim()) { closeSuggest(); return; }
+  suggestTimer = setTimeout(() => send('suggest', { text: typed }), 60);
+});
+addr.addEventListener('keydown', e => {
+  if (e.key === 'Enter') go(addr.value);
+  else if (e.key === 'Escape') { editing = false; closeSuggest(); if (state) addr.value = state.url; addr.blur(); }
+  else if (e.key === 'ArrowDown' && suggestions.length) { e.preventDefault(); sel = Math.min(sel + 1, suggestions.length - 1); highlight(); }
+  else if (e.key === 'ArrowUp' && suggestions.length) { e.preventDefault(); sel = Math.max(sel - 1, -1); if (sel < 0) addr.value = typed; highlight(); }
+});
+
+// Bookmarks bar: click opens here, middle-click or Ctrl+click opens a new tab.
+$('bbar').addEventListener('click', e => {
+  const a = e.target.closest('a'); if (!a) return;
+  e.preventDefault();
+  send(e.ctrlKey ? 'open_tab' : 'navigate', { text: a.dataset.url, url: a.dataset.url });
+});
+$('bbar').addEventListener('auxclick', e => {
+  const a = e.target.closest('a'); if (!a || e.button !== 1) return;
+  e.preventDefault(); send('open_tab', { url: a.dataset.url });
+});
+
+// Find in page
+const findq = $('findq');
+let findTimer = null;
+const find = back => send('find', { q: findq.value, back: !!back });
+findq.addEventListener('input', () => { clearTimeout(findTimer); findTimer = setTimeout(() => send('find', { q: findq.value, fresh: true }), 120); });
+findq.addEventListener('keydown', e => {
+  if (e.key === 'Enter') { e.preventDefault(); find(e.shiftKey); }
+  else if (e.key === 'Escape') send('find_close');
+});
+$('findnext').onclick = () => find(false);
+$('findprev').onclick = () => find(true);
+$('findclose').onclick = () => send('find_close');
+window.rbFindCount = (q, n) => { if (q === findq.value) $('findcount').textContent = q ? (n ? n + ' found' : 'No results') : ''; };
+
+// Chrome's keyboard shortcuts. The same list is in content.js for when a web page has focus.
+function shortcut(e) {
+  const k = (e.key || '').toLowerCase(), c = e.ctrlKey && !e.altKey, cs = c && e.shiftKey;
+  if (cs && k === 't') return 'reopen';
+  if (cs && k === 'n') return 'private';
+  if (cs && k === 'b') return 'bbar';
+  if (cs && k === 'delete') return 'clear';
+  if (c && !e.shiftKey && (k === 't' || k === 'n')) return 'newtab';
+  if (c && (k === 'w' || k === 'f4')) return 'close';
+  if (c && k === 'l' || k === 'f6' || (e.altKey && k === 'd')) return 'focus';
+  if (c && k === 'tab') return e.shiftKey ? 'prev' : 'next';
+  if (c && (k === 'pagedown')) return 'next';
+  if (c && (k === 'pageup')) return 'prev';
+  if (c && k === 'd') return 'bookmark';
+  if (c && (k === 'f' || k === 'g') || k === 'f3') return 'find';
+  if (c && k === 'h') return 'history';
+  if (c && k === 'j') return 'downloads';
+  if (e.shiftKey && !c && k === 'escape') return 'taskmgr';
+  if (c && /^[1-9]$/.test(k)) return 'tab' + k;
+  if (k === 'f11') return 'fullscreen';
+  if (k === 'f12' || (cs && k === 'i')) return 'devtools';
+  return null;
+}
+window.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  const action = shortcut(e);
+  if (action === 'focus') { e.preventDefault(); window.rbFocusAddress(); }
+  else if (action) { e.preventDefault(); send('key', { k: action }); }
+  else if (k === 'f5' || (e.ctrlKey && k === 'r')) { e.preventDefault(); send('reload'); }
+  else if (e.altKey && k === 'arrowleft') { e.preventDefault(); send('back'); }
+  else if (e.altKey && k === 'arrowright') { e.preventDefault(); send('forward'); }
+});
+document.addEventListener('contextmenu', e => { if (e.target !== addr) e.preventDefault(); });
+send('ready');
+</script>
+</body>
+</html>

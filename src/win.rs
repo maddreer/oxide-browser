@@ -1,0 +1,791 @@
+//! Windows-only parts that talk to WebView2 directly: network-level ad blocking,
+//! back/forward/stop, and loading browser extensions.
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet, VecDeque},
+    fs,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
+
+use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
+use windows::core::{Interface, BOOL, HSTRING, PWSTR};
+use wry::{WebView, WebViewExtWindows};
+
+use crate::{
+    filters::{self, SharedEngine},
+    webstore,
+    pages::{ExtensionInfo, INTERNAL_PREFIX},
+    storage::Store,
+};
+
+fn request_type(context: COREWEBVIEW2_WEB_RESOURCE_CONTEXT, is_main_document: bool) -> &'static str {
+    let c = context;
+    if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
+        if is_main_document { "document" } else { "subdocument" }
+    } else if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET {
+        "stylesheet"
+    } else if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE {
+        "image"
+    } else if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA || c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_TEXT_TRACK {
+        "media"
+    } else if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT {
+        "font"
+    } else if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT {
+        "script"
+    } else if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST || c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH {
+        "xhr"
+    } else if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING {
+        "ping"
+    } else if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET {
+        "websocket"
+    } else if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MANIFEST {
+        "web_manifest"
+    } else if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT {
+        "csp_report"
+    } else {
+        "other"
+    }
+}
+
+/// Checks every request a tab makes and answers blocked ones with an empty 403 before they hit the network.
+pub fn install_adblock(
+    webview: &WebView,
+    engine: SharedEngine,
+    store: Arc<Mutex<Store>>,
+    pending_main_url: Rc<RefCell<String>>,
+    blocked: Rc<Cell<u32>>,
+    on_blocked: impl Fn() + 'static,
+) -> windows::core::Result<()> {
+    unsafe {
+        let core = webview.webview();
+        let env = webview.environment();
+        let all = HSTRING::from("*");
+        // The newer API also sees requests from iframes and workers.
+        match core.cast::<ICoreWebView2_22>() {
+            Ok(core22) => core22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                &all,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+            )?,
+            Err(_) => core.AddWebResourceRequestedFilter(&all, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?,
+        }
+
+        let mut token = 0i64;
+        core.add_WebResourceRequested(
+            &WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {
+                let (Some(sender), Some(args)) = (sender, args) else { return Ok(()) };
+
+                let request = args.Request()?;
+                let mut uri = PWSTR::null();
+                request.Uri(&mut uri)?;
+                let uri = take_pwstr(uri);
+                if !(uri.starts_with("http://") || uri.starts_with("https://")) || uri.starts_with(INTERNAL_PREFIX) {
+                    return Ok(());
+                }
+
+                let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+                args.ResourceContext(&mut context)?;
+                let is_main = *pending_main_url.borrow() == uri;
+                let kind = request_type(context, is_main);
+                // Never block a page the user is navigating to.
+                if kind == "document" {
+                    return Ok(());
+                }
+
+                let mut source = PWSTR::null();
+                sender.Source(&mut source)?;
+                let mut source = take_pwstr(source);
+                if !source.starts_with("http") {
+                    source = uri.clone();
+                }
+
+                let active = store.lock().map(|s| s.adblock_active_for(&source)).unwrap_or(false);
+                if !active {
+                    return Ok(());
+                }
+                let block = match engine.read() {
+                    Ok(guard) => match guard.as_ref() {
+                        Some(engine) => filters::should_block(engine, &uri, &source, kind),
+                        None => false,
+                    },
+                    Err(_) => false,
+                };
+                if block {
+                    let response = env.CreateWebResourceResponse(
+                        None::<&windows::Win32::System::Com::IStream>,
+                        403,
+                        &HSTRING::from("Blocked"),
+                        &HSTRING::new(),
+                    )?;
+                    args.SetResponse(&response)?;
+                    blocked.set(blocked.get() + 1);
+                    on_blocked();
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+    Ok(())
+}
+
+pub fn go_back(webview: &WebView) {
+    unsafe {
+        let _ = webview.webview().GoBack();
+    }
+}
+
+pub fn go_forward(webview: &WebView) {
+    unsafe {
+        let _ = webview.webview().GoForward();
+    }
+}
+
+pub fn stop(webview: &WebView) {
+    unsafe {
+        let _ = webview.webview().Stop();
+    }
+}
+
+/// (can go back, can go forward)
+pub fn history_state(webview: &WebView) -> (bool, bool) {
+    unsafe {
+        let core = webview.webview();
+        let mut back = BOOL::default();
+        let mut forward = BOOL::default();
+        let _ = core.CanGoBack(&mut back);
+        let _ = core.CanGoForward(&mut forward);
+        (back.as_bool(), forward.as_bool())
+    }
+}
+
+fn extension_folders(dir: &Path) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.join("manifest.json").is_file())
+                .collect()
+        })
+        .unwrap_or_default();
+    folders.sort();
+    folders
+}
+
+fn folder_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn display_name(ext: &ICoreWebView2BrowserExtension, folder: &Path) -> String {
+    unsafe {
+        let mut name = PWSTR::null();
+        if ext.Name(&mut name).is_ok() {
+            let name = take_pwstr(name);
+            if !name.is_empty() && !name.starts_with("__MSG_") {
+                return name;
+            }
+        }
+    }
+    webstore::manifest_name(folder).unwrap_or_else(|| folder_name(folder))
+}
+
+fn ext_id(ext: &ICoreWebView2BrowserExtension) -> String {
+    unsafe {
+        let mut id = PWSTR::null();
+        if ext.Id(&mut id).is_ok() {
+            return take_pwstr(id);
+        }
+    }
+    String::new()
+}
+
+fn ext_enabled(ext: &ICoreWebView2BrowserExtension) -> bool {
+    unsafe {
+        let mut on = BOOL::default();
+        ext.IsEnabled(&mut on).is_ok() && on.as_bool()
+    }
+}
+
+/// folder path -> WebView2 extension id, remembered between runs.
+fn load_map(path: &Path) -> HashMap<String, String> {
+    fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn save_map(path: &Path, map: &HashMap<String, String>) {
+    if let Ok(text) = serde_json::to_string_pretty(map) {
+        let _ = fs::write(path, text);
+    }
+}
+
+/// Creates or updates the status entry for one extension folder.
+pub fn set_status(
+    status: &Arc<Mutex<Vec<ExtensionInfo>>>,
+    folder: &str,
+    update: impl FnOnce(&mut ExtensionInfo),
+) {
+    if let Ok(mut list) = status.lock() {
+        let index = match list.iter().position(|e| e.folder == folder) {
+            Some(i) => i,
+            None => {
+                list.push(ExtensionInfo {
+                    folder: folder.to_string(),
+                    name: folder.to_string(),
+                    status: String::new(),
+                    id: String::new(),
+                    enabled: true,
+                });
+                list.len() - 1
+            }
+        };
+        update(&mut list[index]);
+    }
+}
+
+fn profile(webview: &WebView) -> windows::core::Result<ICoreWebView2Profile7> {
+    unsafe { webview.webview().cast::<ICoreWebView2_13>()?.Profile()?.cast::<ICoreWebView2Profile7>() }
+}
+
+// Extensions are installed one at a time: WebView2 can crash when many are added at once, and
+// loading them in turn tells us exactly which one caused a crash.
+type Job = Box<dyn FnOnce(Box<dyn FnOnce()>)>;
+thread_local! {
+    static QUEUE: RefCell<VecDeque<Job>> = RefCell::new(VecDeque::new());
+    static BUSY: Cell<bool> = const { Cell::new(false) };
+}
+
+fn enqueue(job: Job) {
+    QUEUE.with(|q| q.borrow_mut().push_back(job));
+    pump();
+}
+
+fn pump() {
+    if BUSY.with(|b| b.get()) {
+        return;
+    }
+    let Some(job) = QUEUE.with(|q| q.borrow_mut().pop_front()) else { return };
+    BUSY.with(|b| b.set(true));
+    job(Box::new(|| {
+        BUSY.with(|b| b.set(false));
+        pump();
+    }));
+}
+
+/// Marker files next to an extension's folder: "<folder>.loading" while it's being installed,
+/// renamed to "<folder>.crashed" at the next start if the browser crashed during the install.
+fn marker(folder: &Path, kind: &str) -> PathBuf {
+    let mut name = folder.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(format!(".{kind}"));
+    folder.with_file_name(name)
+}
+
+pub const CRASHED: &str = "Crashed: this extension crashed the browser, so Oxide turned it off";
+
+/// Installs the unpacked extension in `folder` into the browser profile. Works while the browser runs.
+pub fn add_extension(
+    webview: &WebView,
+    folder: PathBuf,
+    status: Arc<Mutex<Vec<ExtensionInfo>>>,
+    map_path: PathBuf,
+    on_done: impl FnOnce() + 'static,
+) {
+    add_extension_to(profile(webview), folder, status, map_path, on_done);
+}
+
+fn add_extension_to(
+    profile: windows::core::Result<ICoreWebView2Profile7>,
+    folder: PathBuf,
+    status: Arc<Mutex<Vec<ExtensionInfo>>>,
+    map_path: PathBuf,
+    on_done: impl FnOnce() + 'static,
+) {
+    let short = folder_name(&folder);
+    set_status(&status, &short, |e| e.status = "Installing…".into());
+    enqueue(Box::new(move |done| {
+        let fail = |status: &Arc<Mutex<Vec<ExtensionInfo>>>, msg: String| set_status(status, &short, |s| s.status = msg);
+        let profile = match profile {
+            Ok(p) => p,
+            Err(e) => {
+                fail(&status, format!("Error: {}", e.message()));
+                on_done();
+                done();
+                return;
+            }
+        };
+        let loading = marker(&folder, "loading");
+        let _ = fs::write(&loading, b"");
+        let status_cb = status.clone();
+        let folder_cb = folder.clone();
+        let short_cb = short.clone();
+        let loading_cb = loading.clone();
+        // done() must run exactly once, from the callback or right here if the call fails.
+        let done = Rc::new(RefCell::new(Some(done)));
+        let done_cb = done.clone();
+        let on_done = Rc::new(RefCell::new(Some(on_done)));
+        let on_done_cb = on_done.clone();
+        let result = unsafe {
+            profile.AddBrowserExtension(
+                &HSTRING::from(folder.as_path()),
+                &ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |result, ext| {
+                    let _ = fs::remove_file(&loading_cb);
+                    match (result, ext) {
+                        (Ok(()), Some(ext)) => {
+                            let id = ext_id(&ext);
+                            let name = display_name(&ext, &folder_cb);
+                            let enabled = ext_enabled(&ext);
+                            set_status(&status_cb, &short_cb, |e| {
+                                e.name = name;
+                                e.id = id.clone();
+                                e.enabled = enabled;
+                                e.status = "Loaded".into();
+                            });
+                            let mut map = load_map(&map_path);
+                            map.insert(folder_cb.to_string_lossy().into_owned(), id);
+                            save_map(&map_path, &map);
+                        }
+                        (Err(e), _) => set_status(&status_cb, &short_cb, |s| s.status = format!("Error: {}", e.message())),
+                        _ => set_status(&status_cb, &short_cb, |s| s.status = "Error: not loaded".into()),
+                    }
+                    if let Some(f) = on_done_cb.borrow_mut().take() {
+                        f();
+                    }
+                    if let Some(d) = done_cb.borrow_mut().take() {
+                        d();
+                    }
+                    Ok(())
+                })),
+            )
+        };
+        if let Err(e) = result {
+            let _ = fs::remove_file(&loading);
+            fail(&status, format!("Error: {}", e.message()));
+            if let Some(f) = on_done.borrow_mut().take() {
+                f();
+            }
+            if let Some(d) = done.borrow_mut().take() {
+                d();
+            }
+        }
+    }));
+}
+
+/// Lets a crashed extension be loaded again.
+pub fn retry_extension(
+    webview: &WebView,
+    folder: PathBuf,
+    status: Arc<Mutex<Vec<ExtensionInfo>>>,
+    map_path: PathBuf,
+    on_done: impl FnOnce() + 'static,
+) {
+    let _ = fs::remove_file(marker(&folder, "crashed"));
+    add_extension(webview, folder, status, map_path, on_done);
+}
+
+/// Runs `action` on the installed extension with this id, if there is one.
+fn with_installed(
+    webview: &WebView,
+    id: String,
+    action: impl FnOnce(Option<ICoreWebView2BrowserExtension>) + 'static,
+) -> windows::core::Result<()> {
+    let profile = profile(webview)?;
+    unsafe {
+        profile.GetBrowserExtensions(&ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(
+            move |result, list| {
+                let mut found = None;
+                if let (Ok(()), Some(list)) = (result, list) {
+                    let mut count = 0u32;
+                    let _ = list.Count(&mut count);
+                    for i in 0..count {
+                        if let Ok(ext) = list.GetValueAtIndex(i) {
+                            if ext_id(&ext) == id {
+                                found = Some(ext);
+                                break;
+                            }
+                        }
+                    }
+                }
+                action(found);
+                Ok(())
+            },
+        )))
+    }
+}
+
+/// Uninstalls the extension and deletes its folder.
+pub fn remove_extension(
+    webview: &WebView,
+    folder: PathBuf,
+    status: Arc<Mutex<Vec<ExtensionInfo>>>,
+    map_path: PathBuf,
+    on_done: impl FnOnce() + 'static,
+) {
+    let key = folder.to_string_lossy().into_owned();
+    let short = folder_name(&folder);
+    let id = load_map(&map_path).get(&key).cloned().unwrap_or_default();
+    set_status(&status, &short, |e| e.status = "Removing…".into());
+
+    let finish = {
+        let status = status.clone();
+        let short = short.clone();
+        move || {
+            let _ = fs::remove_file(marker(&folder, "crashed"));
+            let _ = fs::remove_file(marker(&folder, "loading"));
+            let _ = fs::remove_dir_all(&folder);
+            let mut map = load_map(&map_path);
+            map.remove(&key);
+            save_map(&map_path, &map);
+            if let Ok(mut list) = status.lock() {
+                list.retain(|e| e.folder != short);
+            }
+            on_done();
+        }
+    };
+    let finish = Rc::new(RefCell::new(Some(finish)));
+    let finish_cb = finish.clone();
+    let result = with_installed(webview, id, move |ext| {
+        let run = move || {
+            if let Some(f) = finish_cb.borrow_mut().take() {
+                f();
+            }
+        };
+        match ext {
+            Some(ext) => unsafe {
+                let run = Rc::new(RefCell::new(Some(run)));
+                let run_cb = run.clone();
+                let removed = ext.Remove(&BrowserExtensionRemoveCompletedHandler::create(Box::new(move |_| {
+                    if let Some(r) = run_cb.borrow_mut().take() {
+                        r();
+                    }
+                    Ok(())
+                })));
+                if removed.is_err() {
+                    if let Some(r) = run.borrow_mut().take() {
+                        r();
+                    }
+                }
+            },
+            None => run(),
+        }
+    });
+    if result.is_err() {
+        if let Some(f) = finish.borrow_mut().take() {
+            f();
+        }
+    }
+}
+
+/// Switches an installed extension on or off.
+pub fn set_extension_enabled(
+    webview: &WebView,
+    folder_short: String,
+    id: String,
+    on: bool,
+    status: Arc<Mutex<Vec<ExtensionInfo>>>,
+    on_done: impl FnOnce() + 'static,
+) {
+    let _ = with_installed(webview, id, move |ext| {
+        if let Some(ext) = ext {
+            unsafe {
+                let _ = ext.Enable(
+                    on,
+                    &BrowserExtensionEnableCompletedHandler::create(Box::new(move |result| {
+                        if result.is_ok() {
+                            set_status(&status, &folder_short, |e| e.enabled = on);
+                        }
+                        on_done();
+                        Ok(())
+                    })),
+                );
+            }
+        }
+    });
+}
+
+/// At startup: makes the installed extensions match the folders in `ext_dir`. New folders are
+/// installed, extensions whose folder was deleted are removed. Installed extensions keep their settings.
+/// An extension that crashed the browser while being installed is turned off.
+pub fn sync_extensions(
+    webview: &WebView,
+    ext_dir: PathBuf,
+    map_path: PathBuf,
+    status: Arc<Mutex<Vec<ExtensionInfo>>>,
+    on_change: impl Fn() + Clone + 'static,
+) -> windows::core::Result<()> {
+    let folders = extension_folders(&ext_dir);
+    let saved = load_map(&map_path);
+    // A ".loading" marker left over means the browser died while installing that extension.
+    for folder in &folders {
+        let loading = marker(folder, "loading");
+        if loading.exists() {
+            let _ = fs::rename(&loading, marker(folder, "crashed"));
+        }
+    }
+    if let Ok(mut list) = status.lock() {
+        *list = folders
+            .iter()
+            .map(|f| ExtensionInfo {
+                folder: folder_name(f),
+                name: webstore::manifest_name(f).unwrap_or_else(|| folder_name(f)),
+                status: match webstore::unsupported_reason(f) {
+                    Some(reason) => format!("Not supported: {reason}"),
+                    None if marker(f, "crashed").exists() => CRASHED.into(),
+                    None => "Loading…".into(),
+                },
+                id: String::new(),
+                enabled: true,
+            })
+            .collect();
+    }
+
+    let profile = profile(webview)?;
+    let profile_for_add = profile.clone();
+    unsafe {
+        profile.GetBrowserExtensions(&ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(
+            move |result, list| {
+                result?;
+                let mut installed: HashMap<String, ICoreWebView2BrowserExtension> = HashMap::new();
+                if let Some(list) = list {
+                    let mut count = 0u32;
+                    list.Count(&mut count)?;
+                    for i in 0..count {
+                        let ext = list.GetValueAtIndex(i)?;
+                        installed.insert(ext_id(&ext), ext);
+                    }
+                }
+
+                // Keep only extensions whose folder still exists and didn't crash.
+                let skip = |f: &PathBuf| marker(f, "crashed").exists() || webstore::unsupported_reason(f).is_some();
+                let wanted: HashSet<String> = folders
+                    .iter()
+                    .filter(|f| !skip(f))
+                    .filter_map(|f| saved.get(&f.to_string_lossy().into_owned()).cloned())
+                    .collect();
+                for (id, ext) in &installed {
+                    if !wanted.contains(id) {
+                        let _ = ext.Remove(&BrowserExtensionRemoveCompletedHandler::create(Box::new(|_| Ok(()))));
+                    }
+                }
+
+                let mut map = HashMap::new();
+                let mut to_add = Vec::new();
+                for folder in &folders {
+                    if skip(folder) {
+                        continue;
+                    }
+                    let key = folder.to_string_lossy().into_owned();
+                    let short = folder_name(folder);
+                    match saved.get(&key).and_then(|id| installed.get(id)) {
+                        Some(ext) => {
+                            let (id, name, enabled) = (ext_id(ext), display_name(ext, folder), ext_enabled(ext));
+                            set_status(&status, &short, |e| {
+                                e.id = id.clone();
+                                e.name = name;
+                                e.enabled = enabled;
+                                e.status = "Loaded".into();
+                            });
+                            map.insert(key, id);
+                        }
+                        None => to_add.push(folder.clone()),
+                    }
+                }
+                save_map(&map_path, &map);
+                for folder in to_add {
+                    let on_change = on_change.clone();
+                    add_extension_to(Ok(profile_for_add.clone()), folder, status.clone(), map_path.clone(), move || on_change());
+                }
+                on_change();
+                Ok(())
+            },
+        )))?;
+    }
+    Ok(())
+}
+
+/// Calls `on_crash` if WebView2's browser process dies (every tab goes blank when that happens).
+pub fn on_browser_crash(webview: &WebView, on_crash: impl Fn() + 'static) {
+    unsafe {
+        let mut token = 0i64;
+        let _ = webview.webview().add_ProcessFailed(
+            &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                    if args.ProcessFailedKind(&mut kind).is_ok() && kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+                        on_crash();
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+    }
+}
+
+/// Adds a script that runs at the start of every page this tab loads from now on.
+pub fn add_document_script(webview: &WebView, js: &str) {
+    unsafe {
+        let _ = webview.webview().AddScriptToExecuteOnDocumentCreated(
+            &HSTRING::from(js),
+            &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(()))),
+        );
+    }
+}
+
+/// Calls `on_change(true)` when the page enters fullscreen (a video's fullscreen button) and `false` when it leaves.
+pub fn on_fullscreen_change(webview: &WebView, on_change: impl Fn(bool) + 'static) {
+    unsafe {
+        let mut token = 0i64;
+        let _ = webview.webview().add_ContainsFullScreenElementChanged(
+            &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _| {
+                if let Some(core) = sender {
+                    let mut full = BOOL::default();
+                    if core.ContainsFullScreenElement(&mut full).is_ok() {
+                        on_change(full.as_bool());
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+    }
+}
+
+/// Puts a web view above its sibling web views (used so the address-bar suggestions can overlap the page).
+pub fn bring_to_front(webview: &WebView) {
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
+    unsafe {
+        let _ = SetWindowPos(webview.hwnd(), Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+/// Is this tab playing sound (music, a video)? Such tabs are never put to sleep.
+pub fn is_playing_audio(webview: &WebView) -> bool {
+    unsafe {
+        let Ok(core8) = webview.webview().cast::<ICoreWebView2_8>() else { return false };
+        let mut playing = BOOL::default();
+        core8.IsDocumentPlayingAudio(&mut playing).is_ok() && playing.as_bool()
+    }
+}
+
+/// Puts a hidden tab to sleep: its scripts and timers stop and WebView2 frees what memory it can.
+/// It wakes up by itself when shown again.
+pub fn sleep_tab(webview: &WebView) {
+    unsafe {
+        if let Ok(core3) = webview.webview().cast::<ICoreWebView2_3>() {
+            let _ = core3.TrySuspend(&TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(()))));
+        }
+    }
+}
+
+pub fn wake_tab(webview: &WebView) {
+    unsafe {
+        if let Ok(core3) = webview.webview().cast::<ICoreWebView2_3>() {
+            let _ = core3.Resume();
+        }
+    }
+}
+
+/// Asks WebView2 to keep a background tab's memory use low (or back to normal when it's shown).
+pub fn set_low_memory(webview: &WebView, low: bool) {
+    let _ = webview.set_memory_usage_level(if low { wry::MemoryUsageLevel::Low } else { wry::MemoryUsageLevel::Normal });
+}
+
+/// Asks WebView2 which of its processes is which (GPU, renderer…) and which pages each renderer draws.
+/// `tabs` is (address, title) of every open tab; the answer is written to `out`.
+pub fn refresh_process_labels(
+    webview: &WebView,
+    tabs: Vec<(String, String)>,
+    out: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u32, crate::memory::ProcessLabel>>>,
+) {
+    fn kind_name(kind: COREWEBVIEW2_PROCESS_KIND) -> &'static str {
+        match kind {
+            COREWEBVIEW2_PROCESS_KIND_BROWSER => "WebView2 browser process",
+            COREWEBVIEW2_PROCESS_KIND_RENDERER => "Pages",
+            COREWEBVIEW2_PROCESS_KIND_GPU => "GPU (graphics, video)",
+            COREWEBVIEW2_PROCESS_KIND_UTILITY => "Utility (network, audio, storage)",
+            COREWEBVIEW2_PROCESS_KIND_SANDBOX_HELPER => "Sandbox helper",
+            _ => "Plugin",
+        }
+    }
+    unsafe {
+        let env = webview.environment();
+        let Ok(env13) = env.cast::<ICoreWebView2Environment13>() else {
+            // Older runtime: kinds only.
+            if let Ok(env8) = env.cast::<ICoreWebView2Environment8>() {
+                if let Ok(list) = env8.GetProcessInfos() {
+                    let mut count = 0u32;
+                    let _ = list.Count(&mut count);
+                    let mut map = std::collections::HashMap::new();
+                    for i in 0..count {
+                        let Ok(info) = list.GetValueAtIndex(i) else { continue };
+                        let (mut pid, mut kind) = (0i32, COREWEBVIEW2_PROCESS_KIND::default());
+                        let _ = info.ProcessId(&mut pid);
+                        let _ = info.Kind(&mut kind);
+                        map.insert(pid as u32, crate::memory::ProcessLabel { kind: kind_name(kind).into(), pages: Vec::new() });
+                    }
+                    *out.lock().unwrap() = map;
+                }
+            }
+            return;
+        };
+        let _ = env13.GetProcessExtendedInfos(&GetProcessExtendedInfosCompletedHandler::create(Box::new(
+            move |_, list| {
+                let Some(list) = list else { return Ok(()) };
+                let mut count = 0u32;
+                let _ = list.Count(&mut count);
+                let mut map = std::collections::HashMap::new();
+                for i in 0..count {
+                    let Ok(ext) = list.GetValueAtIndex(i) else { continue };
+                    let Ok(info) = ext.ProcessInfo() else { continue };
+                    let (mut pid, mut kind) = (0i32, COREWEBVIEW2_PROCESS_KIND::default());
+                    let _ = info.ProcessId(&mut pid);
+                    let _ = info.Kind(&mut kind);
+                    let mut pages = Vec::new();
+                    if let Ok(frames) = ext.AssociatedFrameInfos() {
+                        if let Ok(iter) = frames.GetIterator() {
+                            let mut has = BOOL::default();
+                            let _ = iter.HasCurrent(&mut has);
+                            while has.as_bool() {
+                                if let Ok(frame) = iter.GetCurrent() {
+                                    let main = frame
+                                        .cast::<ICoreWebView2FrameInfo2>()
+                                        .map(|f2| {
+                                            let mut k = COREWEBVIEW2_FRAME_KIND::default();
+                                            let _ = f2.FrameKind(&mut k);
+                                            k == COREWEBVIEW2_FRAME_KIND_MAIN_FRAME
+                                        })
+                                        .unwrap_or(true);
+                                    if main {
+                                        let mut source = PWSTR::null();
+                                        let _ = frame.Source(&mut source);
+                                        let source = take_pwstr(source);
+                                        let label = tabs
+                                            .iter()
+                                            .find(|(url, _)| url.trim_end_matches('/') == source.trim_end_matches('/'))
+                                            .map(|(_, title)| title.clone())
+                                            .filter(|t| !t.is_empty())
+                                            .unwrap_or_else(|| {
+                                                url::Url::parse(&source)
+                                                    .ok()
+                                                    .and_then(|u| u.host_str().map(str::to_string))
+                                                    .unwrap_or(source.clone())
+                                            });
+                                        let label = if source.ends_with("oxide.localhost/toolbar") { "Tab strip and toolbar".to_string() } else { label };
+                                        if !label.is_empty() && label != "oxide.localhost" && !pages.contains(&label) {
+                                            pages.push(label);
+                                        }
+                                    }
+                                }
+                                let _ = iter.MoveNext(&mut has);
+                            }
+                        }
+                    }
+                    map.insert(pid as u32, crate::memory::ProcessLabel { kind: kind_name(kind).into(), pages });
+                }
+                *out.lock().unwrap() = map;
+                Ok(())
+            },
+        )));
+    }
+}

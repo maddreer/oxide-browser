@@ -1,0 +1,880 @@
+//! Built-in pages (oxide://newtab, oxide://bookmarks, oxide://history, oxide://extensions, oxide://settings).
+//! They are served from http://oxide.localhost/ through a WebView2 custom protocol.
+
+use serde_json::json;
+
+use crate::storage::Store;
+
+// WebView2 serves custom protocols from http://<name>.localhost/; other platforms use <name>://localhost/.
+#[cfg(windows)]
+pub const INTERNAL_PREFIX: &str = "http://oxide.localhost/";
+#[cfg(windows)]
+pub const HOME: &str = "http://oxide.localhost/newtab";
+#[cfg(not(windows))]
+pub const INTERNAL_PREFIX: &str = "oxide://localhost/";
+#[cfg(not(windows))]
+pub const HOME: &str = "oxide://localhost/newtab";
+
+pub fn private_home() -> String {
+    format!("{INTERNAL_PREFIX}private")
+}
+
+pub struct ExtensionInfo {
+    /// Folder name inside the extensions folder (the store id for Web Store installs).
+    pub folder: String,
+    pub name: String,
+    /// "Loaded", "Downloading…", "Installing…", "Removing…" or "Error: …"
+    pub status: String,
+    /// WebView2's id for the installed extension (empty until loaded).
+    pub id: String,
+    pub enabled: bool,
+}
+
+#[derive(Default)]
+pub struct ImportStatus {
+    pub running: bool,
+    pub messages: Vec<String>,
+}
+
+pub struct FilterStatus {
+    pub loading: bool,
+    pub lists: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// What the address bar shows for a URL.
+pub fn display_url(url: &str) -> String {
+    match url.strip_prefix(INTERNAL_PREFIX) {
+        Some("newtab") | Some("newtab/") | Some("private") | Some("private/") => String::new(),
+        Some(rest) => format!("oxide://{}", rest.trim_end_matches('/')),
+        None => url.to_string(),
+    }
+}
+
+/// Turns what the user typed into a URL to load.
+pub fn resolve_input(text: &str, search_url: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        return HOME.into();
+    }
+    if let Some(rest) = text.strip_prefix("oxide://") {
+        return format!("{INTERNAL_PREFIX}{rest}");
+    }
+    if text.contains("://") || text.starts_with("about:") || text.starts_with("file:") {
+        return text.into();
+    }
+    let no_spaces = !text.contains(char::is_whitespace);
+    if no_spaces && (text.starts_with("localhost") || text.starts_with("127.0.0.1")) {
+        return format!("http://{text}");
+    }
+    if no_spaces && text.contains('.') && !text.starts_with('.') && !text.ends_with('.') {
+        return format!("https://{text}");
+    }
+    let query: String = url::form_urlencoded::byte_serialize(text.as_bytes()).collect();
+    search_url.replace("%s", &query)
+}
+
+pub struct PageContext<'a> {
+    pub store: &'a Store,
+    pub extensions: &'a [ExtensionInfo],
+    pub extensions_dir: &'a str,
+    pub filters: &'a FilterStatus,
+    pub filters_dir: &'a str,
+    pub import: &'a ImportStatus,
+    pub vault: &'a crate::passwords::Vault,
+    pub downloads: &'a [crate::storage::Download],
+    pub themes: &'a [crate::themes::ThemeInfo],
+    /// Theme CSS for the New Tab page (empty for Oxide's own look).
+    pub ntp_css: &'a str,
+    /// Oxide was set up with the installer (so Windows knows it as a browser).
+    pub installed: bool,
+}
+
+/// Returns (status, html) for a path like "/history".
+pub fn render(path: &str, ctx: &PageContext) -> (u16, String) {
+    match path.trim_matches('/') {
+        "" | "newtab" => (200, newtab(ctx, false)),
+        "private" => (200, newtab(ctx, true)),
+        "downloads" => (200, downloads(ctx)),
+        "bookmarks" => (200, bookmarks(ctx)),
+        "history" => (200, history(ctx)),
+        "extensions" => (200, extensions(ctx)),
+        "settings" => (200, settings(ctx)),
+        "import" => (200, import(ctx)),
+        "passwords" => (200, passwords(ctx)),
+        "taskmgr" => (200, taskmgr()),
+        _ => (404, page("Not found", "<h1>Page not found</h1><p><a href=\"/newtab\">Back to the new tab page</a></p>", "")),
+    }
+}
+
+pub fn escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
+}
+
+/// JSON that is safe to put inside a <script> tag.
+fn script_json(value: &serde_json::Value) -> String {
+    value.to_string().replace("</", "<\\/").replace("<!--", "<\\!--")
+}
+
+const STYLE: &str = r#"
+:root { color-scheme: dark; --bg:#17181c; --panel:#202228; --line:#2e3038; --text:#e7e8ec; --dim:#9a9ca6; --accent:#5b8cff; }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 "Segoe UI", system-ui, sans-serif; }
+main { max-width: 860px; margin: 0 auto; padding: 32px 24px 64px; }
+h1 { font-size: 24px; font-weight: 600; margin: 0 0 20px; }
+h2 { font-size: 16px; font-weight: 600; margin: 28px 0 10px; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; margin-bottom: 12px; }
+.row { display:flex; align-items:center; gap:12px; padding:8px 4px; border-bottom:1px solid var(--line); }
+.row:last-child { border-bottom: none; }
+.row .grow { flex:1; min-width:0; }
+.row .title { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.row .sub { color: var(--dim); font-size: 12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.row img { width:16px; height:16px; flex: none; }
+.muted { color: var(--dim); }
+button { background:#2b2e37; color:var(--text); border:1px solid #3a3d48; border-radius:7px; padding:6px 12px; font:inherit; cursor:pointer; }
+button:hover { background:#353946; }
+button.danger:hover { background:#5a2630; border-color:#7a3340; }
+button.x { background:none; border:none; color:var(--dim); padding:2px 8px; font-size:16px; }
+button.x:hover { color:var(--text); background:#353946; }
+input[type=text], input[type=search], select { background:#121317; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:9px 12px; font:inherit; }
+input[type=search] { width:100%; }
+code { background:#121317; padding:1px 6px; border-radius:5px; font-family: Consolas, monospace; font-size: 13px; }
+.err { color:#ff8f8f; }
+.ok { color:#7fd99a; }
+"#;
+
+const HELPERS: &str = r#"
+function act(a, extra) { window.ipc.postMessage(JSON.stringify(Object.assign({t:'rb', a:a}, extra||{}))); }
+function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function fav(url) { try { return new URL(url).origin + '/favicon.ico'; } catch(e) { return ''; } }
+"#;
+
+fn page(title: &str, body: &str, script: &str) -> String {
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title><style>{STYLE}</style></head>\
+         <body>{body}<script>{HELPERS}{script}</script></body></html>",
+        escape(title)
+    )
+}
+
+/// Clock and weather for the New Tab page. Weather comes from Open-Meteo (free, no account);
+/// the location comes from the city in Settings, or else roughly from the internet connection (GeoJS).
+const WIDGETS_JS: &str = r#"
+(function () {
+  if (W.clock) {
+    const el = document.getElementById('clock');
+    el.hidden = false;
+    const opts = { hour: 'numeric', minute: '2-digit' };
+    if (W.format === '12') opts.hour12 = true;
+    if (W.format === '24') opts.hour12 = false;
+    const tick = () => {
+      const now = new Date();
+      el.querySelector('.time').textContent = now.toLocaleTimeString(undefined, opts);
+      el.querySelector('.date').textContent = now.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
+    };
+    tick();
+    setInterval(tick, 1000);
+  }
+  if (!W.weather) return;
+
+  const box = document.getElementById('weather');
+  const CODES = {
+    0: ['Clear', '☀️', '🌙'], 1: ['Mostly clear', '🌤️', '🌙'], 2: ['Partly cloudy', '⛅', '☁️'], 3: ['Cloudy', '☁️', '☁️'],
+    45: ['Fog', '🌫️'], 48: ['Freezing fog', '🌫️'], 51: ['Light drizzle', '🌦️'], 53: ['Drizzle', '🌦️'], 55: ['Heavy drizzle', '🌧️'],
+    56: ['Freezing drizzle', '🌧️'], 57: ['Freezing drizzle', '🌧️'], 61: ['Light rain', '🌦️'], 63: ['Rain', '🌧️'], 65: ['Heavy rain', '🌧️'],
+    66: ['Freezing rain', '🌧️'], 67: ['Freezing rain', '🌧️'], 71: ['Light snow', '🌨️'], 73: ['Snow', '🌨️'], 75: ['Heavy snow', '❄️'],
+    77: ['Snow grains', '🌨️'], 80: ['Showers', '🌦️'], 81: ['Showers', '🌧️'], 82: ['Heavy showers', '⛈️'], 85: ['Snow showers', '🌨️'],
+    86: ['Snow showers', '❄️'], 95: ['Thunderstorm', '⛈️'], 96: ['Thunderstorm, hail', '⛈️'], 99: ['Thunderstorm, hail', '⛈️'],
+  };
+  const describe = (code, day) => { const c = CODES[code] || ['', '🌡️']; return { text: c[0], icon: (!day && c[2]) || c[1] }; };
+  // Countries that use Fahrenheit.
+  const fahrenheitCountry = cc => ['US', 'LR', 'MM', 'BS', 'BZ', 'KY', 'PW', 'FM', 'MH'].includes((cc || '').toUpperCase());
+
+  async function locate() {
+    if (W.city) {
+      const r = await fetch('https://geocoding-api.open-meteo.com/v1/search?count=1&language=en&format=json&name=' + encodeURIComponent(W.city));
+      const p = ((await r.json()).results || [])[0];
+      if (!p) throw new Error('City not found: ' + W.city);
+      return { lat: p.latitude, lon: p.longitude, name: p.name, country: p.country_code };
+    }
+    const r = await fetch('https://get.geojs.io/v1/ip/geo.json');
+    const g = await r.json();
+    return { lat: Number(g.latitude), lon: Number(g.longitude), name: g.city || g.region || g.country || '', country: g.country_code };
+  }
+
+  async function load() {
+    const key = JSON.stringify([W.city, W.unit]);
+    try {
+      const cached = JSON.parse(localStorage.getItem('oxide.weather') || 'null');
+      if (cached && cached.key === key && Date.now() - cached.time < 30 * 60 * 1000) return cached.data;
+    } catch (e) {}
+    const place = await locate();
+    const unit = W.unit === 'f' || (W.unit === 'auto' && fahrenheitCountry(place.country)) ? 'fahrenheit' : 'celsius';
+    const url = 'https://api.open-meteo.com/v1/forecast?latitude=' + place.lat + '&longitude=' + place.lon +
+      '&current=temperature_2m,apparent_temperature,weather_code,is_day' +
+      '&daily=temperature_2m_max,temperature_2m_min,weather_code&timezone=auto&forecast_days=4&temperature_unit=' + unit;
+    const f = await (await fetch(url)).json();
+    const data = { place, unit, f };
+    try { localStorage.setItem('oxide.weather', JSON.stringify({ key, time: Date.now(), data })); } catch (e) {}
+    return data;
+  }
+
+  load().then(({ place, unit, f }) => {
+    const deg = '°' + (unit === 'fahrenheit' ? 'F' : 'C');
+    const now = describe(f.current.weather_code, f.current.is_day);
+    const days = f.daily.time.slice(1, 4).map((t, i) => {
+      const d = describe(f.daily.weather_code[i + 1], 1);
+      const name = new Date(t + 'T12:00').toLocaleDateString(undefined, { weekday: 'short' });
+      return `<div><div class="dim">${esc(name)}</div><div style="font-size:18px">${d.icon}</div>` +
+        `<div>${Math.round(f.daily.temperature_2m_max[i + 1])}° <span class="dim">${Math.round(f.daily.temperature_2m_min[i + 1])}°</span></div></div>`;
+    }).join('');
+    box.innerHTML = `<div class="now"><span class="icon">${now.icon}</span>
+      <div><div class="temp">${Math.round(f.current.temperature_2m)}${deg}</div>
+      <div class="dim">${esc(now.text)} · feels ${Math.round(f.current.apparent_temperature)}°</div></div></div>
+      <div class="dim" style="margin-top:6px">${esc(place.name)} · H ${Math.round(f.daily.temperature_2m_max[0])}° L ${Math.round(f.daily.temperature_2m_min[0])}°</div>
+      <div class="days">${days}</div>`;
+    box.title = 'Weather from Open-Meteo. Click for the full forecast.';
+    box.onclick = () => act('navigate', { text: 'weather ' + (place.name || '') });
+    box.hidden = false;
+  }).catch(err => {
+    box.innerHTML = `<div class="dim">Weather unavailable${W.city ? ': ' + esc(String(err.message || err)) : ''}</div>`;
+    box.hidden = false;
+  });
+})();
+"#;
+
+fn newtab(ctx: &PageContext, private: bool) -> String {
+    let marks: Vec<_> = ctx.store.bookmarks.iter().map(|b| json!({"url": b.url, "title": b.title})).collect();
+    let body = r#"
+<style>
+  .widget { position: fixed; top: 22px; background: rgba(255,255,255,.05); border: 1px solid var(--line);
+    border-radius: 14px; padding: 12px 18px; }
+  .widget .dim { color: var(--dim); }
+  #clock { left: 22px; }
+  #clock .time { font-size: 40px; font-weight: 300; letter-spacing: -1px; line-height: 1.1; font-variant-numeric: tabular-nums; }
+  #clock .date { font-size: 14px; }
+  #weather { right: 22px; min-width: 230px; cursor: pointer; }
+  #weather .now { display: flex; align-items: center; gap: 12px; }
+  #weather .icon { font-size: 38px; line-height: 1; }
+  #weather .temp { font-size: 34px; font-weight: 300; line-height: 1; }
+  #weather .days { display: flex; gap: 14px; margin-top: 10px; font-size: 12px; }
+  #weather .days div { text-align: center; }
+  @media (max-width: 900px) { .widget { position: static; display: inline-block; margin: 14px; } }
+  .hero { max-width: 640px; margin: 14vh auto 0; padding: 0 24px; text-align:center; }
+  .hero h1 { font-size: 34px; margin-bottom: 22px; letter-spacing: -0.5px; }
+  .hero input { font-size: 17px; padding: 14px 18px; border-radius: 26px; }
+  .tiles { display:grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap:12px; max-width: 760px; margin: 36px auto; padding: 0 24px; }
+  .tile { background: var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px 8px; text-align:center; color:var(--text); }
+  .tile:hover { background:#272a32; text-decoration:none; }
+  .tile img { width:28px; height:28px; margin-bottom:6px; }
+  .tile div { font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+</style>
+<div class="hero">
+  <img src="/logo.png" width="96" height="96" alt="" style="margin-bottom:10px">
+  <h1>Oxide Browser</h1>
+  PRIVATE_NOTE
+  <form id="f"><input id="q" type="search" placeholder="Search or type a web address" autofocus></form>
+</div>
+<div class="tiles" id="tiles"></div>
+<div class="widget" id="clock" hidden><div class="time"></div><div class="date dim"></div></div>
+<div class="widget" id="weather" hidden></div>"#;
+    let st = &ctx.store.settings;
+    let widget_settings = json!({
+        "clock": st.show_clock, "format": st.clock_format,
+        "weather": st.show_weather, "city": st.weather_city, "unit": st.weather_unit,
+    });
+    let script = format!(
+        r#"const marks = {};
+const W = {};
+{}
+document.getElementById('f').addEventListener('submit', e => {{ e.preventDefault(); act('navigate', {{text: document.getElementById('q').value}}); }});
+document.getElementById('tiles').innerHTML = marks.slice(0, 24).map(b =>
+  `<a class="tile" href="${{esc(b.url)}}"><img src="${{esc(fav(b.url))}}" onerror="this.style.visibility='hidden'"><div>${{esc(b.title || b.url)}}</div></a>`).join('');"#,
+        script_json(&json!(marks)),
+        script_json(&widget_settings),
+        WIDGETS_JS
+    );
+    let note = if private {
+        "<p class=\"muted\" style=\"margin:-8px 0 22px\">🕶 Private tab: pages you visit here aren't saved to history, \
+         and cookies are deleted when the tab closes.</p>"
+    } else {
+        ""
+    };
+    // The theme's styles go last so they win over the page's own.
+    let body = format!("{}<style>{}</style>", body.replace("PRIVATE_NOTE", note), ctx.ntp_css);
+    page(if private { "Private Tab" } else { "New Tab" }, &body, &script)
+}
+
+fn bookmarks(ctx: &PageContext) -> String {
+    let marks: Vec<_> = ctx.store.bookmarks.iter().map(|b| json!({"url": b.url, "title": b.title})).collect();
+    let body = r#"<main><h1>Bookmarks</h1>
+<p class="muted">Bookmark a page with the ★ button next to the address bar.</p>
+<div class="card" id="list"></div></main>"#;
+    let script = format!(
+        r#"const marks = {};
+const list = document.getElementById('list');
+list.innerHTML = marks.length ? marks.map(b => `<div class="row">
+  <img src="${{esc(fav(b.url))}}" onerror="this.style.visibility='hidden'">
+  <div class="grow"><div class="title"><a href="${{esc(b.url)}}">${{esc(b.title || b.url)}}</a></div><div class="sub">${{esc(b.url)}}</div></div>
+  <button class="x" title="Remove" data-url="${{esc(b.url)}}">✕</button></div>`).join('') : '<p class="muted">No bookmarks yet.</p>';
+list.addEventListener('click', e => {{ const u = e.target.dataset.url; if (u) act('remove_bookmark', {{url: u}}); }});"#,
+        script_json(&json!(marks))
+    );
+    page("Bookmarks", body, &script)
+}
+
+fn history(ctx: &PageContext) -> String {
+    let entries: Vec<_> = ctx
+        .store
+        .history
+        .iter()
+        .rev()
+        .map(|h| json!({"url": h.url, "title": h.title, "time": h.time}))
+        .collect();
+    let body = r#"<main><h1>History</h1>
+<div style="display:flex; gap:10px; margin-bottom:14px">
+  <input id="q" type="search" placeholder="Search history">
+  <button class="danger" id="clear">Clear all history</button>
+</div>
+<div class="card" id="list"></div></main>"#;
+    let script = format!(
+        r#"const all = {};
+const list = document.getElementById('list');
+function draw() {{
+  const q = document.getElementById('q').value.toLowerCase();
+  const items = all.filter(h => !q || h.url.toLowerCase().includes(q) || (h.title||'').toLowerCase().includes(q)).slice(0, 400);
+  let lastDay = '';
+  list.innerHTML = items.length ? items.map(h => {{
+    const d = new Date(h.time * 1000);
+    const day = d.toLocaleDateString(undefined, {{weekday:'long', month:'long', day:'numeric', year:'numeric'}});
+    const head = day !== lastDay ? `<h2>${{esc(day)}}</h2>` : '';
+    lastDay = day;
+    return head + `<div class="row">
+      <span class="muted" style="width:64px">${{d.toLocaleTimeString(undefined, {{hour:'numeric', minute:'2-digit'}})}}</span>
+      <img src="${{esc(fav(h.url))}}" onerror="this.style.visibility='hidden'">
+      <div class="grow"><div class="title"><a href="${{esc(h.url)}}">${{esc(h.title || h.url)}}</a></div><div class="sub">${{esc(h.url)}}</div></div>
+      <button class="x" title="Remove" data-url="${{esc(h.url)}}">✕</button></div>`;
+  }}).join('') : '<p class="muted">Nothing here.</p>';
+}}
+document.getElementById('q').addEventListener('input', draw);
+document.getElementById('clear').addEventListener('click', () => {{ if (confirm('Clear all browsing history?')) act('clear_history'); }});
+list.addEventListener('click', e => {{ const u = e.target.dataset.url; if (u) act('remove_history', {{url: u}}); }});
+draw();"#,
+        script_json(&json!(entries))
+    );
+    page("History", body, &script)
+}
+
+fn extensions(ctx: &PageContext) -> String {
+    let items: Vec<_> = ctx
+        .extensions
+        .iter()
+        .map(|e| json!({"folder": e.folder, "name": e.name, "status": e.status, "enabled": e.enabled}))
+        .collect();
+    let body = format!(
+        r#"<main><h1>Extensions</h1>
+<h2>Install from the Chrome Web Store</h2>
+<div class="card">
+  <p>Open an extension's page on the Chrome Web Store and click <b>Add to Oxide Browser</b> next to the address bar.
+     Or paste its Web Store link here:</p>
+  <form id="f" style="display:flex; gap:10px">
+    <input id="link" type="text" style="flex:1" placeholder="https://chromewebstore.google.com/detail/…" spellcheck="false">
+    <button>Install</button>
+  </form>
+  <p><a href="https://chromewebstore.google.com/category/extensions">Browse the Chrome Web Store</a></p>
+</div>
+<h2>Installed</h2>
+<div class="card" id="list"></div>
+<h2>Install from a folder</h2>
+<div class="card">
+  <p>Put an unpacked extension (a folder with a <code>manifest.json</code> in it) into
+     <code>{dir}</code> and restart Oxide Browser.</p>
+  <p><button onclick="act('open_folder', {{which:'extensions'}})">Open extensions folder</button></p>
+</div>
+<h2>What works</h2>
+<div class="card muted">
+Extensions run on the same engine as Microsoft Edge. Extensions that work by changing pages
+(content scripts) or by blocking requests usually work. WebView2 doesn't show extension toolbar buttons or popups,
+so an extension that can only be set up from its popup can't be configured here.
+</div></main>"#,
+        dir = escape(ctx.extensions_dir)
+    );
+    let script = format!(
+        r#"const items = {};
+const list = document.getElementById('list');
+const busy = s => s.endsWith('…');
+list.innerHTML = items.length ? items.map(e => `<div class="row">
+  <div class="grow"><div class="title">${{esc(e.name)}}</div><div class="sub">${{esc(e.folder)}}</div></div>
+  <span class="${{e.status === 'Loaded' ? 'ok' : (busy(e.status) ? 'muted' : 'err')}}">${{esc(e.status === 'Loaded' ? (e.enabled ? 'On' : 'Off') : e.status)}}</span>
+  ${{e.status === 'Loaded' ? `<button data-toggle="${{esc(e.folder)}}" data-on="${{e.enabled ? 0 : 1}}">${{e.enabled ? 'Turn off' : 'Turn on'}}</button>` : ''}}
+  ${{e.status.startsWith('Crashed') ? `<button data-retry="${{esc(e.folder)}}">Try again</button>` : ''}}
+  ${{busy(e.status) ? '' : `<button class="danger" data-remove="${{esc(e.folder)}}" data-name="${{esc(e.name)}}">Remove</button>`}}
+</div>`).join('') : '<p class="muted">No extensions installed yet.</p>';
+list.addEventListener('click', e => {{
+  const t = e.target.dataset;
+  if (t.toggle) act('toggle_ext', {{folder: t.toggle, on: t.on === '1'}});
+  if (t.retry) act('retry_ext', {{folder: t.retry}});
+  if (t.remove && confirm('Remove ' + t.name + '?')) act('remove_ext', {{folder: t.remove}});
+}});
+document.getElementById('f').addEventListener('submit', e => {{
+  e.preventDefault();
+  const v = document.getElementById('link').value.trim();
+  if (v) act('install_ext', {{text: v}});
+}});
+if (items.some(e => busy(e.status))) setTimeout(() => location.reload(), 1500);"#,
+        script_json(&json!(items))
+    );
+    page("Extensions", &body, &script)
+}
+
+fn settings(ctx: &PageContext) -> String {
+    let s = &ctx.store.settings;
+    let engines = [
+        ("Google", "https://www.google.com/search?q=%s"),
+        ("DuckDuckGo", "https://duckduckgo.com/?q=%s"),
+        ("Bing", "https://www.bing.com/search?q=%s"),
+        ("Brave Search", "https://search.brave.com/search?q=%s"),
+    ];
+    let options: String = engines
+        .iter()
+        .map(|(name, url)| {
+            format!(
+                "<option value=\"{}\"{}>{}</option>",
+                escape(url),
+                if *url == s.search_url { " selected" } else { "" },
+                name
+            )
+        })
+        .collect();
+    let filter_state = if ctx.filters.loading {
+        "<span class=\"muted\">Loading filter lists…</span>".to_string()
+    } else {
+        let mut out = format!(
+            "<span class=\"ok\">Active lists:</span> {}",
+            escape(&ctx.filters.lists.join(", "))
+        );
+        for e in &ctx.filters.errors {
+            out.push_str(&format!("<br><span class=\"err\">{}</span>", escape(e)));
+        }
+        out
+    };
+    let allow: String = if s.adblock_allowlist.is_empty() {
+        "<p class=\"muted\">None. Click the shield next to the address bar to switch blocking off for a site.</p>".into()
+    } else {
+        s.adblock_allowlist
+            .iter()
+            .map(|h| {
+                format!(
+                    "<div class=\"row\"><div class=\"grow\">{}</div><button class=\"x\" data-host=\"{}\">✕</button></div>",
+                    escape(h),
+                    escape(h)
+                )
+            })
+            .collect()
+    };
+    let body = format!(
+        r#"<main><h1>Settings</h1>
+<h2>Ad blocker</h2>
+<div class="card">
+  <label><input type="checkbox" id="ab" {checked}> Block ads and trackers</label>
+  <p>{filter_state}</p>
+  <p><button onclick="act('update_filters')">Update filter lists now</button>
+     <button onclick="act('open_folder', {{which:'filters'}})">Open filters folder</button></p>
+  <p class="muted">Add your own rules to <code>my-filters.txt</code> in the filters folder (<code>{filters_dir}</code>), then click "Update filter lists now".</p>
+</div>
+<h2>Sites where blocking is off</h2>
+<div class="card" id="allow">{allow}</div>
+<h2>YouTube</h2>
+<div class="card">
+  <label><input type="checkbox" id="ytp" {premium}> I pay for YouTube Premium (don't block YouTube ads)</label>
+  <p class="muted">YouTube ad blocking is {yt_state}. It removes ads before the player schedules them and skips any that get through.
+     Premium has no ads, so with this on Oxide leaves YouTube alone.</p>
+</div>
+<h2>On startup</h2>
+<div class="card">
+  <label style="display:block; margin:4px 0"><input type="radio" name="startup" value="restore" {restore_on}> Continue where you left off</label>
+  <label style="display:block; margin:4px 0"><input type="radio" name="startup" value="newtab" {restore_off}> Open the New Tab page</label>
+</div>
+<h2>Appearance</h2>
+<div class="card">
+  <label><input type="checkbox" id="bbar" {bbar}> Show bookmarks bar (Ctrl+Shift+B)</label>
+</div>
+<h2>New Tab page</h2>
+<div class="card">
+  <label style="display:block; margin:4px 0"><input type="checkbox" id="ntclock" {show_clock}> Show the time and date</label>
+  <label style="display:block; margin:4px 0 14px 24px">Time format
+    <select id="ntformat">{clock_options}</select></label>
+  <label style="display:block; margin:4px 0"><input type="checkbox" id="ntweather" {show_weather}> Show the weather</label>
+  <div style="margin:6px 0 4px 24px; display:flex; gap:8px; align-items:center; flex-wrap:wrap">
+    <input type="text" id="ntcity" value="{weather_city}" placeholder="City (leave empty to detect it)" style="width:260px">
+    <button id="ntcitysave">Save</button>
+    <select id="ntunit">{unit_options}</select>
+  </div>
+  <p class="muted" style="margin-left:24px">Weather comes from Open-Meteo. With no city set, your rough location
+     (city level) is worked out from your internet connection by GeoJS.</p>
+</div>
+<h2>Memory saver</h2>
+<div class="card">
+  <p>Tabs you aren't using go to sleep and give their memory back. They wake up when you click them.
+     Tabs playing sound never sleep.</p>
+  <label style="display:block; margin:4px 0"><input type="radio" name="memsaver" value="off" {mem_off}> Off</label>
+  <label style="display:block; margin:4px 0"><input type="radio" name="memsaver" value="balanced" {mem_bal}> Balanced: sleep after 10 minutes</label>
+  <label style="display:block; margin:4px 0"><input type="radio" name="memsaver" value="maximum" {mem_max}> Maximum: sleep after 2 minutes (best for low-end PCs)</label>
+</div>
+<h2>Theme</h2>
+<div class="card" id="themes">{themes}</div>
+<p class="muted">Get more from the <a href="https://chromewebstore.google.com/category/themes">Chrome Web Store themes</a>:
+   open a theme and click <b>Add to Oxide Browser</b> next to the address bar.</p>
+<h2>Default browser</h2>
+<div class="card">{default_browser}</div>
+<h2>Passwords</h2>
+<div class="card">
+  <p>Oxide offers to save your login when you sign in, and suggests it when you click a login box.
+     Passwords are encrypted with your Windows account.</p>
+  <button onclick="location.href='/passwords'">Manage passwords</button>
+</div>
+<h2>Import</h2>
+<div class="card">
+  <p>Bring bookmarks, history and extensions over from Chrome, Edge, Brave, Opera, Vivaldi or Firefox.</p>
+  <button onclick="location.href='/import'">Import from another browser</button>
+</div>
+<h2>Search engine</h2>
+<div class="card"><select id="se">{options}</select></div>
+<h2>Privacy</h2>
+<div class="card">
+  <button class="danger" id="clear">Clear cookies, cache and site data</button>
+  <p class="muted">This signs you out of websites. Bookmarks and history are kept.</p>
+</div>
+<h2>Data folder</h2>
+<div class="card"><button onclick="act('open_folder', {{which:'data'}})">Open data folder</button></div>
+</main>"#,
+        checked = if s.adblock_enabled { "checked" } else { "" },
+        filters_dir = escape(ctx.filters_dir),
+        premium = if s.youtube_premium { "checked" } else { "" },
+        restore_on = if s.restore_session { "checked" } else { "" },
+        restore_off = if s.restore_session { "" } else { "checked" },
+        bbar = if s.show_bookmarks_bar { "checked" } else { "" },
+        show_clock = if s.show_clock { "checked" } else { "" },
+        mem_off = if s.memory_saver == "off" { "checked" } else { "" },
+        mem_bal = if s.memory_saver != "off" && s.memory_saver != "maximum" { "checked" } else { "" },
+        mem_max = if s.memory_saver == "maximum" { "checked" } else { "" },
+        show_weather = if s.show_weather { "checked" } else { "" },
+        weather_city = escape(&s.weather_city),
+        clock_options = [("auto", "Like Windows"), ("12", "12-hour"), ("24", "24-hour")]
+            .iter()
+            .map(|(v, l)| format!("<option value=\"{v}\"{}>{l}</option>", if s.clock_format == *v { " selected" } else { "" }))
+            .collect::<String>(),
+        unit_options = [("auto", "°F or °C for my country"), ("f", "Fahrenheit (°F)"), ("c", "Celsius (°C)")]
+            .iter()
+            .map(|(v, l)| format!("<option value=\"{v}\"{}>{l}</option>", if s.weather_unit == *v { " selected" } else { "" }))
+            .collect::<String>(),
+        themes = {
+            let row = |id: &str, name: &str, frame: &str, toolbar: &str| {
+                let current = s.theme == id;
+                format!(
+                    "<div class=\"row\"><span style=\"width:40px;height:24px;border-radius:5px;flex:none;\
+                     background:linear-gradient({frame} 0 45%, {toolbar} 45%);border:1px solid #3a3d48\"></span>\
+                     <div class=\"grow\">{}</div>{}{}</div>",
+                    escape(name),
+                    if current {
+                        "<span class=\"ok\">In use</span>".to_string()
+                    } else {
+                        format!("<button data-theme=\"{}\">Use</button>", escape(id))
+                    },
+                    if id.is_empty() {
+                        String::new()
+                    } else {
+                        format!("<button class=\"danger\" data-remove-theme=\"{}\">Remove</button>", escape(id))
+                    }
+                )
+            };
+            let mut out = row("", "Oxide (default)", "#121317", "#1b1c21");
+            for t in ctx.themes {
+                out.push_str(&row(&t.id, &t.name, &t.frame, &t.toolbar));
+            }
+            out
+        },
+        default_browser = if ctx.installed {
+            "<p>Open links from other apps in Oxide.</p><button onclick=\"act('make_default')\">Make Oxide your default browser</button>\
+             <p class=\"muted\">Windows opens its Default apps settings: choose Oxide Browser there.</p>"
+        } else {
+            "<p class=\"muted\">Install Oxide with OxideBrowserSetup.exe to make it your default browser.</p>"
+        },
+        yt_state = if ctx.store.youtube_blocking_off() { "<b>off</b>" } else { "<span class=\"ok\">on</span>" },
+    );
+    let script = r#"
+document.getElementById('ab').addEventListener('change', e => act('set_adblock', {on: e.target.checked}));
+document.querySelectorAll('input[name=startup]').forEach(r => r.addEventListener('change', e => act('set_restore', {on: e.target.value === 'restore'})));
+document.querySelectorAll('input[name=memsaver]').forEach(r => r.addEventListener('change', e => act('set_memory_saver', {mode: e.target.value})));
+const ntp = (key, value) => act('set_ntp', {key, value});
+document.getElementById('ntclock').addEventListener('change', e => ntp('show_clock', e.target.checked));
+document.getElementById('ntformat').addEventListener('change', e => ntp('clock_format', e.target.value));
+document.getElementById('ntweather').addEventListener('change', e => ntp('show_weather', e.target.checked));
+document.getElementById('ntunit').addEventListener('change', e => ntp('weather_unit', e.target.value));
+document.getElementById('ntcitysave').addEventListener('click', () => ntp('weather_city', document.getElementById('ntcity').value.trim()));
+document.getElementById('ntcity').addEventListener('keydown', e => { if (e.key === 'Enter') ntp('weather_city', e.target.value.trim()); });
+document.getElementById('themes').addEventListener('click', e => {
+  const t = e.target.dataset;
+  if (t.theme !== undefined) act('set_theme', {id: t.theme});
+  if (t.removeTheme) act('remove_theme', {id: t.removeTheme});
+});
+document.getElementById('bbar').addEventListener('change', e => act('set_bookmarks_bar', {on: e.target.checked}));
+document.getElementById('ytp').addEventListener('change', e => act('set_youtube_premium', {on: e.target.checked}));
+document.getElementById('se').addEventListener('change', e => act('set_search', {url: e.target.value}));
+document.getElementById('clear').addEventListener('click', () => { if (confirm('Clear all cookies, cache and site data? This signs you out of websites.')) act('clear_data'); });
+document.getElementById('allow').addEventListener('click', e => { const h = e.target.dataset.host; if (h) act('remove_allow', {host: h}); });
+"#;
+    page("Settings", &body, script)
+}
+
+fn passwords(ctx: &PageContext) -> String {
+    use crate::passwords::display_host;
+    let mut logins: Vec<_> = ctx
+        .vault
+        .logins()
+        .iter()
+        .map(|l| json!({"origin": l.origin, "host": display_host(&l.origin), "username": l.username}))
+        .collect();
+    logins.sort_by(|a, b| a["host"].as_str().cmp(&b["host"].as_str()));
+    let never: Vec<_> = ctx.vault.never_list().iter().map(|o| json!({"origin": o, "host": display_host(o)})).collect();
+    let body = r#"<main><h1>Passwords</h1>
+<p class="muted">Saved passwords are encrypted with your Windows account. Only you, signed in to Windows, can read them.</p>
+<input id="q" type="search" placeholder="Search passwords" style="margin-bottom:14px">
+<div class="card" id="list"></div>
+<h2>Import passwords</h2>
+<div class="card">
+  <p>Export your passwords from your old browser as a CSV file, then choose it here:</p>
+  <ul class="muted">
+    <li>Chrome: Settings → Autofill and passwords → Google Password Manager → Settings → Export passwords</li>
+    <li>Edge: Settings → Profiles → Passwords → … → Export passwords</li>
+    <li>Firefox: Passwords (about:logins) → … → Export passwords</li>
+  </ul>
+  <p><input type="file" id="csv" accept=".csv,text/csv"> <span id="result"></span></p>
+  <p class="muted">Delete the CSV file afterwards: it holds your passwords in plain text.</p>
+</div>
+<h2>Never saved for</h2>
+<div class="card" id="never"></div>
+</main>"#;
+    let script = format!(
+        r#"const logins = {};
+const never = {};
+const list = document.getElementById('list');
+function draw() {{
+  const q = document.getElementById('q').value.toLowerCase();
+  const items = logins.filter(l => !q || l.host.toLowerCase().includes(q) || l.username.toLowerCase().includes(q));
+  list.innerHTML = items.length ? items.map((l, i) => `<div class="row">
+    <img src="${{esc(l.origin)}}/favicon.ico" onerror="this.style.visibility='hidden'">
+    <div class="grow"><div class="title">${{esc(l.host)}}</div><div class="sub">${{esc(l.username || '(no username)')}}</div></div>
+    <code class="pw" data-key="${{esc(l.origin + '\n' + l.username)}}">••••••••</code>
+    <button data-act="show" data-i="${{logins.indexOf(l)}}">Show</button>
+    <button data-act="copy" data-i="${{logins.indexOf(l)}}">Copy</button>
+    <button class="danger" data-act="delete" data-i="${{logins.indexOf(l)}}">Delete</button>
+  </div>`).join('') : '<p class="muted">No saved passwords.</p>';
+}}
+let copyNext = null;
+window.__reveal = (origin, username, password) => {{
+  const key = origin + '\n' + username;
+  const el = [...document.querySelectorAll('.pw')].find(e => e.dataset.key === key);
+  if (copyNext === key) {{ navigator.clipboard.writeText(password); copyNext = null; if (el) {{ el.textContent = 'Copied'; setTimeout(() => el.textContent = '••••••••', 1500); }} return; }}
+  if (el) {{ el.textContent = password; setTimeout(() => el.textContent = '••••••••', 20000); }}
+}};
+window.__importDone = (added, skipped) => {{
+  document.getElementById('result').textContent = `Imported ${{added}} passwords` + (skipped ? ` (${{skipped}} skipped: already saved or not a website)` : '') + '.';
+  setTimeout(() => location.reload(), 2500);
+}};
+list.addEventListener('click', e => {{
+  const b = e.target.closest('button'); if (!b) return;
+  const l = logins[Number(b.dataset.i)];
+  if (b.dataset.act === 'show') act('pw_reveal', {{origin: l.origin, username: l.username}});
+  if (b.dataset.act === 'copy') {{ copyNext = l.origin + '\n' + l.username; act('pw_reveal', {{origin: l.origin, username: l.username}}); }}
+  if (b.dataset.act === 'delete' && confirm('Delete the saved password for ' + (l.username || 'this login') + ' on ' + l.host + '?')) act('pw_delete', {{origin: l.origin, username: l.username}});
+}});
+document.getElementById('q').addEventListener('input', draw);
+document.getElementById('csv').addEventListener('change', e => {{
+  const file = e.target.files[0]; if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {{ document.getElementById('result').textContent = 'Importing…'; act('pw_import', {{csv: reader.result}}); }};
+  reader.readAsText(file);
+}});
+const neverEl = document.getElementById('never');
+neverEl.innerHTML = never.length ? never.map(n => `<div class="row"><div class="grow">${{esc(n.host)}}</div><button class="x" data-o="${{esc(n.origin)}}">✕</button></div>`).join('') : '<p class="muted">None.</p>';
+neverEl.addEventListener('click', e => {{ const o = e.target.dataset.o; if (o) act('pw_unnever', {{origin: o}}); }});
+draw();"#,
+        script_json(&json!(logins)),
+        script_json(&json!(never))
+    );
+    page("Passwords", body, &script)
+}
+
+/// Chrome-style task manager (Shift+Esc): every Oxide process and its memory, with the real total.
+fn taskmgr() -> String {
+    page(
+        "Task manager",
+        r#"<h1>Task manager</h1>
+<div class="card" style="display:flex; align-items:baseline; gap:14px">
+  <div style="font-size:34px; font-weight:600" id="total">…</div>
+  <div class="muted" id="count"></div>
+</div>
+<p class="muted">This is all of Oxide: its own window plus the WebView2 processes that draw your pages.
+Windows Task Manager lists those separately as "Microsoft Edge WebView2", which is why it shows Oxide
+as only a few MB. Memory is the same measure Task Manager uses (private working set). Sleeping tabs give theirs back.</p>
+<div class="card"><table id="t" style="width:100%; border-collapse:collapse">
+<thead><tr><th style="text-align:left">Process</th><th style="text-align:right">Memory</th><th style="text-align:right">PID</th></tr></thead>
+<tbody></tbody></table></div>"#,
+        r#"
+const fmt = b => b >= 1073741824 ? (b / 1073741824).toFixed(1) + ' GB' : (b / 1048576).toFixed(b < 10485760 ? 1 : 0) + ' MB';
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function load() {
+  act('refresh_processes');
+  try {
+    const r = await (await fetch('/memory.json', {cache: 'no-store'})).json();
+    document.getElementById('total').textContent = fmt(r.total);
+    document.getElementById('count').textContent = r.rows.length + ' processes';
+    document.querySelector('#t tbody').innerHTML = r.rows.map(p =>
+      '<tr style="border-top:1px solid rgba(128,128,128,.25)"><td style="padding:7px 0">' + esc(p.kind) +
+      (p.pages.length ? '<div class="muted" style="font-size:12px">' + p.pages.map(esc).join(', ') + '</div>' : '') +
+      '</td><td style="text-align:right">' + fmt(p.bytes) + '</td><td style="text-align:right" class="muted">' + p.pid + '</td></tr>').join('');
+  } catch (e) {}
+}
+load(); setInterval(load, 2000);
+"#,
+    )
+}
+
+fn downloads(ctx: &PageContext) -> String {
+    let items: Vec<_> = ctx
+        .downloads
+        .iter()
+        .rev()
+        .map(|d| json!({"url": d.url, "path": d.path, "state": d.state, "time": d.time}))
+        .collect();
+    let body = r#"<main><h1>Downloads</h1>
+<div style="display:flex; gap:10px; margin-bottom:14px">
+  <button onclick="act('open_folder', {which:'downloads'})">Open Downloads folder</button>
+  <button class="danger" id="clear">Clear list</button>
+</div>
+<div class="card" id="list"></div></main>"#;
+    let script = format!(
+        r#"const items = {};
+const name = p => p.split(/[\\/]/).pop();
+document.getElementById('list').innerHTML = items.length ? items.map((d, i) => `<div class="row">
+  <div class="grow"><div class="title">${{esc(name(d.path) || d.url)}}</div>
+  <div class="sub">${{esc(d.state === 'Done' ? new Date(d.time*1000).toLocaleString() : d.state)}} · ${{esc(d.url)}}</div></div>
+  ${{d.state === 'Done' ? `<button data-open="${{i}}">Open</button><button data-show="${{i}}">Show in folder</button>` : ''}}
+</div>`).join('') : '<p class="muted">Files you download show up here.</p>';
+document.getElementById('list').addEventListener('click', e => {{
+  const t = e.target.dataset;
+  if (t.open) act('open_download', {{path: items[t.open].path}});
+  if (t.show) act('show_download', {{path: items[t.show].path}});
+}});
+document.getElementById('clear').addEventListener('click', () => act('clear_downloads'));
+if (items.some(d => d.state === 'Downloading')) setTimeout(() => location.reload(), 1500);"#,
+        script_json(&json!(items))
+    );
+    page("Downloads", body, &script)
+}
+
+fn import(ctx: &PageContext) -> String {
+    let profiles = crate::importer::detect();
+    let status = if ctx.import.running {
+        "<div class=\"card\"><b>Importing…</b> This can take a few seconds.</div>".to_string()
+    } else if !ctx.import.messages.is_empty() {
+        format!(
+            "<div class=\"card\">{}</div>",
+            ctx.import.messages.iter().map(|m| format!("<p>{}</p>", escape(m))).collect::<String>()
+        )
+    } else {
+        String::new()
+    };
+    let cards: String = if profiles.is_empty() {
+        "<div class=\"card muted\">No other browsers with bookmarks, history or extensions were found on this PC.</div>".into()
+    } else {
+        profiles
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let bookmarks = match p.bookmark_count {
+                    Some(n) => format!("Bookmarks ({n})"),
+                    None => "Bookmarks".into(),
+                };
+                let extensions = match p.kind {
+                    crate::importer::Kind::Firefox => "<p class=\"muted\">Firefox add-ons are built for Firefox and can't run in Oxide. \
+                        Most have a Chrome version you can add from the Chrome Web Store.</p>".to_string(),
+                    _ if p.extensions.is_empty() => String::new(),
+                    _ => format!(
+                        "<p><b>Extensions</b></p>{}",
+                        p.extensions
+                            .iter()
+                            .map(|e| format!(
+                                "<label style=\"display:block; margin:4px 0\"><input type=\"checkbox\" class=\"ext\" value=\"{}\"{}> {}{}</label>",
+                                escape(&e.id),
+                                // A profile can hold old themes; only the one in use is ticked.
+                                if !e.is_theme || e.active_theme { " checked" } else { "" },
+                                escape(&e.name),
+                                if e.is_theme {
+                                    if e.active_theme { " <span class=\"muted\">(theme, in use)</span>" } else { " <span class=\"muted\">(theme)</span>" }
+                                } else { "" }
+                            ))
+                            .collect::<String>()
+                    ),
+                };
+                format!(
+                    r#"<div class="card" data-dir="{dir}" id="p{i}">
+  <h2 style="margin-top:0">{browser} <span class="muted" style="font-weight:400">— {name}</span></h2>
+  <label style="display:block; margin:4px 0"><input type="checkbox" class="bm" checked> {bookmarks}</label>
+  <label style="display:block; margin:4px 0"><input type="checkbox" class="hist" checked> History</label>
+  {extensions}
+  <p><button class="go" data-card="p{i}">Import from {browser}</button></p>
+</div>"#,
+                    dir = escape(&p.dir.to_string_lossy()),
+                    browser = escape(&p.browser),
+                    name = escape(&p.name),
+                )
+            })
+            .collect()
+    };
+    let body = format!(
+        r#"<main><h1>Bring your stuff over</h1>
+<p>Oxide found these browsers on your PC. Pick what to import: bookmarks, history and extensions.
+   Extension settings start fresh.</p>
+<p class="muted">Browsers lock their saved passwords to themselves, so passwords come over through an export file:
+   see <a href="/passwords">Passwords</a>.</p>
+{status}
+{cards}
+<p><button onclick="act('skip_import')">Not now</button></p>
+</main>"#
+    );
+    let running = if ctx.import.running { "setTimeout(() => location.reload(), 1200);" } else { "" };
+    let script = format!(
+        r#"document.querySelectorAll('.go').forEach(b => b.addEventListener('click', () => {{
+  const card = document.getElementById(b.dataset.card);
+  act('import', {{
+    profile: card.dataset.dir,
+    bookmarks: card.querySelector('.bm').checked,
+    history: card.querySelector('.hist').checked,
+    extensions: [...card.querySelectorAll('.ext:checked')].map(c => c.value),
+  }});
+}}));
+{running}"#
+    );
+    page("Import", &body, &script)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_resolution() {
+        let s = "https://www.google.com/search?q=%s";
+        assert_eq!(resolve_input("example.com", s), "https://example.com");
+        assert_eq!(resolve_input("rust lang", s), "https://www.google.com/search?q=rust+lang");
+        assert_eq!(resolve_input("http://x.org/a", s), "http://x.org/a");
+        assert_eq!(resolve_input("localhost:3000", s), "http://localhost:3000");
+        assert_eq!(resolve_input("oxide://history", s), format!("{INTERNAL_PREFIX}history"));
+        assert_eq!(display_url(&format!("{INTERNAL_PREFIX}history")), "oxide://history");
+        assert_eq!(display_url(HOME), "");
+    }
+}

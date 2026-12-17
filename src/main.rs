@@ -1,0 +1,1968 @@
+// Release builds don't open a console window next to the browser.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod filters;
+mod memory;
+mod importer;
+mod instance;
+mod pages;
+mod passwords;
+mod storage;
+mod themes;
+mod webstore;
+#[cfg(windows)]
+mod win;
+
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    collections::HashSet,
+    fs,
+    path::PathBuf,
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
+
+use serde_json::{json, Value};
+use tao::{
+    event::{Event, WindowEvent},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
+    window::{Window, WindowBuilder},
+};
+use wry::{
+    dpi::{LogicalPosition, LogicalSize},
+    http::{Request, Response},
+    NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder,
+};
+#[cfg(windows)]
+use wry::WebViewBuilderExtWindows;
+
+use filters::SharedEngine;
+use pages::{ExtensionInfo, FilterStatus, ImportStatus, HOME, INTERNAL_PREFIX};
+use storage::Store;
+
+const APP_NAME: &str = "Oxide Browser";
+const TOOLBAR_HEIGHT: f64 = 79.0;
+const TOOLBAR_HTML: &str = include_str!("toolbar.html");
+const CONTENT_JS: &str = include_str!("content.js");
+const YOUTUBE_JS: &str = include_str!("youtube.js");
+const PASSWORDS_JS: &str = include_str!("passwords.js");
+/// Height of the "Save password?" bar under the address bar.
+const PASSWORD_BAR_HEIGHT: f64 = 44.0;
+const BOOKMARKS_BAR_HEIGHT: f64 = 33.0;
+const FIND_BAR_HEIGHT: f64 = 41.0;
+const SUGGESTION_ROW_HEIGHT: f64 = 34.0;
+const LOGO_PNG: &[u8] = include_bytes!("../assets/logo-128.png");
+const ICON_RGBA: &[u8] = include_bytes!("../assets/icon-64.rgba");
+
+/// A random one-time token (hex), so only Oxide's own account picker can ask for a password.
+fn random_token() -> String {
+    let mut bytes = [0u8; 16];
+    let _ = getrandom::fill(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A login the user just submitted, waiting for "Save" / "Never" / "Not now".
+struct PendingLogin {
+    origin: String,
+    username: String,
+    password: String,
+    update: bool,
+}
+
+/// Script that tells youtube.js whether to stay out of the way.
+fn youtube_flag_js(off: bool) -> String {
+    format!("window.__oxideYtOff = {off};")
+}
+
+enum UserEvent {
+    /// A message from the toolbar (tabs, address bar, buttons).
+    Toolbar(String),
+    /// A message from a web page in a tab. `source` is the page that sent it.
+    Page { tab: u32, source: String, body: String },
+    Title(u32, String),
+    Load { tab: u32, started: bool, url: String },
+    OpenTab(String),
+    Blocked(u32),
+    FiltersReady,
+    /// A Web Store download finished (folder name, unpacked folder or error).
+    ExtensionDownloaded { folder: String, result: Result<PathBuf, String> },
+    /// The installed extensions or their status changed.
+    ExtensionsChanged,
+    /// A Chrome theme was downloaded into the themes folder.
+    ThemeInstalled(String),
+    /// An import from another browser finished.
+    ImportDone(importer::ImportResult),
+    /// A page entered or left fullscreen (a video's fullscreen button).
+    Fullscreen(u32, bool),
+    /// Links from another app (or a second start of Oxide).
+    External(Vec<String>),
+    DownloadStarted { url: String, path: String },
+    DownloadDone { url: String, path: Option<PathBuf>, ok: bool },
+    FindCount(String, u64),
+    /// Every 5 seconds: update the memory figure; every 30: check which background tabs should sleep.
+    Tick(u64),
+}
+
+/// State that the built-in pages need. Shared with the custom-protocol handler, so it must be thread-safe.
+struct Shared {
+    store: Arc<Mutex<Store>>,
+    extensions: Arc<Mutex<Vec<ExtensionInfo>>>,
+    filters: Arc<Mutex<FilterStatus>>,
+    import: Arc<Mutex<ImportStatus>>,
+    vault: Arc<Mutex<passwords::Vault>>,
+    downloads: Arc<Mutex<Vec<storage::Download>>>,
+    /// Oxide was set up by the installer (Windows knows it as a browser).
+    installed: bool,
+    data_dir: PathBuf,
+    ext_dir: PathBuf,
+    filters_dir: PathBuf,
+    themes_dir: PathBuf,
+    /// What each WebView2 process is (for the task manager), refreshed by the app.
+    procs: Arc<Mutex<std::collections::HashMap<u32, memory::ProcessLabel>>>,
+}
+
+impl Shared {
+    /// The folder of the theme in use, if any.
+    fn theme_dir(&self) -> Option<PathBuf> {
+        let id = self.store.lock().unwrap().settings.theme.clone();
+        if id.is_empty() || id.contains(['/', '\\']) || id.starts_with('.') {
+            return None;
+        }
+        let dir = self.themes_dir.join(&id);
+        themes::is_theme(&dir).then_some(dir)
+    }
+
+    fn theme_version(&self) -> String {
+        self.store.lock().unwrap().settings.theme.clone()
+    }
+}
+
+struct Tab {
+    id: u32,
+    webview: WebView,
+    title: String,
+    url: String,
+    loading: bool,
+    blocked: Rc<Cell<u32>>,
+    cosmetic_exceptions: HashSet<String>,
+    generichide: bool,
+    /// Private tab: nothing is saved to history or the session, cookies go when it closes.
+    private: bool,
+    /// Token given to this page's password picker; required to fill a password.
+    pw_token: Option<String>,
+    pending_login: Option<PendingLogin>,
+    /// When the tab was last on screen, and whether memory saver has put it to sleep.
+    last_active: std::time::Instant,
+    sleeping: bool,
+}
+
+struct App {
+    window: Window,
+    toolbar: WebView,
+    context: WebContext,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_id: u32,
+    proxy: EventLoopProxy<UserEvent>,
+    shared: Arc<Shared>,
+    engine: SharedEngine,
+    quit: bool,
+    /// Recently closed tabs, for Ctrl+Shift+T.
+    closed_tabs: Vec<String>,
+    find_open: bool,
+    /// Address-bar suggestions showing (the toolbar grows over the page by this many rows).
+    suggest_rows: usize,
+    /// A page is fullscreen (video) / F11 fullscreen.
+    page_fullscreen: bool,
+    f11: bool,
+}
+
+fn data_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let dir = base.join("OxideBrowser");
+    // Keep bookmarks, history, logins and extensions from when the browser was called Rust Browser.
+    let old = base.join("RustBrowser");
+    if !dir.exists() && old.is_dir() && fs::rename(&old, &dir).is_ok() {
+        let map = dir.join("extensions.json");
+        if let Ok(text) = fs::read_to_string(&map) {
+            let _ = fs::write(&map, text.replace("RustBrowser", "OxideBrowser"));
+        }
+    }
+    dir
+}
+
+fn favicon_for(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" || url.starts_with(INTERNAL_PREFIX) {
+        return None;
+    }
+    Some(format!("{}/favicon.ico", parsed.origin().ascii_serialization()))
+}
+
+fn is_web_page(url: &str) -> bool {
+    (url.starts_with("http://") || url.starts_with("https://")) && !url.starts_with(INTERNAL_PREFIX)
+}
+
+fn serve_internal(shared: &Shared, request: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+    let path = request.uri().path().to_string();
+    if let Some(rel) = path.strip_prefix("/theme-image/") {
+        let rel = url::form_urlencoded::parse(rel.as_bytes()).map(|(k, _)| k.into_owned()).next().unwrap_or_default();
+        let file = shared.theme_dir().and_then(|dir| themes::safe_path(&dir, &rel));
+        return match file.and_then(|f| fs::read(&f).ok().map(|bytes| (themes::content_type(&f), bytes))) {
+            Some((mime, bytes)) => Response::builder()
+                .header("Content-Type", mime)
+                .header("Cache-Control", "max-age=86400")
+                .body(Cow::Owned(bytes))
+                .unwrap(),
+            None => Response::builder().status(404).body(Cow::Borrowed(&b""[..])).unwrap(),
+        };
+    }
+    // The tab strip and toolbar. Loaded from here (not as a bare HTML string) so its theme images load:
+    // WebView2 doesn't pass a string-loaded page's image requests to this handler.
+    if path == "/toolbar" {
+        return Response::builder()
+            .header("Content-Type", "text/html; charset=utf-8")
+            .header("Cache-Control", "no-store")
+            .body(Cow::Borrowed(TOOLBAR_HTML.as_bytes()))
+            .unwrap();
+    }
+    // Live numbers for the task manager page.
+    if path == "/memory.json" {
+        let labels = shared.procs.lock().unwrap().clone();
+        let json = serde_json::to_vec(&memory::report(&labels)).unwrap_or_default();
+        return Response::builder()
+            .header("Content-Type", "application/json")
+            .header("Cache-Control", "no-store")
+            .body(Cow::Owned(json))
+            .unwrap();
+    }
+    if path == "/logo.png" {
+        return Response::builder()
+            .header("Content-Type", "image/png")
+            .body(Cow::Borrowed(LOGO_PNG))
+            .unwrap();
+    }
+    let theme_list = themes::list(&shared.themes_dir);
+    let ntp_css = themes::ntp_css(shared.theme_dir().as_deref(), &shared.theme_version());
+    let ext_dir = shared.ext_dir.to_string_lossy().into_owned();
+    let filters_dir = shared.filters_dir.to_string_lossy().into_owned();
+    let (status, html) = {
+        let store = shared.store.lock().unwrap();
+        let extensions = shared.extensions.lock().unwrap();
+        let filters = shared.filters.lock().unwrap();
+        let import = shared.import.lock().unwrap();
+        let vault = shared.vault.lock().unwrap();
+        let downloads = shared.downloads.lock().unwrap();
+        let ctx = pages::PageContext {
+            store: &store,
+            extensions: &extensions,
+            extensions_dir: &ext_dir,
+            filters: &filters,
+            filters_dir: &filters_dir,
+            import: &import,
+            vault: &vault,
+            downloads: &downloads,
+            themes: &theme_list,
+            ntp_css: &ntp_css,
+            installed: shared.installed,
+        };
+        pages::render(&path, &ctx)
+    };
+    Response::builder()
+        .status(status)
+        .header("Content-Type", "text/html; charset=utf-8")
+        .header("Cache-Control", "no-store")
+        // Web pages must not be able to embed these pages (they can change settings).
+        .header("X-Frame-Options", "DENY")
+        .body(Cow::Owned(html.into_bytes()))
+        .unwrap()
+}
+
+fn start_filters(shared: &Arc<Shared>, engine: &SharedEngine, proxy: &EventLoopProxy<UserEvent>, force: bool) {
+    if let Ok(mut status) = shared.filters.lock() {
+        status.loading = true;
+    }
+    let status = shared.filters.clone();
+    let proxy = proxy.clone();
+    filters::load_engine(shared.filters_dir.clone(), engine.clone(), force, move |report| {
+        if let Ok(mut s) = status.lock() {
+            s.loading = false;
+            s.lists = report.lists;
+            s.errors = report.errors;
+        }
+        let _ = proxy.send_event(UserEvent::FiltersReady);
+    });
+}
+
+impl App {
+    fn logical_size(&self) -> (f64, f64) {
+        let size = self.window.inner_size().to_logical::<f64>(self.window.scale_factor());
+        (size.width, size.height)
+    }
+
+    /// The toolbar grows when the active tab is showing the "Save password?" bar.
+    fn is_fullscreen(&self) -> bool {
+        self.page_fullscreen || self.f11
+    }
+
+    /// The toolbar's height: tab strip and address bar, plus the bars that are showing.
+    fn toolbar_height(&self) -> f64 {
+        if self.is_fullscreen() {
+            return 0.0;
+        }
+        let mut h = TOOLBAR_HEIGHT;
+        if self.shared.store.lock().unwrap().settings.show_bookmarks_bar {
+            h += BOOKMARKS_BAR_HEIGHT;
+        }
+        if self.active_tab().map(|t| t.pending_login.is_some()).unwrap_or(false) {
+            h += PASSWORD_BAR_HEIGHT;
+        }
+        if self.find_open {
+            h += FIND_BAR_HEIGHT;
+        }
+        h
+    }
+
+    fn toolbar_rect(&self) -> Rect {
+        let (w, _) = self.logical_size();
+        // While address-bar suggestions show, the toolbar reaches down over the page to hold them.
+        let overlay = if self.suggest_rows > 0 { self.suggest_rows as f64 * SUGGESTION_ROW_HEIGHT + 16.0 } else { 0.0 };
+        let extra = if self.suggest_rows > 0 { (TOOLBAR_HEIGHT + overlay - self.toolbar_height()).max(0.0) } else { 0.0 };
+        Rect {
+            position: LogicalPosition::new(0.0, 0.0).into(),
+            size: LogicalSize::new(w, self.toolbar_height() + extra).into(),
+        }
+    }
+
+    fn content_rect(&self) -> Rect {
+        let (w, h) = self.logical_size();
+        let top = self.toolbar_height();
+        Rect {
+            position: LogicalPosition::new(0.0, top).into(),
+            size: LogicalSize::new(w, (h - top).max(1.0)).into(),
+        }
+    }
+
+    fn layout(&self) {
+        let _ = self.toolbar.set_visible(!self.is_fullscreen());
+        let _ = self.toolbar.set_bounds(self.toolbar_rect());
+        if let Some(tab) = self.tabs.get(self.active) {
+            let _ = tab.webview.set_bounds(self.content_rect());
+        }
+    }
+
+    fn active_tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)
+    }
+
+    fn tab_index(&self, id: u32) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    fn new_tab(&mut self, url: &str) {
+        self.open_tab(url, false);
+    }
+
+    fn open_tab(&mut self, url: &str, private: bool) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let rect = self.content_rect();
+        let blocked = Rc::new(Cell::new(0u32));
+        let pending_main_url = Rc::new(RefCell::new(String::new()));
+
+        let youtube_off = self.shared.store.lock().unwrap().youtube_blocking_off();
+        let skip_protocol = cfg!(target_os = "linux") && self.context.is_custom_protocol_registered("oxide");
+        let builder = {
+            let p_ipc = self.proxy.clone();
+            let p_title = self.proxy.clone();
+            let p_load = self.proxy.clone();
+            let p_new = self.proxy.clone();
+            let p_dl = self.proxy.clone();
+            let p_dl_done = self.proxy.clone();
+            let shared = self.shared.clone();
+            let pending = pending_main_url.clone();
+            let builder = WebViewBuilder::new_with_web_context(&mut self.context)
+                .with_url(url)
+                .with_bounds(rect)
+                .with_devtools(true)
+                .with_hotkeys_zoom(true)
+                .with_incognito(private)
+                .with_download_started_handler(move |url, path| {
+                    let _ = p_dl.send_event(UserEvent::DownloadStarted { url, path: path.to_string_lossy().into_owned() });
+                    true
+                })
+                .with_download_completed_handler(move |url, path, ok| {
+                    let _ = p_dl_done.send_event(UserEvent::DownloadDone { url, path, ok });
+                })
+                .with_initialization_script_for_main_only(CONTENT_JS, true)
+                .with_initialization_script_for_main_only(youtube_flag_js(youtube_off), true)
+                .with_initialization_script_for_main_only(YOUTUBE_JS, true)
+                .with_initialization_script_for_main_only(PASSWORDS_JS, true)
+
+                .with_ipc_handler(move |request: Request<String>| {
+                    let _ = p_ipc.send_event(UserEvent::Page {
+                        tab: id,
+                        source: request.uri().to_string(),
+                        body: request.body().clone(),
+                    });
+                })
+                .with_document_title_changed_handler(move |title| {
+                    let _ = p_title.send_event(UserEvent::Title(id, title));
+                })
+                .with_navigation_handler(move |url| {
+                    *pending.borrow_mut() = url;
+                    true
+                })
+                .with_on_page_load_handler(move |event, url| {
+                    let started = matches!(event, PageLoadEvent::Started);
+                    let _ = p_load.send_event(UserEvent::Load { tab: id, started, url });
+                })
+                .with_new_window_req_handler(move |url, _features| {
+                    // Links that open a new window (target=_blank, window.open) open as a new tab.
+                    let _ = p_new.send_event(UserEvent::OpenTab(url));
+                    NewWindowResponse::Deny
+                });
+            // On Linux the oxide:// handler belongs to the shared context, so only the first view adds it.
+            let builder = if skip_protocol {
+                builder
+            } else {
+                builder.with_custom_protocol("oxide".into(), move |_id, request| serve_internal(&shared, request))
+            };
+            #[cfg(windows)]
+            let builder = builder.with_browser_extensions_enabled(true);
+            builder
+        };
+
+        let webview = match builder.build_as_child(&self.window) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("could not create tab: {e}");
+                return;
+            }
+        };
+
+        #[cfg(windows)]
+        {
+            let proxy = self.proxy.clone();
+            let p_full = self.proxy.clone();
+            win::on_fullscreen_change(&webview, move |on| {
+                let _ = p_full.send_event(UserEvent::Fullscreen(id, on));
+            });
+            if let Err(e) = win::install_adblock(
+                &webview,
+                self.engine.clone(),
+                self.shared.store.clone(),
+                pending_main_url,
+                blocked.clone(),
+                move || {
+                    let _ = proxy.send_event(UserEvent::Blocked(id));
+                },
+            ) {
+                eprintln!("ad blocker could not attach: {e}");
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (&pending_main_url, &self.engine);
+
+        self.tabs.push(Tab {
+            id,
+            webview,
+            title: String::new(),
+            url: url.to_string(),
+            loading: true,
+            blocked,
+            cosmetic_exceptions: HashSet::new(),
+            generichide: false,
+            private,
+            pw_token: None,
+            pending_login: None,
+            last_active: std::time::Instant::now(),
+            sleeping: false,
+        });
+        self.activate(self.tabs.len() - 1);
+    }
+
+    fn activate(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let saver_on = self.memory_saver_minutes().is_some();
+        let previous = self.active;
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if i != index {
+                let _ = tab.webview.set_visible(false);
+            }
+        }
+        if previous != index {
+            if let Some(old) = self.tabs.get_mut(previous) {
+                old.last_active = std::time::Instant::now();
+                #[cfg(windows)]
+                if saver_on {
+                    win::set_low_memory(&old.webview, true);
+                }
+            }
+        }
+        {
+            let tab = &mut self.tabs[index];
+            tab.last_active = std::time::Instant::now();
+            #[cfg(windows)]
+            {
+                if tab.sleeping {
+                    win::wake_tab(&tab.webview);
+                }
+                win::set_low_memory(&tab.webview, false);
+            }
+            tab.sleeping = false;
+        }
+        let _ = saver_on;
+        self.active = index;
+        let _ = self.toolbar.set_bounds(self.toolbar_rect());
+        let rect = self.content_rect();
+        let tab = &self.tabs[index];
+        let _ = tab.webview.set_bounds(rect);
+        let _ = tab.webview.set_visible(true);
+        let _ = tab.webview.focus();
+        self.sync_toolbar();
+        self.save_session();
+    }
+
+    /// Asks WebView2 which process is which, for the task manager.
+    fn refresh_process_labels(&self) {
+        #[cfg(windows)]
+        {
+            let tabs = self.tabs.iter().map(|t| (t.url.clone(), t.title.clone())).collect();
+            win::refresh_process_labels(&self.toolbar, tabs, self.shared.procs.clone());
+        }
+    }
+
+    /// Shows Oxide's real total memory (all its processes) in the toolbar.
+    fn update_memory_chip(&self) {
+        let text = memory::format_bytes(memory::total());
+        let _ = self.toolbar.evaluate_script(&format!("window.rbMemory && rbMemory({})", Value::from(text)));
+    }
+
+    /// How long a background tab waits before it sleeps, or None when memory saver is off.
+    fn memory_saver_minutes(&self) -> Option<u64> {
+        match self.shared.store.lock().unwrap().settings.memory_saver.as_str() {
+            "off" => None,
+            "maximum" => Some(2),
+            _ => Some(10),
+        }
+    }
+
+    /// Memory saver: puts background tabs that have been unused long enough to sleep.
+    fn sleep_idle_tabs(&mut self) {
+        let Some(minutes) = self.memory_saver_minutes() else { return };
+        let limit = std::time::Duration::from_secs(minutes * 60);
+        let mut changed = false;
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if i == self.active || tab.sleeping || tab.loading || tab.last_active.elapsed() < limit {
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                if win::is_playing_audio(&tab.webview) {
+                    continue;
+                }
+                win::sleep_tab(&tab.webview);
+            }
+            tab.sleeping = true;
+            changed = true;
+        }
+        if changed {
+            self.sync_toolbar();
+        }
+    }
+
+    /// Remembers the open tabs (not private ones) so they come back next time.
+    fn save_session(&self) {
+        let mut session = storage::Session::default();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if tab.private {
+                continue;
+            }
+            if i == self.active {
+                session.active = session.tabs.len();
+            }
+            session.tabs.push(tab.url.clone());
+        }
+        self.shared.store.lock().unwrap().save_session(&session);
+    }
+
+    fn close_tab(&mut self, id: u32) {
+        let Some(index) = self.tab_index(id) else { return };
+        let closed = self.tabs.remove(index); // dropping the WebView destroys it
+        if !closed.private && closed.url != HOME {
+            self.closed_tabs.push(closed.url.clone());
+            if self.closed_tabs.len() > 25 {
+                self.closed_tabs.remove(0);
+            }
+        }
+        drop(closed);
+        if self.page_fullscreen {
+            self.page_fullscreen = false;
+            self.apply_fullscreen();
+        }
+        if self.tabs.is_empty() {
+            self.new_tab(HOME);
+            return;
+        }
+        let next = if index < self.active || self.active >= self.tabs.len() {
+            self.active.saturating_sub(1)
+        } else {
+            self.active
+        };
+        self.activate(next.min(self.tabs.len() - 1));
+    }
+
+    fn apply_fullscreen(&self) {
+        use tao::window::Fullscreen;
+        let full = self.is_fullscreen();
+        self.window.set_fullscreen(if full { Some(Fullscreen::Borderless(None)) } else { None });
+        self.layout();
+    }
+
+    /// Address-bar suggestions: what was typed, then matching bookmarks and history.
+    fn suggestions(&self, text: &str) -> Vec<Value> {
+        let text = text.trim();
+        let store = self.shared.store.lock().unwrap();
+        let mut out = vec![];
+        let search_url = store.settings.search_url.clone();
+        let target = pages::resolve_input(text, &search_url);
+        let looks_like_url = !target.starts_with(&search_url.replace("%s", ""));
+        if looks_like_url {
+            out.push(json!({"kind": "history", "title": text, "url": target}));
+        } else {
+            out.push(json!({"kind": "search", "title": format!("{text} — Search"), "url": target}));
+        }
+        let needle = text.to_lowercase();
+        let strip = |u: &str| {
+            u.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.").to_lowercase()
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut scored: Vec<(i64, Value)> = vec![];
+        for b in &store.bookmarks {
+            let (u, t) = (strip(&b.url), b.title.to_lowercase());
+            if (u.contains(&needle) || t.contains(&needle)) && seen.insert(b.url.clone()) {
+                let score = if u.starts_with(&needle) { 3_000_000 } else { 2_000_000 };
+                scored.push((score, json!({"kind": "bookmark", "title": if b.title.is_empty() { b.url.clone() } else { b.title.clone() }, "url": b.url})));
+            }
+        }
+        // History: matching pages, favouring addresses that start with what was typed, then recent ones.
+        let mut visits: std::collections::HashMap<&str, (u64, u32, &str)> = std::collections::HashMap::new();
+        for h in store.history.iter().rev().take(5000) {
+            let e = visits.entry(h.url.as_str()).or_insert((h.time, 0, h.title.as_str()));
+            e.1 += 1;
+        }
+        for (url, (time, count, title)) in visits {
+            let (u, t) = (strip(url), title.to_lowercase());
+            if (u.contains(&needle) || t.contains(&needle)) && seen.insert(url.to_string()) {
+                let score = if u.starts_with(&needle) { 1_000_000 } else { 0 } + (count as i64).min(50) * 1000 + (time / 3600) as i64 % 1000;
+                scored.push((score, json!({"kind": "history", "title": if title.is_empty() { url } else { title }, "url": url})));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        out.extend(scored.into_iter().take(6).map(|(_, v)| v));
+        out
+    }
+
+    /// Runs find-in-page in the active tab and reports the number of matches to the toolbar.
+    fn find_in_page(&self, query: &str, backwards: bool, fresh: bool) {
+        let Some(tab) = self.active_tab() else { return };
+        let js = format!(
+            r#"(function(q, back, fresh) {{
+  var sel = window.getSelection();
+  if (!q) {{ sel.removeAllRanges(); return 0; }}
+  if (fresh) {{ sel.removeAllRanges(); }}
+  window.find(q, false, back, true, false, false, false);
+  var re = new RegExp(q.replace(/[.*+?^${{}}()|[\]\\]/g, '\\$&'), 'gi'), n = 0;
+  var w = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+  while (w.nextNode()) {{ var m = w.currentNode.nodeValue.match(re); if (m) n += m.length; }}
+  return n;
+}})({}, {}, {})"#,
+            json!(query),
+            backwards,
+            fresh
+        );
+        let proxy = self.proxy.clone();
+        let q = query.to_string();
+        let _ = tab.webview.evaluate_script_with_callback(&js, move |result| {
+            let n = result.trim().parse::<u64>().unwrap_or(0);
+            let _ = proxy.send_event(UserEvent::FindCount(q.clone(), n));
+        });
+    }
+
+    fn navigate_active(&mut self, url: &str) {
+        match self.tabs.get(self.active) {
+            Some(tab) => {
+                let _ = tab.webview.load_url(url);
+                let _ = tab.webview.focus();
+            }
+            None => self.new_tab(url),
+        }
+    }
+
+    /// Opens an internal page: reuses the current tab if it's a new-tab page.
+    fn open_page(&mut self, url: &str) {
+        if self.active_tab().map(|t| t.url == HOME).unwrap_or(false) {
+            self.navigate_active(url);
+        } else {
+            self.new_tab(url);
+        }
+    }
+
+    fn reload_tab(&self, id: u32) {
+        if let Some(tab) = self.tab_index(id).map(|i| &self.tabs[i]) {
+            let _ = tab.webview.reload();
+        }
+    }
+
+    fn eval_in_tab(&self, id: u32, js: &str) {
+        if let Some(tab) = self.tab_index(id).map(|i| &self.tabs[i]) {
+            let _ = tab.webview.evaluate_script(js);
+        }
+    }
+
+    fn sync_toolbar(&self) {
+        let Some(active) = self.active_tab() else { return };
+
+        #[cfg(windows)]
+        let (can_back, can_forward) = win::history_state(&active.webview);
+        #[cfg(not(windows))]
+        let (can_back, can_forward) = (true, true);
+
+        let (bookmarked, shield) = {
+            let store = self.shared.store.lock().unwrap();
+            let shield = if !store.settings.adblock_enabled {
+                "off"
+            } else if is_web_page(&active.url) && !store.adblock_active_for(&active.url) {
+                "site"
+            } else {
+                "on"
+            };
+            (store.is_bookmarked(&active.url), shield)
+        };
+
+        let tabs: Vec<Value> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                json!({
+                    "id": t.id,
+                    "title": if t.title.is_empty() { pages::display_url(&t.url) } else { t.title.clone() },
+                    "url": pages::display_url(&t.url),
+                    "loading": t.loading,
+                    "active": i == self.active,
+                    "fav": favicon_for(&t.url),
+                    "private": t.private,
+                    "sleeping": t.sleeping,
+                })
+            })
+            .collect();
+        let store_state = match webstore::store_page_id(&active.url) {
+            None => "none",
+            Some(id) if themes::is_theme(&self.shared.themes_dir.join(&id)) => "installed",
+            Some(id) => {
+                let list = self.shared.extensions.lock().unwrap();
+                match list.iter().find(|e| e.folder == id) {
+                    Some(e) if e.status == "Loaded" => "installed",
+                    Some(e) if e.status.ends_with('…') => "installing",
+                    _ => "available",
+                }
+            }
+        };
+        let login = active.pending_login.as_ref().map(|l| {
+            json!({"host": passwords::display_host(&l.origin), "username": l.username, "update": l.update})
+        });
+        let bookmarks_bar: Option<Vec<Value>> = {
+            let store = self.shared.store.lock().unwrap();
+            store.settings.show_bookmarks_bar.then(|| {
+                store
+                    .bookmarks
+                    .iter()
+                    .take(60)
+                    .map(|b| json!({"title": b.title, "url": b.url, "fav": favicon_for(&b.url)}))
+                    .collect()
+            })
+        };
+        let state = json!({
+            "tabs": tabs,
+            "bookmarksBar": bookmarks_bar,
+            "find": self.find_open,
+            "maximized": self.window.is_maximized(),
+            "login": login,
+            "store": store_state,
+            "url": pages::display_url(&active.url),
+            "canBack": can_back,
+            "canForward": can_forward,
+            "bookmarked": bookmarked,
+            "canBookmark": is_web_page(&active.url),
+            "shield": shield,
+            "blocked": active.blocked.get(),
+        });
+        let _ = self
+            .toolbar
+            .evaluate_script(&format!("window.rbUpdate && window.rbUpdate({state})"));
+
+        let title = if active.title.is_empty() {
+            APP_NAME.to_string()
+        } else {
+            format!("{} - {APP_NAME}", active.title)
+        };
+        self.window.set_title(&title);
+    }
+
+    fn shortcut(&mut self, key: &str) {
+        match key {
+            "newtab" => self.new_tab(HOME),
+            "close" => {
+                if let Some(id) = self.active_tab().map(|t| t.id) {
+                    self.close_tab(id);
+                }
+            }
+            "focus" => {
+                let _ = self.toolbar.focus();
+                let _ = self.toolbar.evaluate_script("window.rbFocusAddress && window.rbFocusAddress()");
+            }
+            "next" | "prev" if !self.tabs.is_empty() => {
+                let n = self.tabs.len();
+                let next = if key == "next" { (self.active + 1) % n } else { (self.active + n - 1) % n };
+                self.activate(next);
+            }
+            "bookmark" => self.toggle_bookmark(),
+            "reopen" => {
+                if let Some(url) = self.closed_tabs.pop() {
+                    self.new_tab(&url);
+                }
+            }
+            "private" => self.open_tab(&pages::private_home(), true),
+            "find" => {
+                self.find_open = true;
+                self.layout();
+                self.sync_toolbar();
+                let _ = self.toolbar.focus();
+            }
+            "history" => self.open_page(&format!("{INTERNAL_PREFIX}history")),
+            "downloads" => self.open_page(&format!("{INTERNAL_PREFIX}downloads")),
+            "taskmgr" => {
+                self.refresh_process_labels();
+                self.open_page(&format!("{INTERNAL_PREFIX}taskmgr"));
+            }
+            "clear" => self.open_page(&format!("{INTERNAL_PREFIX}settings")),
+            "bbar" => {
+                {
+                    let mut store = self.shared.store.lock().unwrap();
+                    store.settings.show_bookmarks_bar = !store.settings.show_bookmarks_bar;
+                    store.save_settings();
+                }
+                self.layout();
+                self.sync_toolbar();
+            }
+            "fullscreen" => {
+                self.f11 = !self.f11;
+                self.apply_fullscreen();
+            }
+            k if k.starts_with("tab") && !self.tabs.is_empty() => {
+                // Ctrl+1..8 go to that tab, Ctrl+9 to the last one, like Chrome.
+                if let Ok(n) = k[3..].parse::<usize>() {
+                    let index = if n == 9 { self.tabs.len() - 1 } else { (n - 1).min(self.tabs.len() - 1) };
+                    self.activate(index);
+                }
+            }
+            "devtools" => {
+                if let Some(tab) = self.active_tab() {
+                    tab.webview.open_devtools();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn toggle_bookmark(&mut self) {
+        let Some(tab) = self.active_tab() else { return };
+        if !is_web_page(&tab.url) {
+            return;
+        }
+        let (url, title) = (tab.url.clone(), tab.title.clone());
+        self.shared.store.lock().unwrap().toggle_bookmark(&url, &title);
+        self.sync_toolbar();
+    }
+
+    fn handle_toolbar(&mut self, msg: Value) {
+        let s = |key: &str| msg.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+        let id = msg.get("id").and_then(Value::as_u64).map(|v| v as u32);
+        match msg.get("t").and_then(Value::as_str).unwrap_or("") {
+            "ready" => {
+                self.sync_toolbar();
+                self.apply_theme();
+            }
+            "new" => self.new_tab(HOME),
+            "close" => {
+                if let Some(id) = id {
+                    self.close_tab(id);
+                }
+            }
+            "switch" => {
+                if let Some(index) = id.and_then(|id| self.tab_index(id)) {
+                    self.activate(index);
+                }
+            }
+            "navigate" => {
+                let search = self.shared.store.lock().unwrap().settings.search_url.clone();
+                let url = pages::resolve_input(&s("text"), &search);
+                self.navigate_active(&url);
+            }
+            "open" => {
+                let search = self.shared.store.lock().unwrap().settings.search_url.clone();
+                let url = pages::resolve_input(&s("url"), &search);
+                self.open_page(&url);
+            }
+            "open_tab" => {
+                let url = s("url");
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    self.new_tab(&url);
+                }
+            }
+            "suggest" => {
+                let text = s("text");
+                let list = self.suggestions(&text);
+                self.suggest_rows = list.len();
+                #[cfg(windows)]
+                win::bring_to_front(&self.toolbar);
+                self.layout();
+                let _ = self
+                    .toolbar
+                    .evaluate_script(&format!("window.rbSuggest({}, {})", json!(text), Value::Array(list)));
+            }
+            "suggest_close" => {
+                self.suggest_rows = 0;
+                self.layout();
+            }
+            "find" => {
+                let fresh = msg.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+                let back = msg.get("back").and_then(Value::as_bool).unwrap_or(false);
+                self.find_in_page(&s("q"), back, fresh);
+            }
+            "find_close" => {
+                self.find_open = false;
+                if let Some(tab) = self.active_tab() {
+                    let _ = tab.webview.evaluate_script("window.getSelection().removeAllRanges()");
+                    let _ = tab.webview.focus();
+                }
+                self.layout();
+                self.sync_toolbar();
+            }
+            "back" => {
+                #[cfg(windows)]
+                if let Some(tab) = self.active_tab() {
+                    win::go_back(&tab.webview);
+                }
+            }
+            "forward" => {
+                #[cfg(windows)]
+                if let Some(tab) = self.active_tab() {
+                    win::go_forward(&tab.webview);
+                }
+            }
+            "stop" => {
+                #[cfg(windows)]
+                if let Some(tab) = self.active_tab() {
+                    win::stop(&tab.webview);
+                }
+            }
+            "reload" => {
+                if let Some(id) = self.active_tab().map(|t| t.id) {
+                    self.reload_tab(id);
+                }
+            }
+            "home" => self.navigate_active(HOME),
+            "bookmark" => self.toggle_bookmark(),
+            "shield" => {
+                let Some((id, url)) = self.active_tab().map(|t| (t.id, t.url.clone())) else { return };
+                if !is_web_page(&url) {
+                    return;
+                }
+                let enabled = self.shared.store.lock().unwrap().settings.adblock_enabled;
+                if enabled {
+                    self.shared.store.lock().unwrap().toggle_site_allow(&url);
+                    self.update_youtube_flag();
+                    self.reload_tab(id);
+                } else {
+                    self.open_page(&format!("{INTERNAL_PREFIX}settings"));
+                }
+                self.sync_toolbar();
+            }
+            "key" => self.shortcut(&s("k")),
+            "install_ext" => {
+                if let Some(url) = self.active_tab().map(|t| t.url.clone()) {
+                    self.install_extension(&url);
+                }
+            }
+            "win" => match s("a").as_str() {
+                "drag" => {
+                    let _ = self.window.drag_window();
+                }
+                "resize_top" => {
+                    let _ = self.window.drag_resize_window(tao::window::ResizeDirection::North);
+                }
+                "min" => self.window.set_minimized(true),
+                "max" => {
+                    self.window.set_maximized(!self.window.is_maximized());
+                    self.sync_toolbar();
+                }
+                "close" => self.quit = true,
+                _ => {}
+            },
+            "pw" => {
+                let action = s("a");
+                let Some(index) = self.tabs.get(self.active).map(|_| self.active) else { return };
+                if let Some(login) = self.tabs[index].pending_login.take() {
+                    let mut vault = self.shared.vault.lock().unwrap();
+                    match action.as_str() {
+                        "save" => {
+                            vault.store(&login.origin, &login.username, &login.password);
+                        }
+                        "never" => vault.set_never(&login.origin, true),
+                        _ => {}
+                    }
+                }
+                self.layout();
+                self.sync_toolbar();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_page(&mut self, tab_id: u32, source: &str, msg: Value) {
+        let s = |key: &str| msg.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+        match msg.get("t").and_then(Value::as_str).unwrap_or("") {
+            // Any page may ask for browser shortcuts and ad-hiding CSS.
+            "key" => self.shortcut(&s("k")),
+            "cosmetic" => {
+                let url = s("url");
+                if !self.shared.store.lock().unwrap().adblock_active_for(&url) {
+                    return;
+                }
+                let result = {
+                    let guard = self.engine.read().unwrap();
+                    guard.as_ref().map(|engine| filters::cosmetic_for_url(engine, &url))
+                };
+                if let Some((css, exceptions, generichide)) = result {
+                    if let Some(index) = self.tab_index(tab_id) {
+                        self.tabs[index].cosmetic_exceptions = exceptions;
+                        self.tabs[index].generichide = generichide;
+                    }
+                    if !css.is_empty() {
+                        self.eval_in_tab(tab_id, &format!("window.__rbAddCss && window.__rbAddCss({})", json!(css)));
+                    }
+                }
+            }
+            "generic" => {
+                let Some(index) = self.tab_index(tab_id) else { return };
+                let tab = &self.tabs[index];
+                if tab.generichide || !self.shared.store.lock().unwrap().adblock_active_for(&tab.url) {
+                    return;
+                }
+                let list = |key: &str| -> Vec<String> {
+                    msg.get(key)
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).take(5000).collect())
+                        .unwrap_or_default()
+                };
+                let css = {
+                    let guard = self.engine.read().unwrap();
+                    guard
+                        .as_ref()
+                        .map(|engine| filters::generic_css(engine, &list("classes"), &list("ids"), &tab.cosmetic_exceptions))
+                };
+                if let Some(css) = css.filter(|c| !c.is_empty()) {
+                    self.eval_in_tab(tab_id, &format!("window.__rbAddCss && window.__rbAddCss({})", json!(css)));
+                }
+            }
+            // Password manager. The site is taken from the page that sent the message, never from the message.
+            "pw_capture" => {
+                let Some(origin) = passwords::origin_of(source) else { return };
+                let (username, password) = (s("username"), s("password"));
+                if password.is_empty() || password.len() > 1000 {
+                    return;
+                }
+                let update = {
+                    let vault = self.shared.vault.lock().unwrap();
+                    if vault.is_never(&origin) {
+                        return;
+                    }
+                    match vault.check(&origin, &username, &password) {
+                        passwords::SaveResult::Unchanged => return,
+                        passwords::SaveResult::Updated => true,
+                        passwords::SaveResult::Saved => false,
+                    }
+                };
+                let Some(index) = self.tab_index(tab_id) else { return };
+                self.tabs[index].pending_login = Some(PendingLogin { origin, username, password, update });
+                if index == self.active {
+                    self.layout();
+                    self.sync_toolbar();
+                }
+            }
+            "pw_query" => self.send_password_accounts(tab_id, source),
+            "pw_pick" => {
+                let Some(origin) = passwords::origin_of(source) else { return };
+                let Some(index) = self.tab_index(tab_id) else { return };
+                let token = s("token");
+                if token.is_empty() || self.tabs[index].pw_token.as_deref() != Some(token.as_str()) {
+                    return;
+                }
+                let username = s("username");
+                let password = self.shared.vault.lock().unwrap().password(&origin, &username);
+                if let Some(password) = password {
+                    self.eval_in_tab(tab_id, &format!("window.__oxidePwFill({}, {})", json!(username), json!(password)));
+                }
+                // A fresh token for the next pick.
+                self.send_password_accounts(tab_id, source);
+            }
+            // Everything else may only come from the browser's own pages.
+            "rb" if source.starts_with(INTERNAL_PREFIX) => self.handle_internal_action(tab_id, &msg),
+            _ => {}
+        }
+    }
+
+    fn handle_internal_action(&mut self, tab_id: u32, msg: &Value) {
+        let s = |key: &str| msg.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+        let store = self.shared.store.clone();
+        match s("a").as_str() {
+            "refresh_processes" => self.refresh_process_labels(),
+            "navigate" => {
+                let search = store.lock().unwrap().settings.search_url.clone();
+                let url = pages::resolve_input(&s("text"), &search);
+                self.navigate_active(&url);
+            }
+            "remove_bookmark" => {
+                store.lock().unwrap().remove_bookmark(&s("url"));
+                self.reload_tab(tab_id);
+                self.sync_toolbar();
+            }
+            "remove_history" => {
+                {
+                    let mut st = store.lock().unwrap();
+                    let url = s("url");
+                    st.history.retain(|h| h.url != url);
+                    st.save_history();
+                }
+                self.reload_tab(tab_id);
+            }
+            "clear_history" => {
+                {
+                    let mut st = store.lock().unwrap();
+                    st.history.clear();
+                    st.save_history();
+                }
+                self.reload_tab(tab_id);
+            }
+            "set_adblock" => {
+                {
+                    let mut st = store.lock().unwrap();
+                    st.settings.adblock_enabled = msg.get("on").and_then(Value::as_bool).unwrap_or(true);
+                    st.save_settings();
+                }
+                self.update_youtube_flag();
+                self.sync_toolbar();
+            }
+            "set_search" => {
+                let url = s("url");
+                if url.contains("%s") {
+                    let mut st = store.lock().unwrap();
+                    st.settings.search_url = url;
+                    st.save_settings();
+                }
+            }
+            "remove_allow" => {
+                {
+                    let mut st = store.lock().unwrap();
+                    let host = s("host");
+                    st.settings.adblock_allowlist.retain(|h| *h != host);
+                    st.save_settings();
+                }
+                self.update_youtube_flag();
+                self.reload_tab(tab_id);
+                self.sync_toolbar();
+            }
+            "update_filters" => {
+                start_filters(&self.shared, &self.engine, &self.proxy, true);
+                self.reload_tab(tab_id);
+            }
+            "clear_data" => {
+                if let Some(tab) = self.active_tab() {
+                    let _ = tab.webview.clear_all_browsing_data();
+                }
+            }
+            "set_youtube_premium" => {
+                {
+                    let mut st = store.lock().unwrap();
+                    st.settings.youtube_premium = msg.get("on").and_then(Value::as_bool).unwrap_or(false);
+                    st.save_settings();
+                }
+                self.update_youtube_flag();
+                self.reload_tab(tab_id);
+            }
+            "import" => self.start_import(tab_id, msg),
+            "set_theme" => {
+                let id = s("id");
+                if id.is_empty() || themes::is_theme(&self.shared.themes_dir.join(&id)) {
+                    self.set_theme(&id);
+                }
+            }
+            "remove_theme" => {
+                let id = s("id");
+                if !id.is_empty() && !id.contains(['/', '\\']) && !id.starts_with('.') {
+                    if self.shared.store.lock().unwrap().settings.theme == id {
+                        self.set_theme("");
+                    }
+                    let _ = fs::remove_dir_all(self.shared.themes_dir.join(&id));
+                    self.reload_tab(tab_id);
+                }
+            }
+            "set_ntp" => {
+                let value = msg.get("value");
+                {
+                    let mut st = store.lock().unwrap();
+                    let text = || value.and_then(Value::as_str).unwrap_or("").chars().take(100).collect::<String>();
+                    let on = || value.and_then(Value::as_bool).unwrap_or(true);
+                    match s("key").as_str() {
+                        "show_clock" => st.settings.show_clock = on(),
+                        "show_weather" => st.settings.show_weather = on(),
+                        "clock_format" => st.settings.clock_format = text(),
+                        "weather_unit" => st.settings.weather_unit = text(),
+                        "weather_city" => st.settings.weather_city = text(),
+                        _ => {}
+                    }
+                    st.save_settings();
+                }
+                // Open New Tab pages pick the change up.
+                for tab in &self.tabs {
+                    if tab.url == HOME || tab.url.starts_with(&pages::private_home()) {
+                        let _ = tab.webview.reload();
+                    }
+                }
+            }
+            "set_memory_saver" => {
+                let mode = s("mode");
+                if ["off", "balanced", "maximum"].contains(&mode.as_str()) {
+                    let mut st = store.lock().unwrap();
+                    st.settings.memory_saver = mode;
+                    st.save_settings();
+                }
+            }
+            "set_restore" => {
+                let mut st = store.lock().unwrap();
+                st.settings.restore_session = msg.get("on").and_then(Value::as_bool).unwrap_or(true);
+                st.save_settings();
+            }
+            "set_bookmarks_bar" => {
+                {
+                    let mut st = store.lock().unwrap();
+                    st.settings.show_bookmarks_bar = msg.get("on").and_then(Value::as_bool).unwrap_or(false);
+                    st.save_settings();
+                }
+                self.layout();
+                self.sync_toolbar();
+            }
+            "make_default" => {
+                // Windows only lets the user pick the default browser themselves, in Settings.
+                let _ = std::process::Command::new("explorer")
+                    .arg("ms-settings:defaultapps?registeredAppUser=Oxide%20Browser")
+                    .spawn();
+            }
+            "open_download" | "show_download" => {
+                let path = s("path");
+                // Only files Oxide downloaded.
+                let known = self.shared.downloads.lock().unwrap().iter().any(|d| d.path == path && d.state == "Done");
+                if known && std::path::Path::new(&path).exists() {
+                    let mut cmd = std::process::Command::new("explorer");
+                    if s("a") == "show_download" {
+                        cmd.arg(format!("/select,{path}"));
+                    } else {
+                        cmd.arg(&path);
+                    }
+                    let _ = cmd.spawn();
+                }
+            }
+            "clear_downloads" => {
+                let mut list = self.shared.downloads.lock().unwrap();
+                list.retain(|d| d.state == "Downloading");
+                self.shared.store.lock().unwrap().save_downloads(&list);
+                drop(list);
+                self.reload_tab(tab_id);
+            }
+            "pw_reveal" => {
+                let (origin, username) = (s("origin"), s("username"));
+                let password = self.shared.vault.lock().unwrap().password(&origin, &username);
+                if let Some(password) = password {
+                    self.eval_in_tab(
+                        tab_id,
+                        &format!("window.__reveal && window.__reveal({}, {}, {})", json!(origin), json!(username), json!(password)),
+                    );
+                }
+            }
+            "pw_delete" => {
+                self.shared.vault.lock().unwrap().remove(&s("origin"), &s("username"));
+                self.reload_tab(tab_id);
+            }
+            "pw_unnever" => {
+                self.shared.vault.lock().unwrap().set_never(&s("origin"), false);
+                self.reload_tab(tab_id);
+            }
+            "pw_import" => {
+                let (added, skipped) = self.shared.vault.lock().unwrap().import_csv(&s("csv"));
+                self.eval_in_tab(tab_id, &format!("window.__importDone && window.__importDone({added}, {skipped})"));
+            }
+            "skip_import" => self.navigate_active(HOME),
+            "install_ext" => self.install_extension(&s("text")),
+            "remove_ext" => self.remove_extension(&s("folder")),
+            "retry_ext" => {
+                if let Some(path) = self.safe_extension_folder(&s("folder")) {
+                    #[cfg(windows)]
+                    {
+                        let proxy = self.proxy.clone();
+                        win::retry_extension(
+                            &self.toolbar,
+                            path,
+                            self.shared.extensions.clone(),
+                            self.shared.data_dir.join("extensions.json"),
+                            move || {
+                                let _ = proxy.send_event(UserEvent::ExtensionsChanged);
+                            },
+                        );
+                    }
+                    #[cfg(not(windows))]
+                    let _ = path;
+                    self.extensions_changed();
+                }
+            }
+            "toggle_ext" => self.toggle_extension(&s("folder"), msg.get("on").and_then(Value::as_bool).unwrap_or(true)),
+            "open_folder" => {
+                let dir = match s("which").as_str() {
+                    "downloads" => std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Downloads")).unwrap_or_default(),
+                    "extensions" => self.shared.ext_dir.clone(),
+                    "filters" => self.shared.filters_dir.clone(),
+                    _ => self.shared.data_dir.clone(),
+                };
+                let _ = fs::create_dir_all(&dir);
+                let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+            }
+            _ => {}
+        }
+    }
+
+    /// Gives a page's password picker the usernames saved for its site, with a new one-time token.
+    fn send_password_accounts(&mut self, tab_id: u32, source: &str) {
+        let Some(origin) = passwords::origin_of(source) else { return };
+        let accounts = self.shared.vault.lock().unwrap().accounts_for(&origin);
+        let Some(index) = self.tab_index(tab_id) else { return };
+        if accounts.is_empty() {
+            self.tabs[index].pw_token = None;
+            return;
+        }
+        let token = random_token();
+        self.tabs[index].pw_token = Some(token.clone());
+        self.eval_in_tab(tab_id, &format!("window.__oxidePwAccounts && window.__oxidePwAccounts({}, {})", json!(accounts), json!(token)));
+    }
+
+    /// Tells every tab, right away and for future pages, whether YouTube ad blocking is on.
+    fn update_youtube_flag(&self) {
+        let off = self.shared.store.lock().unwrap().youtube_blocking_off();
+        let js = youtube_flag_js(off);
+        for tab in &self.tabs {
+            #[cfg(windows)]
+            win::add_document_script(&tab.webview, &js);
+            let _ = tab.webview.evaluate_script(&js);
+        }
+    }
+
+    fn reload_internal_pages(&self, page: &str) {
+        let url = format!("{INTERNAL_PREFIX}{page}");
+        for tab in &self.tabs {
+            if tab.url.starts_with(&url) {
+                let _ = tab.webview.reload();
+            }
+        }
+    }
+
+    fn start_import(&mut self, tab_id: u32, msg: &Value) {
+        {
+            let mut status = self.shared.import.lock().unwrap();
+            if status.running {
+                return;
+            }
+            status.running = true;
+            status.messages.clear();
+        }
+        let request = importer::ImportRequest {
+            profile_dir: PathBuf::from(msg.get("profile").and_then(Value::as_str).unwrap_or("")),
+            bookmarks: msg.get("bookmarks").and_then(Value::as_bool).unwrap_or(false),
+            history: msg.get("history").and_then(Value::as_bool).unwrap_or(false),
+            extension_ids: msg
+                .get("extensions")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default(),
+        };
+        let ext_dir = self.shared.ext_dir.clone();
+        let themes_dir = self.shared.themes_dir.clone();
+        let work_dir = self.shared.data_dir.join("import-tmp");
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = importer::run(&request, &ext_dir, &themes_dir, &work_dir);
+            let _ = proxy.send_event(UserEvent::ImportDone(result));
+        });
+        self.reload_tab(tab_id);
+    }
+
+    fn finish_import(&mut self, result: importer::ImportResult) {
+        let (bookmarks, history) = self.shared.store.lock().unwrap().merge_import(result.bookmarks, result.history);
+        let ext_count = result.extensions.len();
+        if let Some(theme) = result.themes.first() {
+            self.set_theme(&theme.clone());
+        }
+        #[cfg(windows)]
+        for folder in result.extensions {
+            let proxy = self.proxy.clone();
+            win::add_extension(
+                &self.toolbar,
+                folder,
+                self.shared.extensions.clone(),
+                self.shared.data_dir.join("extensions.json"),
+                move || {
+                    let _ = proxy.send_event(UserEvent::ExtensionsChanged);
+                },
+            );
+        }
+        {
+            let mut status = self.shared.import.lock().unwrap();
+            status.running = false;
+            status.messages = vec![format!(
+                "Done: {bookmarks} bookmarks, {history} history entries and {ext_count} extensions imported."
+            )];
+            status.messages.extend(result.messages);
+        }
+        self.reload_internal_pages("import");
+        self.sync_toolbar();
+    }
+
+    /// Paints the toolbar with the current theme and reloads open New Tab pages.
+    fn apply_theme(&self) {
+        let css = themes::toolbar_css(self.shared.theme_dir().as_deref(), &self.shared.theme_version());
+        let _ = self.toolbar.evaluate_script(&format!("window.rbTheme && window.rbTheme({})", json!(css)));
+        for tab in &self.tabs {
+            if tab.url == HOME || tab.url.starts_with(&pages::private_home()) {
+                let _ = tab.webview.reload();
+            }
+        }
+    }
+
+    fn set_theme(&mut self, id: &str) {
+        {
+            let mut store = self.shared.store.lock().unwrap();
+            store.settings.theme = id.to_string();
+            store.save_settings();
+        }
+        self.apply_theme();
+        self.reload_internal_pages("settings");
+    }
+
+    fn set_extension_status(&self, folder: &str, text: &str) {
+        let mut list = self.shared.extensions.lock().unwrap();
+        match list.iter_mut().find(|e| e.folder == folder) {
+            Some(e) => e.status = text.to_string(),
+            None => list.push(ExtensionInfo {
+                folder: folder.to_string(),
+                name: folder.to_string(),
+                status: text.to_string(),
+                id: String::new(),
+                enabled: true,
+            }),
+        }
+    }
+
+    /// Reloads open oxide://extensions pages and refreshes the toolbar's store button.
+    fn extensions_changed(&self) {
+        let page = format!("{INTERNAL_PREFIX}extensions");
+        for tab in &self.tabs {
+            if tab.url.starts_with(&page) {
+                let _ = tab.webview.reload();
+            }
+        }
+        self.sync_toolbar();
+    }
+
+    /// Installs an extension from a Chrome Web Store link or id.
+    fn install_extension(&mut self, text: &str) {
+        let Some(id) = webstore::parse_id(text) else {
+            self.open_page(&format!("{INTERNAL_PREFIX}extensions"));
+            return;
+        };
+        let busy = self
+            .shared
+            .extensions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.folder == id && (e.status == "Loaded" || e.status.ends_with('…')));
+        if !busy {
+            self.set_extension_status(&id, "Downloading…");
+            let ext_dir = self.shared.ext_dir.clone();
+            let themes_dir = self.shared.themes_dir.clone();
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                let result = webstore::download_and_unpack(&id, &ext_dir);
+                // A Chrome theme isn't loaded as an extension: Oxide applies it itself.
+                if let Ok(path) = &result {
+                    if themes::is_theme(path) {
+                        let dest = themes_dir.join(&id);
+                        let _ = fs::create_dir_all(&themes_dir);
+                        let _ = fs::remove_dir_all(&dest);
+                        if fs::rename(path, &dest).is_ok() {
+                            let _ = proxy.send_event(UserEvent::ThemeInstalled(id));
+                            return;
+                        }
+                    }
+                }
+                let _ = proxy.send_event(UserEvent::ExtensionDownloaded { folder: id, result });
+            });
+        }
+        self.extensions_changed();
+    }
+
+    fn safe_extension_folder(&self, folder: &str) -> Option<PathBuf> {
+        if folder.is_empty() || folder.contains(['/', '\\']) || folder.starts_with('.') {
+            return None;
+        }
+        Some(self.shared.ext_dir.join(folder))
+    }
+
+    fn remove_extension(&mut self, folder: &str) {
+        let Some(path) = self.safe_extension_folder(folder) else { return };
+        #[cfg(windows)]
+        {
+            let proxy = self.proxy.clone();
+            win::remove_extension(
+                &self.toolbar,
+                path,
+                self.shared.extensions.clone(),
+                self.shared.data_dir.join("extensions.json"),
+                move || {
+                    let _ = proxy.send_event(UserEvent::ExtensionsChanged);
+                },
+            );
+        }
+        #[cfg(not(windows))]
+        let _ = path;
+        self.extensions_changed();
+    }
+
+    fn toggle_extension(&mut self, folder: &str, on: bool) {
+        let id = self
+            .shared
+            .extensions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| e.folder == folder)
+            .map(|e| e.id.clone())
+            .unwrap_or_default();
+        if id.is_empty() {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let proxy = self.proxy.clone();
+            win::set_extension_enabled(&self.toolbar, folder.to_string(), id, on, self.shared.extensions.clone(), move || {
+                let _ = proxy.send_event(UserEvent::ExtensionsChanged);
+            });
+        }
+        #[cfg(not(windows))]
+        let _ = on;
+    }
+
+    fn handle(&mut self, event: UserEvent) {
+        match event {
+            UserEvent::Toolbar(body) => {
+                if let Ok(msg) = serde_json::from_str(&body) {
+                    self.handle_toolbar(msg);
+                }
+            }
+            UserEvent::Page { tab, source, body } => {
+                if let Ok(msg) = serde_json::from_str(&body) {
+                    self.handle_page(tab, &source, msg);
+                }
+            }
+            UserEvent::Title(id, title) => {
+                if let Some(index) = self.tab_index(id) {
+                    let url = self.tabs[index].url.clone();
+                    self.tabs[index].title = title.clone();
+                    if is_web_page(&url) && !title.is_empty() {
+                        self.shared.store.lock().unwrap().update_history_title(&url, &title);
+                    }
+                    if index == self.active {
+                        self.sync_toolbar();
+                    }
+                }
+            }
+            UserEvent::Load { tab, started, url } => {
+                let Some(index) = self.tab_index(tab) else { return };
+                {
+                    let t = &mut self.tabs[index];
+                    t.loading = started;
+                    if !url.is_empty() {
+                        t.url = url.clone();
+                    }
+                    if started {
+                        t.pw_token = None;
+                        t.blocked.set(0);
+                        t.cosmetic_exceptions.clear();
+                        t.generichide = false;
+                    }
+                }
+                if !started && !self.tabs[index].private {
+                    self.save_session();
+                }
+                if !started && is_web_page(&url) && !self.tabs[index].private {
+                    let title = self.tabs[index].title.clone();
+                    let mut store = self.shared.store.lock().unwrap();
+                    store.add_history(&url, &title);
+                    store.save_history();
+                }
+                if index == self.active {
+                    self.sync_toolbar();
+                }
+            }
+            UserEvent::OpenTab(url) => {
+                // A link opened from a private tab stays private.
+                let private = self.active_tab().map(|t| t.private).unwrap_or(false);
+                self.open_tab(&url, private);
+            }
+            UserEvent::Fullscreen(id, on) => {
+                if self.active_tab().map(|t| t.id) == Some(id) {
+                    self.page_fullscreen = on;
+                    self.apply_fullscreen();
+                }
+            }
+            UserEvent::External(urls) => {
+                for url in urls {
+                    self.new_tab(&url);
+                }
+                self.window.set_minimized(false);
+                self.window.set_focus();
+            }
+            UserEvent::DownloadStarted { url, path } => {
+                let mut list = self.shared.downloads.lock().unwrap();
+                list.push(storage::Download { url, path, state: "Downloading".into(), time: storage::now() });
+                if list.len() > 300 {
+                    list.remove(0);
+                }
+                self.shared.store.lock().unwrap().save_downloads(&list);
+                drop(list);
+                self.reload_internal_pages("downloads");
+            }
+            UserEvent::DownloadDone { url, path, ok } => {
+                let mut list = self.shared.downloads.lock().unwrap();
+                if let Some(d) = list.iter_mut().rev().find(|d| d.url == url && d.state == "Downloading") {
+                    d.state = if ok { "Done".into() } else { "Failed".into() };
+                    d.time = storage::now();
+                    if let Some(p) = path {
+                        d.path = p.to_string_lossy().into_owned();
+                    }
+                }
+                self.shared.store.lock().unwrap().save_downloads(&list);
+                drop(list);
+                self.reload_internal_pages("downloads");
+            }
+            UserEvent::Tick(n) => {
+                self.update_memory_chip();
+                if n % 6 == 0 {
+                    self.sleep_idle_tabs();
+                }
+            }
+            UserEvent::FindCount(q, n) => {
+                let _ = self.toolbar.evaluate_script(&format!("window.rbFindCount({}, {n})", json!(q)));
+            }
+            UserEvent::Blocked(id) => {
+                if self.active_tab().map(|t| t.id) == Some(id) {
+                    self.sync_toolbar();
+                }
+            }
+            UserEvent::FiltersReady => self.sync_toolbar(),
+            UserEvent::ExtensionDownloaded { folder, result } => {
+                match result {
+                    #[cfg(windows)]
+                    Ok(path) => {
+                        let proxy = self.proxy.clone();
+                        win::add_extension(
+                            &self.toolbar,
+                            path,
+                            self.shared.extensions.clone(),
+                            self.shared.data_dir.join("extensions.json"),
+                            move || {
+                                let _ = proxy.send_event(UserEvent::ExtensionsChanged);
+                            },
+                        );
+                    }
+                    #[cfg(not(windows))]
+                    Ok(_) => {}
+                    Err(e) if e.starts_with("Not installed") => self.set_extension_status(&folder, &e),
+                    Err(e) => self.set_extension_status(&folder, &format!("Error: {e}")),
+                }
+                self.extensions_changed();
+            }
+            UserEvent::ExtensionsChanged => self.extensions_changed(),
+            UserEvent::ThemeInstalled(id) => {
+                self.shared.extensions.lock().unwrap().retain(|e| e.folder != id);
+                self.set_theme(&id);
+                self.extensions_changed();
+            }
+            UserEvent::ImportDone(result) => self.finish_import(result),
+        }
+    }
+}
+
+/// WebView2's engine died, so every tab is blank: save and start Oxide again.
+/// Gives up after 3 restarts in a row so a crash at startup can't loop forever.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn restart_after_crash(store: &Arc<Mutex<Store>>) -> ! {
+    if let Ok(store) = store.lock() {
+        store.save_history();
+    }
+    let restarts: u32 = std::env::args()
+        .find_map(|a| a.strip_prefix("--crash-restart=").and_then(|n| n.parse().ok()))
+        .unwrap_or(0);
+    if restarts < 3 {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).arg(format!("--crash-restart={}", restarts + 1)).spawn();
+        }
+    }
+    std::process::exit(1);
+}
+
+const EXTENSIONS_README: &str = "Put unpacked browser extensions here, one folder per extension.\r\n\
+Each extension folder must contain a manifest.json file.\r\n\
+Restart Oxide Browser after adding or removing an extension.\r\n";
+
+fn main() -> wry::Result<()> {
+    let data_dir = data_dir();
+    let _ = fs::create_dir_all(&data_dir);
+    // Links from other apps arrive as command-line arguments. If Oxide is already open, hand them over.
+    let start_urls = instance::urls_from_args();
+    if !std::env::args().any(|a| a.starts_with("--crash-restart")) && instance::forward_to_running(&data_dir, &start_urls) {
+        return Ok(());
+    }
+    let ext_dir = data_dir.join("extensions");
+    let filters_dir = data_dir.join("filters");
+    let _ = fs::create_dir_all(&ext_dir);
+    let _ = fs::create_dir_all(&filters_dir);
+    let readme = ext_dir.join("README.txt");
+    if !readme.exists() {
+        let _ = fs::write(&readme, EXTENSIONS_README);
+    }
+
+    let shared = Arc::new(Shared {
+        store: Arc::new(Mutex::new(Store::load(&data_dir))),
+        extensions: Arc::new(Mutex::new(Vec::new())),
+        filters: Arc::new(Mutex::new(FilterStatus { loading: true, lists: vec![], errors: vec![] })),
+        import: Arc::new(Mutex::new(ImportStatus::default())),
+        downloads: Arc::new(Mutex::new(Store::load(&data_dir).load_downloads())),
+        installed: std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_lowercase().contains("\\programs\\oxide browser\\"))
+            .unwrap_or(false),
+        vault: Arc::new(Mutex::new(passwords::Vault::load(&data_dir))),
+        data_dir: data_dir.clone(),
+        ext_dir,
+        filters_dir,
+        themes_dir: data_dir.join("themes"),
+        procs: Arc::new(Mutex::new(std::collections::HashMap::new())),
+    });
+    // Themes installed as extensions by older versions move to the themes folder.
+    let _ = fs::create_dir_all(&shared.themes_dir);
+    if let Ok(entries) = fs::read_dir(&shared.ext_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && themes::is_theme(&path) {
+                let name = entry.file_name();
+                let dest = shared.themes_dir.join(&name);
+                if !dest.exists() && fs::rename(&path, &dest).is_ok() {
+                    for marker in ["crashed", "loading"] {
+                        let mut m = name.clone();
+                        m.push(format!(".{marker}"));
+                        let _ = fs::remove_file(shared.ext_dir.join(m));
+                    }
+                }
+            }
+        }
+    }
+
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    // No Windows title bar: the tab strip is the title bar, like Chrome. The undecorated shadow
+    // keeps the normal window shadow and resizable edges.
+    let window_builder = WindowBuilder::new().with_decorations(false);
+    #[cfg(windows)]
+    let window_builder = {
+        use tao::platform::windows::WindowBuilderExtWindows;
+        window_builder.with_undecorated_shadow(true)
+    };
+    let window = window_builder
+        .with_title(APP_NAME)
+        .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 820.0))
+        .with_min_inner_size(tao::dpi::LogicalSize::new(520.0, 320.0))
+        .build(&event_loop)
+        .expect("could not create the window");
+
+    // All web views share one data folder, so cookies and logins are shared between tabs.
+    let mut context = WebContext::new(Some(data_dir.join("webview")));
+
+    let toolbar = {
+        let p = proxy.clone();
+        let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+        let builder = WebViewBuilder::new_with_web_context(&mut context)
+            .with_url(format!("{INTERNAL_PREFIX}toolbar"))
+            // Theme images for the tab strip and toolbar come from http://oxide.localhost/theme-image/.
+            .with_custom_protocol("oxide".into(), {
+                let shared = shared.clone();
+                move |_id, request| serve_internal(&shared, request)
+            })
+            .with_bounds(Rect {
+                position: LogicalPosition::new(0.0, 0.0).into(),
+                size: LogicalSize::new(size.width, TOOLBAR_HEIGHT).into(),
+            })
+            .with_background_color((27, 28, 33, 255))
+            .with_ipc_handler(move |request: Request<String>| {
+                let _ = p.send_event(UserEvent::Toolbar(request.body().clone()));
+            });
+        #[cfg(windows)]
+        let builder = builder.with_browser_extensions_enabled(true);
+        builder.build_as_child(&window)?
+    };
+
+    #[cfg(windows)]
+    {
+        let store = shared.store.clone();
+        win::on_browser_crash(&toolbar, move || {
+            restart_after_crash(&store);
+        });
+    }
+
+    #[cfg(windows)]
+    {
+        let p = proxy.clone();
+        if let Err(e) = win::sync_extensions(
+            &toolbar,
+            shared.ext_dir.clone(),
+            data_dir.join("extensions.json"),
+            shared.extensions.clone(),
+            move || {
+                let _ = p.send_event(UserEvent::ExtensionsChanged);
+            },
+        ) {
+            eprintln!("extensions could not load: {e}");
+        }
+    }
+
+    let engine: SharedEngine = Default::default();
+    start_filters(&shared, &engine, &proxy, false);
+
+    let mut app = App {
+        window,
+        toolbar,
+        context,
+        tabs: Vec::new(),
+        active: 0,
+        next_id: 1,
+        proxy,
+        shared,
+        engine,
+        quit: false,
+        closed_tabs: Vec::new(),
+        find_open: false,
+        suggest_rows: 0,
+        page_fullscreen: false,
+        f11: false,
+    };
+    if let Ok(icon) = tao::window::Icon::from_rgba(ICON_RGBA.to_vec(), 64, 64) {
+        app.window.set_window_icon(Some(icon));
+    }
+    {
+        // Memory figure every 5 seconds; memory saver checks the background tabs twice a minute.
+        let proxy = app.proxy.clone();
+        std::thread::spawn(move || {
+            for n in 1u64.. {
+                std::thread::sleep(std::time::Duration::from_secs(if n == 1 { 2 } else { 5 }));
+                if proxy.send_event(UserEvent::Tick(n)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    {
+        let proxy = app.proxy.clone();
+        instance::listen(&data_dir, move |urls| {
+            let _ = proxy.send_event(UserEvent::External(urls));
+        });
+    }
+    // First start: offer to import from other browsers on this PC.
+    let first_run = {
+        let mut store = app.shared.store.lock().unwrap();
+        let first = !store.settings.import_prompted;
+        if first {
+            store.settings.import_prompted = true;
+            store.save_settings();
+        }
+        first
+    };
+    let session = {
+        let store = app.shared.store.lock().unwrap();
+        if store.settings.restore_session { store.load_session() } else { storage::Session::default() }
+    };
+    if first_run && !importer::detect().is_empty() {
+        app.new_tab(&format!("{INTERNAL_PREFIX}import"));
+    } else if !session.tabs.is_empty() {
+        // Continue where you left off.
+        for url in &session.tabs {
+            app.new_tab(url);
+        }
+        let active = session.active.min(app.tabs.len().saturating_sub(1));
+        app.activate(active);
+    } else if start_urls.is_empty() {
+        app.new_tab(HOME);
+    }
+    for url in &start_urls {
+        app.new_tab(url);
+    }
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        match event {
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                app.save_session();
+                app.shared.store.lock().unwrap().save_history();
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::WindowEvent { event: WindowEvent::Resized(_), .. }
+            | Event::WindowEvent { event: WindowEvent::ScaleFactorChanged { .. }, .. } => {
+                app.layout();
+                app.sync_toolbar(); // maximize / restore icon
+            }
+            Event::UserEvent(event) => {
+                app.handle(event);
+                if app.quit {
+                    app.save_session();
+                    app.shared.store.lock().unwrap().save_history();
+                    *control_flow = ControlFlow::Exit;
+                }
+            }
+            _ => {}
+        }
+    });
+}

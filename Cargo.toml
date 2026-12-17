@@ -1,0 +1,38 @@
+[package]
+name = "oxide-browser"
+version = "1.0.0"
+edition = "2021"
+build = "build.rs"
+description = "A small tabbed web browser written in Rust, using WebView2, with a built-in ad blocker and extension support"
+
+[dependencies]
+wry = { version = "0.58", features = ["devtools"] }
+tao = "0.38"
+# Brave's ad-block engine. "single-thread" is left off so the engine can be built on a background thread.
+adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = "2"
+url = "2"
+getrandom = "0.3"
+rusqlite = { version = "0.44", features = ["bundled"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+# Dependencies are optimized even in debug builds so the ad-block engine loads fast.
+[profile.dev.package."*"]
+opt-level = 2
+
+[workspace]
+members = ["installer"]

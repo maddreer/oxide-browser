@@ -1,0 +1,102 @@
+# Oxide Browser
+
+A tabbed web browser for Windows written in Rust. Pages are drawn by WebView2 (the engine inside Microsoft Edge),
+so real sites work. The tabs, address bar and buttons are the browser's own.
+
+**Download:** get `OxideBrowserSetup.exe` from the [Releases](https://github.com/maddreer/oxide-browser/releases) page.
+It installs for your user only (no admin needed) and adds Start menu and desktop shortcuts. Windows may warn about an
+unknown publisher because the installer isn't code-signed.
+
+## Built on
+
+- **Rust**: the whole browser, its internal pages and the installer
+- **Microsoft Edge WebView2**: the Chromium engine that draws web pages, kept up to date by Windows
+- **[wry](https://github.com/tauri-apps/wry) and [tao](https://github.com/tauri-apps/tao)**: Rust libraries for the WebView2 web views and the window
+- **[adblock-rust](https://github.com/brave/adblock-rust)** (Brave's ad-blocking engine) with the EasyList, EasyPrivacy, Peter Lowe and uBlock filter lists
+- **Windows APIs** through the `windows` and `webview2-com` crates, including DPAPI for password encryption
+- **SQLite** ([rusqlite](https://github.com/rusqlite/rusqlite)), to import history and bookmarks from other browsers
+- **[Open-Meteo](https://open-meteo.com/)**: weather on the new tab page
+
+## Features
+
+- Tabs (Ctrl+T new, Ctrl+W close, Ctrl+Tab / Ctrl+Shift+Tab switch, middle-click a tab to close it)
+- Address bar that also searches (Ctrl+L), back / forward / reload / home, F12 developer tools
+- Bookmarks (★ or Ctrl+D) and history, with pages at `oxide://bookmarks` and `oxide://history`
+- **Built-in ad blocker** using Brave's `adblock` engine with EasyList, EasyPrivacy, Peter Lowe's list and the uBlock filters.
+  It blocks ad and tracker requests before they're sent and hides leftover ad boxes on pages.
+  The shield shows how many requests were blocked; click it to turn blocking off for one site.
+- **Extensions from the Chrome Web Store**: open an extension's store page and click **Add to Oxide Browser**
+  next to the address bar (or paste the store link on `oxide://extensions`). It's downloaded from Google, unpacked
+  into the extensions folder and loaded right away. `oxide://extensions` lists them, with On/Off and Remove.
+  Unpacked extension folders you copy into the extensions folder load on the next start.
+- **YouTube ad blocker**: removes the ad data from YouTube's player responses before the player schedules an ad,
+  skips any ad that still slips through, and hides ad boxes. Turn it off in Settings with
+  "I pay for YouTube Premium". (Technique as documented by [AdPrune](https://github.com/achintha-ekanayake/AdPrune), MIT;
+  Oxide's code is its own.) Note: YouTube's Terms of Service don't allow ad blocking.
+- **Import from other browsers**: on first start (and from Settings) Oxide finds Chrome, Edge, Brave, Opera, Vivaldi
+  and Firefox profiles and imports bookmarks, history and Chrome-style extensions. Passwords aren't imported.
+- **Password manager**: offers to save logins when you sign in, suggests them when you click a login box (a password
+  is only given to the page after you click an account), and keeps them encrypted with Windows DPAPI under your
+  Windows account. `oxide://passwords` lists them, with Show / Copy / Delete and CSV import from Chrome, Edge or Firefox.
+- **Chrome-style window**: no separate Windows title bar; the tab strip is the title bar, with Oxide's own
+  minimize / maximize / close buttons. Drag the empty space next to the tabs to move the window, double-click it to maximize.
+- **Chrome themes**: open a theme on the Chrome Web Store and click **Add to Oxide Browser**, or import your Chrome theme.
+  Oxide paints its tab strip, toolbar, address bar, bookmarks bar and New Tab page with the theme's colors and images.
+  Switch or remove themes in Settings → Theme.
+- **Clock and weather** on the New Tab page. Weather comes from Open-Meteo (free, no account). The location is the
+  city you set in Settings → New Tab page, or else roughly worked out from your internet connection (GeoJS).
+- **Task manager** (Shift+Esc, or click the memory figure in the toolbar): Oxide's real total memory, every process included.
+- **Memory saver**: background tabs drop to low memory right away and go to sleep after 10 minutes unused
+  (2 minutes on "Maximum", for low-end PCs). They wake when clicked; tabs playing sound never sleep.
+- Settings at `oxide://settings`: ad blocker on/off, update lists, your own filter rules, search engine, clear site data
+
+## Install
+
+Run `dist\OxideBrowserSetup.exe`. It installs Oxide for your Windows account (no administrator rights),
+adds Start menu and desktop shortcuts and registers Oxide with Windows so you can make it your default browser
+(Oxide Settings → Default browser). Uninstall it from Windows Settings → Apps → Installed apps.
+
+## Everyday shortcuts
+
+Ctrl+T new tab · Ctrl+Shift+N private tab · Ctrl+W close · Ctrl+Shift+T reopen closed tab · Ctrl+Tab / Ctrl+1–9 switch tabs ·
+Ctrl+L address bar · Ctrl+F find · Ctrl+D bookmark · Ctrl+Shift+B bookmarks bar · Ctrl+H history · Ctrl+J downloads ·
+Ctrl+plus / minus / 0 zoom · F11 fullscreen · F12 developer tools · Ctrl+P print
+
+## Build and run
+
+Requires Rust (rustup, MSVC toolchain) and the WebView2 runtime (included with Windows 10/11).
+
+- Double-click `build.bat` to build the browser and the installer (`dist\OxideBrowserSetup.exe`), then start the browser. Compiler output goes to `build.log`.
+- `make-installer.bat` builds just the installer, in its own folder, so it works while Oxide is open.
+- After that, `run.bat` (or `target\release\oxide-browser.exe`) starts it without rebuilding.
+- From a terminal: `cargo run --release`.
+
+## Where your data lives
+
+`%LOCALAPPDATA%\OxideBrowser`: settings, bookmarks, history, filter lists (`filters\`),
+extensions (`extensions\`) and the WebView2 profile with cookies and cache (`webview\`).
+
+## Your own ad-block rules
+
+Edit `filters\my-filters.txt` (Adblock Plus / uBlock syntax), then click "Update filter lists now" in Settings.
+
+## Code layout
+
+- `src/main.rs`: window, tabs, toolbar messages, event loop
+- `src/win.rs`: WebView2-specific parts: request blocking, back/forward, extensions
+- `src/filters.rs`: filter list download and the ad-block engine
+- `src/webstore.rs`: Chrome Web Store download and unpacking
+- `src/importer.rs`: importing from other browsers
+- `src/passwords.rs` / `src/passwords.js`: password vault and the in-page save/fill part
+- `src/youtube.js`: the YouTube ad blocker
+- `src/pages.rs`: built-in `oxide://` pages
+- `src/storage.rs`: settings, bookmarks, history (JSON)
+- `src/toolbar.html`: the tab strip and address bar
+- `src/content.js`: injected into pages for shortcuts and element hiding
+
+## Limits
+
+- Network blocking can't remove every ad. YouTube in particular serves ads from its own servers;
+  an extension such as uBlock Origin Lite may do better there.
+- WebView2 doesn't show extension toolbar buttons or popups.
+- Links that open a new window open as a new tab, so a few sign-in popups that need the opener window may not work.

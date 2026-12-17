@@ -1,0 +1,138 @@
+// Oxide password manager, in-page part. Runs in the top frame of http(s) pages before the page's scripts.
+//  - Notices when a login form is submitted and asks the browser to offer saving it.
+//  - When the page has a password box and logins are saved for this site, shows a small picker
+//    on the login boxes. A password is only sent to the page after the user clicks an account.
+(function () {
+  if (window.top !== window || window.__oxidePw) return;
+  if (!/^https?:$/.test(location.protocol) || location.hostname === 'oxide.localhost') return;
+  window.__oxidePw = true;
+
+  // Keep our own references so page scripts can't intercept them later.
+  const ipc = window.ipc;
+  const post = ipc && ipc.postMessage ? ipc.postMessage.bind(ipc) : null;
+  if (!post) return;
+  const stringify = JSON.stringify;
+  const send = m => { try { post(stringify(m)); } catch (e) {} };
+  const define = (name, fn) => Object.defineProperty(window, name, { value: fn, writable: false, configurable: false });
+
+  const visible = el => !!(el && el.isConnected && el.offsetParent !== null && !el.disabled && el.type !== 'hidden');
+  const passwordFields = root => [...(root || document).querySelectorAll('input[type=password]')].filter(visible);
+  function usernameFieldFor(pw) {
+    const scope = pw.form || document;
+    const marked = scope.querySelector('input[autocomplete=username], input[autocomplete=email]');
+    if (visible(marked)) return marked;
+    const inputs = [...scope.querySelectorAll('input')].filter(visible);
+    const before = inputs.slice(0, inputs.indexOf(pw)).filter(i => /^(text|email|tel|)$/.test(i.type));
+    return before.pop() || null;
+  }
+
+  // ---------- Saving: watch for a login being submitted.
+  let lastSent = '';
+  function capture(scope) {
+    const pw = passwordFields(scope).find(p => p.value);
+    if (!pw) return;
+    const user = usernameFieldFor(pw);
+    const username = user ? user.value.trim() : '';
+    const key = username + '\u0000' + pw.value;
+    if (key === lastSent) return;
+    lastSent = key;
+    send({ t: 'pw_capture', username, password: pw.value });
+  }
+  document.addEventListener('submit', e => capture(e.target), true);
+  document.addEventListener('click', e => {
+    const btn = e.target && e.target.closest && e.target.closest('button, input[type=submit], [role=button]');
+    if (btn) capture(btn.form || document);
+  }, true);
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && e.target && e.target.tagName === 'INPUT') capture(e.target.form || document);
+  }, true);
+
+  // ---------- Filling: the browser answers a query with the usernames saved for this site.
+  let accounts = [];
+  let token = null;
+  let queried = false;
+  define('__oxidePwAccounts', (list, t) => { accounts = list || []; token = t; attach(); });
+  define('__oxidePwFill', (username, password) => {
+    const pw = passwordFields()[0];
+    if (!pw) return;
+    const user = usernameFieldFor(pw);
+    const set = (el, value) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(el, value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    if (user && username) set(user, username);
+    set(pw, password);
+    hide();
+  });
+
+  // The picker lives in a closed shadow root so the page can't read or click it.
+  let host = null, list = null;
+  function ensurePicker() {
+    if (host) return;
+    host = document.createElement('oxide-password-picker');
+    const root = host.attachShadow({ mode: 'closed' });
+    root.innerHTML = `<style>
+      .box { position: fixed; z-index: 2147483647; min-width: 220px; background: #202228; color: #e7e8ec;
+        border: 1px solid #3a3d48; border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.45);
+        font: 13px "Segoe UI", system-ui, sans-serif; padding: 4px; }
+      .head { color: #9a9ca6; font-size: 11px; padding: 4px 8px; }
+      .item { padding: 7px 10px; border-radius: 6px; cursor: pointer; display: flex; gap: 8px; align-items: center; }
+      .item:hover { background: #2f3340; }
+      .key { opacity: .7; }
+    </style><div class="box" hidden><div class="head">Saved logins</div><div class="list"></div></div>`;
+    list = root.querySelector('.box');
+    list.addEventListener('mousedown', e => {
+      e.preventDefault();
+      const item = e.composedPath().find(n => n.dataset && n.dataset.user !== undefined);
+      if (item && e.isTrusted) send({ t: 'pw_pick', username: item.dataset.user, token });
+    });
+    (document.body || document.documentElement).appendChild(host);
+  }
+  function show(field) {
+    if (!accounts.length) return;
+    ensurePicker();
+    const r = field.getBoundingClientRect();
+    list.style.left = Math.max(4, r.left) + 'px';
+    list.style.top = (r.bottom + 4) + 'px';
+    const items = list.querySelector('.list');
+    items.textContent = '';
+    for (const name of accounts) {
+      const div = document.createElement('div');
+      div.className = 'item';
+      div.dataset.user = name;
+      div.innerHTML = '<span class="key">🔑</span><span></span>';
+      div.lastChild.textContent = name || '(no username)';
+      items.appendChild(div);
+    }
+    list.hidden = false;
+  }
+  function hide() { if (list) list.hidden = true; }
+
+  const attached = new WeakSet();
+  function attach() {
+    for (const pw of passwordFields()) {
+      for (const field of [pw, usernameFieldFor(pw)]) {
+        if (!field || attached.has(field)) continue;
+        attached.add(field);
+        field.addEventListener('focus', () => show(field));
+        field.addEventListener('blur', () => setTimeout(hide, 150));
+        if (document.activeElement === field) show(field);
+      }
+    }
+  }
+
+  function look() {
+    if (!passwordFields().length) return;
+    if (!queried) { queried = true; send({ t: 'pw_query' }); }
+    else attach();
+  }
+  let pending = false;
+  const schedule = () => { if (!pending) { pending = true; setTimeout(() => { pending = false; look(); }, 500); } };
+  document.addEventListener('DOMContentLoaded', () => {
+    look();
+    new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
+  });
+  window.addEventListener('scroll', hide, true);
+})();
