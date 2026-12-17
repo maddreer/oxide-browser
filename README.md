@@ -19,6 +19,9 @@ unknown publisher because the installer isn't code-signed.
 
 ## Features
 
+- **Address bar completion** like Chrome: type the start of a site you use (`yo`) and it fills in the rest
+  (`youtube.com`), so Enter goes straight there. Sites you visit most rank first, then bookmarks and well-known
+  sites. Backspace removes the completion to search for what you typed.
 - Tabs (Ctrl+T new, Ctrl+W close, Ctrl+Tab / Ctrl+Shift+Tab switch, middle-click a tab to close it)
 - **Windows and tab dragging**: drag a tab along the strip to reorder it, drag it off the strip to open it in its own
   window, or drop it on another Oxide window's tabs to move it there. The page moves without reloading (videos keep

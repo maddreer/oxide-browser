@@ -54,6 +54,19 @@ const PASSWORD_BAR_HEIGHT: f64 = 44.0;
 const BOOKMARKS_BAR_HEIGHT: f64 = 33.0;
 const FIND_BAR_HEIGHT: f64 = 41.0;
 const UPDATE_BAR_HEIGHT: f64 = 44.0;
+
+/// Well-known sites the address bar can complete to before you've visited them (most visited first).
+const POPULAR_SITES: &[&str] = &[
+    "youtube.com", "google.com", "facebook.com", "amazon.com", "reddit.com", "wikipedia.org", "instagram.com",
+    "x.com", "twitter.com", "netflix.com", "twitch.tv", "chatgpt.com", "claude.ai", "discord.com", "github.com",
+    "gmail.com", "mail.google.com", "drive.google.com", "maps.google.com", "outlook.com", "linkedin.com", "ebay.com",
+    "walmart.com", "tiktok.com", "pinterest.com", "spotify.com", "microsoft.com", "yahoo.com", "bing.com",
+    "duckduckgo.com", "store.steampowered.com", "steamcommunity.com", "roblox.com", "epicgames.com", "nexusmods.com",
+    "espn.com", "cnn.com", "foxnews.com", "nytimes.com", "weather.com", "imdb.com", "paypal.com", "apple.com",
+    "hulu.com", "disneyplus.com", "max.com", "primevideo.com", "target.com", "bestbuy.com", "homedepot.com",
+    "lowes.com", "etsy.com", "craigslist.org", "zillow.com", "indeed.com", "stackoverflow.com", "quora.com",
+    "office.com", "icloud.com", "fandom.com", "imgur.com", "nvidia.com", "amd.com", "newegg.com",
+];
 const SUGGESTION_ROW_HEIGHT: f64 = 34.0;
 const LOGO_PNG: &[u8] = include_bytes!("../assets/logo-128.png");
 const ICON_RGBA: &[u8] = include_bytes!("../assets/icon-64.rgba");
@@ -1423,10 +1436,64 @@ impl App {
     }
 
     /// Address-bar suggestions: what was typed, then matching bookmarks and history.
+    /// Sites for completing the address bar as you type ("yo" → youtube.com), best first: sites you visit
+    /// (more visits and more recent rank higher), then bookmarks, then well-known sites. Hosts without "www.".
+    fn top_sites(&self) -> Vec<String> {
+        let store = self.shared.store.lock().unwrap();
+        let host_of = |u: &str| -> Option<String> {
+            let parsed = url::Url::parse(u).ok()?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return None;
+            }
+            let h = parsed.host_str()?.trim_start_matches("www.").to_lowercase();
+            (!h.is_empty() && h.contains('.') && !h.starts_with("oxide.")).then_some(h)
+        };
+        let now = storage::now();
+        let mut score: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+        for h in store.history.iter().rev().take(20000) {
+            if let Some(host) = host_of(&h.url) {
+                // Each visit counts; recent ones count more (halves every 30 days).
+                let age_days = now.saturating_sub(h.time) as f64 / 86400.0;
+                *score.entry(host).or_insert(0.0) += 1.0 + 4.0 * 0.5f64.powf(age_days / 30.0);
+            }
+        }
+        let mut ranked: Vec<(String, f64)> = score.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut out: Vec<String> = ranked.into_iter().take(400).map(|(h, _)| h).collect();
+        for b in &store.bookmarks {
+            if let Some(h) = host_of(&b.url) {
+                if !out.contains(&h) {
+                    out.push(h);
+                }
+            }
+        }
+        for h in POPULAR_SITES {
+            if !out.iter().any(|o| o == h) {
+                out.push(h.to_string());
+            }
+        }
+        out
+    }
+
+    /// The site the address bar completes `text` to, if any.
+    fn inline_completion(&self, text: &str) -> Option<String> {
+        let needle = text.trim().to_lowercase();
+        let needle = needle.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.");
+        if needle.is_empty() || needle.contains(char::is_whitespace) || needle.contains('/') {
+            return None;
+        }
+        self.top_sites().into_iter().find(|h| h.starts_with(needle) && h.len() > needle.len())
+    }
+
     fn suggestions(&self, text: &str) -> Vec<Value> {
         let text = text.trim();
+        let completion = self.inline_completion(text);
         let store = self.shared.store.lock().unwrap();
         let mut out = vec![];
+        // The site the address bar is completing to comes first, so the list and the address bar agree.
+        if let Some(host) = &completion {
+            out.push(json!({"kind": "history", "title": host, "url": format!("https://{host}")}));
+        }
         let search_url = store.settings.search_url.clone();
         let target = pages::resolve_input(text, &search_url);
         let looks_like_url = !target.starts_with(&search_url.replace("%s", ""));
@@ -1462,7 +1529,18 @@ impl App {
             }
         }
         scored.sort_by(|a, b| b.0.cmp(&a.0));
-        out.extend(scored.into_iter().take(6).map(|(_, v)| v));
+        let completed = completion.map(|h| format!("https://{h}"));
+        out.extend(
+            scored
+                .into_iter()
+                .filter(|(_, v)| {
+                    // Don't list the completed site twice.
+                    let u = v["url"].as_str().unwrap_or("").trim_end_matches('/').replace("://www.", "://");
+                    Some(u) != completed
+                })
+                .take(6)
+                .map(|(_, v)| v),
+        );
         out
     }
 
@@ -1760,6 +1838,11 @@ impl App {
                 if url.starts_with("http://") || url.starts_with("https://") {
                     self.new_tab(&url);
                 }
+            }
+            // The address bar was clicked: give it the sites to complete to as you type.
+            "top_sites" => {
+                let sites = self.top_sites();
+                let _ = self.toolbar.evaluate_script(&format!("window.rbSites && rbSites({})", json!(sites)));
             }
             "suggest" => {
                 let text = s("text");

@@ -423,7 +423,7 @@ function closeSuggest() {
   send('suggest_close');
 }
 window.rbSuggest = (forText, list) => {
-  if (forText !== addr.value || document.activeElement !== addr) return;
+  if (forText !== typed || document.activeElement !== addr) return;
   suggestions = list; sel = -1;
   const box = $('suggest');
   box.style.top = ($('nav').offsetTop + 40) + 'px';
@@ -442,13 +442,29 @@ $('suggest').addEventListener('mousedown', e => {
   const s = suggestions[Number(row.dataset.i)];
   go(s.kind === 'search' ? typed : s.url);
 });
-addr.addEventListener('focus', () => { editing = true; setTimeout(() => addr.select(), 0); });
+// Inline completion: typing the start of a site you use fills in the rest, selected ("yo" → youtube.com),
+// so Enter goes straight there. Done here as you type, from the list Oxide sends when the bar is clicked.
+let topSites = [];
+window.rbSites = list => { topSites = list || []; };
+function completeInline(text) {
+  const needle = text.toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '');
+  if (!needle || /[\s\/]/.test(needle)) return false;
+  const host = topSites.find(h => h.startsWith(needle) && h.length > needle.length);
+  if (!host) return false;
+  addr.value = text + host.slice(needle.length);
+  addr.setSelectionRange(text.length, addr.value.length);
+  return true;
+}
+addr.addEventListener('focus', () => { editing = true; send('top_sites'); setTimeout(() => addr.select(), 0); });
 addr.addEventListener('blur', () => { editing = false; closeSuggest(); if (state) addr.value = state.url; });
 let suggestTimer = null;
-addr.addEventListener('input', () => {
+addr.addEventListener('input', e => {
   typed = addr.value;
   clearTimeout(suggestTimer);
   if (!typed.trim()) { closeSuggest(); return; }
+  // Not while deleting, so Backspace removes the completion and you can search for what you typed.
+  const typing = !(e.inputType || '').startsWith('delete');
+  if (typing && addr.selectionStart === typed.length) completeInline(typed);
   suggestTimer = setTimeout(() => send('suggest', { text: typed }), 60);
 });
 addr.addEventListener('keydown', e => {
