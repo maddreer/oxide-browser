@@ -695,15 +695,16 @@ pub fn set_low_memory(webview: &WebView, low: bool) {
 /// `tabs` is (address, title) of every open tab; the answer is written to `out`.
 pub fn refresh_process_labels(
     webview: &WebView,
-    tabs: Vec<(String, String)>,
+    tabs: Vec<(u32, String, String)>,
+    extensions: Vec<(String, String)>,
     out: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u32, crate::memory::ProcessLabel>>>,
 ) {
     fn kind_name(kind: COREWEBVIEW2_PROCESS_KIND) -> &'static str {
         match kind {
-            COREWEBVIEW2_PROCESS_KIND_BROWSER => "WebView2 browser process",
+            COREWEBVIEW2_PROCESS_KIND_BROWSER => "Browser engine",
             COREWEBVIEW2_PROCESS_KIND_RENDERER => "Pages",
-            COREWEBVIEW2_PROCESS_KIND_GPU => "GPU (graphics, video)",
-            COREWEBVIEW2_PROCESS_KIND_UTILITY => "Utility (network, audio, storage)",
+            COREWEBVIEW2_PROCESS_KIND_GPU => "GPU process",
+            COREWEBVIEW2_PROCESS_KIND_UTILITY => "Utility",
             COREWEBVIEW2_PROCESS_KIND_SANDBOX_HELPER => "Sandbox helper",
             _ => "Plugin",
         }
@@ -722,7 +723,7 @@ pub fn refresh_process_labels(
                         let (mut pid, mut kind) = (0i32, COREWEBVIEW2_PROCESS_KIND::default());
                         let _ = info.ProcessId(&mut pid);
                         let _ = info.Kind(&mut kind);
-                        map.insert(pid as u32, crate::memory::ProcessLabel { kind: kind_name(kind).into(), pages: Vec::new() });
+                        map.insert(pid as u32, crate::memory::ProcessLabel { kind: kind_name(kind).into(), ..Default::default() });
                     }
                     *out.lock().unwrap() = map;
                 }
@@ -742,6 +743,8 @@ pub fn refresh_process_labels(
                     let _ = info.ProcessId(&mut pid);
                     let _ = info.Kind(&mut kind);
                     let mut pages = Vec::new();
+                    let mut tab_ids = Vec::new();
+                    let mut ext_names = Vec::new();
                     if let Ok(frames) = ext.AssociatedFrameInfos() {
                         if let Ok(iter) = frames.GetIterator() {
                             let mut has = BOOL::default();
@@ -760,10 +763,33 @@ pub fn refresh_process_labels(
                                         let mut source = PWSTR::null();
                                         let _ = frame.Source(&mut source);
                                         let source = take_pwstr(source);
+                                        // An extension's background page or service worker.
+                                        if let Some(rest) = source
+                                            .strip_prefix("chrome-extension://")
+                                            .or_else(|| source.strip_prefix("extension://"))
+                                        {
+                                            let ext_id = rest.split('/').next().unwrap_or("");
+                                            let name = extensions
+                                                .iter()
+                                                .find(|(id, _)| id == ext_id)
+                                                .map(|(_, n)| n.clone())
+                                                .unwrap_or_else(|| ext_id.to_string());
+                                            if !ext_names.contains(&name) {
+                                                ext_names.push(name);
+                                            }
+                                            let _ = iter.MoveNext(&mut has);
+                                            continue;
+                                        }
+                                        let same = |url: &str| url.trim_end_matches('/') == source.trim_end_matches('/');
+                                        for (id, url, _) in &tabs {
+                                            if same(url) && !tab_ids.contains(id) {
+                                                tab_ids.push(*id);
+                                            }
+                                        }
                                         let label = tabs
                                             .iter()
-                                            .find(|(url, _)| url.trim_end_matches('/') == source.trim_end_matches('/'))
-                                            .map(|(_, title)| title.clone())
+                                            .find(|(_, url, _)| same(url))
+                                            .map(|(_, _, title)| title.clone())
                                             .filter(|t| !t.is_empty())
                                             .unwrap_or_else(|| {
                                                 url::Url::parse(&source)
@@ -781,7 +807,10 @@ pub fn refresh_process_labels(
                             }
                         }
                     }
-                    map.insert(pid as u32, crate::memory::ProcessLabel { kind: kind_name(kind).into(), pages });
+                    map.insert(
+                        pid as u32,
+                        crate::memory::ProcessLabel { kind: kind_name(kind).into(), pages, tab_ids, extensions: ext_names },
+                    );
                 }
                 *out.lock().unwrap() = map;
                 Ok(())

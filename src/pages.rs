@@ -819,37 +819,137 @@ $n('checkip').onclick = async () => {{
     )
 }
 
-/// Chrome-style task manager (Shift+Esc): every Oxide process and its memory, with the real total.
+/// Chrome-style task manager (Shift+Esc): every tab, extension and Oxide process, with memory and CPU.
 fn taskmgr() -> String {
     page(
         "Task manager",
-        r#"<h1>Task manager</h1>
-<div class="card" style="display:flex; align-items:baseline; gap:14px">
-  <div style="font-size:34px; font-weight:600" id="total">…</div>
-  <div class="muted" id="count"></div>
+        r#"<style>
+.tm-sum { display:flex; gap:28px; align-items:flex-end; flex-wrap:wrap }
+.tm-big { font-size:32px; font-weight:600; line-height:1.1 }
+.tm-lbl { color:var(--dim); font-size:12px; text-transform:uppercase; letter-spacing:.04em }
+.tm-bar { height:8px; background:var(--line); border-radius:4px; overflow:hidden; margin-top:10px }
+.tm-bar > div { height:100%; background:var(--accent) }
+.tm-bar.warn > div { background:#ffb347 }
+table.tm { width:100%; border-collapse:collapse }
+table.tm th { text-align:left; color:var(--dim); font-weight:500; font-size:12px; padding:6px 8px; border-bottom:1px solid var(--line); cursor:pointer; user-select:none }
+table.tm td { padding:8px; border-top:1px solid var(--line); vertical-align:middle }
+table.tm .n { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums }
+.tm-name { display:flex; gap:10px; align-items:center; min-width:0 }
+.tm-name img { width:16px; height:16px; flex:none }
+.tm-title { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:420px }
+.tm-sub { color:var(--dim); font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:420px }
+.tm-badge { display:inline-block; font-size:11px; padding:1px 7px; border-radius:9px; background:var(--line); margin-right:4px; white-space:nowrap }
+.tm-badge.on { background:#2d4a8a } .tm-badge.sleep { background:#3a3550 } .tm-badge.off { background:#4a3a2a } .tm-badge.snd { background:#28503a }
+.tm-act { white-space:nowrap; text-align:right }
+.tm-act button { padding:3px 9px; font-size:12px; margin-left:4px }
+.tm-dim { opacity:.55 }
+</style>
+<h1>Task manager</h1>
+<div class="card">
+  <div class="tm-sum">
+    <div><div class="tm-lbl">Memory</div><div class="tm-big" id="tm-mem">…</div></div>
+    <div><div class="tm-lbl">CPU</div><div class="tm-big" id="tm-cpu">…</div></div>
+    <div><div class="tm-lbl">Tabs</div><div class="tm-big" id="tm-tabs">…</div></div>
+    <div><div class="tm-lbl">Processes</div><div class="tm-big" id="tm-procs">…</div></div>
+  </div>
+  <div id="tm-limit" class="muted" style="margin-top:12px"></div>
 </div>
-<p class="muted">This is all of Oxide: its own window plus the WebView2 processes that draw your pages.
-Windows Task Manager lists those separately as "Microsoft Edge WebView2", which is why it shows Oxide
-as only a few MB. Memory is the same measure Task Manager uses (private working set). Sleeping tabs give theirs back.</p>
-<div class="card"><table id="t" style="width:100%; border-collapse:collapse">
-<thead><tr><th style="text-align:left">Process</th><th style="text-align:right">Memory</th><th style="text-align:right">PID</th></tr></thead>
-<tbody></tbody></table></div>"#,
+<h2>Tabs</h2>
+<div class="card"><table class="tm" id="tm-t"><thead><tr>
+  <th data-k="title">Tab</th><th>Status</th><th class="n" data-k="bytes">Memory ▾</th><th class="n" data-k="cpu">CPU</th><th></th>
+</tr></thead><tbody></tbody></table>
+<p class="muted" style="margin:10px 0 0">Tabs showing the same site share one process, so they share its memory.
+Sleeping tabs are paused and use little CPU; unloaded tabs use almost nothing until you click them.</p></div>
+<h2>Extensions</h2>
+<div class="card"><table class="tm" id="tm-e"><thead><tr><th>Extension</th><th class="n">Memory</th><th class="n">CPU</th></tr></thead><tbody></tbody></table></div>
+<h2>Oxide and the browser engine</h2>
+<div class="card"><table class="tm" id="tm-p"><thead><tr><th>Process</th><th class="n">Memory</th><th class="n">CPU</th><th class="n">PID</th></tr></thead><tbody></tbody></table></div>
+<p class="muted">Memory is measured the way Windows Task Manager does (private working set). Updates every 2 seconds.</p>"#,
         r#"
-const fmt = b => b >= 1073741824 ? (b / 1073741824).toFixed(1) + ' GB' : (b / 1048576).toFixed(b < 10485760 ? 1 : 0) + ' MB';
-const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-async function load() {
-  act('refresh_processes');
-  try {
-    const r = await (await fetch('/memory.json', {cache: 'no-store'})).json();
-    document.getElementById('total').textContent = fmt(r.total);
-    document.getElementById('count').textContent = r.rows.length + ' processes';
-    document.querySelector('#t tbody').innerHTML = r.rows.map(p =>
-      '<tr style="border-top:1px solid rgba(128,128,128,.25)"><td style="padding:7px 0">' + esc(p.kind) +
-      (p.pages.length ? '<div class="muted" style="font-size:12px">' + p.pages.map(esc).join(', ') + '</div>' : '') +
-      '</td><td style="text-align:right">' + fmt(p.bytes) + '</td><td style="text-align:right" class="muted">' + p.pid + '</td></tr>').join('');
-  } catch (e) {}
+const tmFmt = b => b >= 1073741824 ? (b / 1073741824).toFixed(2) + ' GB' : (b / 1048576).toFixed(b < 10485760 ? 1 : 0) + ' MB';
+const tmCpu = c => c < 0.1 ? '0%' : c.toFixed(c < 10 ? 1 : 0) + '%';
+const TM_INFO = {
+  'Browser engine': 'Runs the engine: tabs, downloads, cookies and the network',
+  'GPU process': 'Draws pages and plays video using your graphics card',
+  'Utility': 'Background services such as networking, audio and storage',
+  'Sandbox helper': 'Keeps web pages locked away from the rest of your PC',
+  'WebView2 helper': 'A helper started by the browser engine (for example the crash reporter)',
+  'Plugin': 'A browser plugin',
+};
+let tmSort = 'bytes';
+document.querySelectorAll('#tm-t th[data-k]').forEach(th => th.onclick = () => { tmSort = th.dataset.k; tmLoad(); });
+const tmName = t => t.title || (t.url.startsWith('http://oxide.localhost/') ? 'Oxide ' + t.url.slice(23).replace(/[?#].*/, '') : t.url) || 'New tab';
+const tmShown = u => u.startsWith('http://oxide.localhost/') ? 'oxide://' + u.slice(23) : u;
+
+function tmTabs(r) {
+  const proc = id => r.rows.find(p => p.tab_ids.includes(id));
+  const rows = r.tabs.map(t => {
+    const p = proc(t.id);
+    return { t, p, bytes: t.unloaded ? 0 : (p ? p.bytes : 0), cpu: t.unloaded ? 0 : (p ? p.cpu : 0),
+             shared: p ? p.tab_ids.length - 1 : 0, title: tmName(t).toLowerCase() };
+  });
+  rows.sort((a, b) => tmSort === 'title' ? a.title.localeCompare(b.title) : (b[tmSort] - a[tmSort]) || (a.t.unloaded - b.t.unloaded));
+  document.querySelector('#tm-t tbody').innerHTML = rows.map(({ t, p, bytes, cpu, shared }) => {
+    const badges = [
+      t.active && '<span class="tm-badge on">Open now</span>',
+      t.loading && !t.unloaded && '<span class="tm-badge">Loading</span>',
+      t.sleeping && '<span class="tm-badge sleep">Sleeping</span>',
+      t.unloaded && '<span class="tm-badge off">Unloaded</span>',
+      t.audio && '<span class="tm-badge snd">Playing sound</span>',
+      t.private && '<span class="tm-badge">Private</span>',
+      !t.active && !t.sleeping && !t.unloaded && !t.loading && '<span class="tm-badge">Running</span>',
+    ].filter(Boolean).join('');
+    const mem = t.unloaded ? '—' : p ? tmFmt(bytes) + (shared ? '<div class="tm-sub">shared with ' + shared + ' other tab' + (shared > 1 ? 's' : '') + '</div>' : '') : '<span class="muted">measuring…</span>';
+    const icon = /^https?:/.test(t.url) && !t.url.startsWith('http://oxide.localhost/') ? '<img src="' + esc(fav(t.url)) + '" onerror="this.style.visibility=\'hidden\'">' : '<img src="/logo.png">';
+    const btns = (t.active ? '' : '<button data-a="tm_activate" data-id="' + t.id + '">Go to</button>') +
+      (!t.active && !t.sleeping && !t.unloaded ? '<button data-a="tm_sleep" data-id="' + t.id + '">Sleep</button>' : '') +
+      '<button data-a="tm_close" data-id="' + t.id + '">Close</button>';
+    return '<tr class="' + (t.unloaded || t.sleeping ? 'tm-dim' : '') + '"><td><div class="tm-name">' + icon +
+      '<div style="min-width:0"><div class="tm-title">' + esc(tmName(t)) + '</div><div class="tm-sub">' + esc(tmShown(t.url)) + '</div></div></div></td>' +
+      '<td>' + badges + '</td><td class="n">' + mem + '</td><td class="n">' + (t.unloaded ? '—' : tmCpu(cpu)) + '</td><td class="tm-act">' + btns + '</td></tr>';
+  }).join('') || '<tr><td colspan="5" class="muted">No tabs</td></tr>';
 }
-load(); setInterval(load, 2000);
+
+function tmProcs(r) {
+  const ext = r.rows.filter(p => p.extensions.length);
+  document.querySelector('#tm-e tbody').innerHTML = ext.map(p =>
+    '<tr><td>' + p.extensions.map(esc).join(', ') + '<div class="tm-sub">Runs in the background</div></td><td class="n">' + tmFmt(p.bytes) +
+    '</td><td class="n">' + tmCpu(p.cpu) + '</td></tr>').join('') || '<tr><td colspan="3" class="muted">No extensions running</td></tr>';
+  const other = r.rows.filter(p => !p.tab_ids.length && !p.extensions.length);
+  document.querySelector('#tm-p tbody').innerHTML = other.map(p => {
+    let name = p.kind, info = TM_INFO[p.kind] || '';
+    if (p.kind.startsWith('Oxide Browser')) { name = 'Oxide Browser'; info = 'The app itself: window, tab strip, ad blocker, passwords and settings'; }
+    else if (p.kind === 'Pages' && p.pages.includes('Tab strip and toolbar')) { name = 'Tab strip and toolbar'; info = "Oxide's tabs, address bar and buttons"; }
+    else if (p.kind === 'Pages') { name = 'Page content'; info = p.pages.length ? p.pages.map(esc).join(', ') : 'Parts of pages from other sites, such as embedded videos, ads or sign-in boxes'; }
+    return '<tr><td>' + esc(name) + '<div class="tm-sub">' + info + '</div></td><td class="n">' + tmFmt(p.bytes) +
+      '</td><td class="n">' + tmCpu(p.cpu) + '</td><td class="n muted">' + p.pid + '</td></tr>';
+  }).join('');
+}
+
+async function tmLoad() {
+  act('refresh_processes');
+  let r;
+  try { r = await (await fetch('/memory.json', { cache: 'no-store' })).json(); } catch (e) { return; }
+  document.getElementById('tm-mem').textContent = tmFmt(r.total);
+  document.getElementById('tm-cpu').textContent = tmCpu(r.cpu);
+  document.getElementById('tm-tabs').textContent = r.tabs.length;
+  document.getElementById('tm-procs').textContent = r.rows.length;
+  const lim = document.getElementById('tm-limit');
+  if (r.limit) {
+    const pct = Math.min(100, r.total / r.limit * 100);
+    lim.innerHTML = 'RAM limit ' + tmFmt(r.limit) + ' · ' + pct.toFixed(0) + '% used' +
+      '<div class="tm-bar' + (pct >= 90 ? ' warn' : '') + '"><div style="width:' + pct + '%"></div></div>';
+  } else {
+    lim.innerHTML = 'No RAM limit set. <a href="/settings">Set one in Settings</a> to keep Oxide under a memory budget.';
+  }
+  tmTabs(r);
+  tmProcs(r);
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('button[data-a]');
+  if (b) { act(b.dataset.a, { id: +b.dataset.id }); setTimeout(tmLoad, 400); }
+});
+tmLoad(); setInterval(tmLoad, 2000);
 "#,
     )
 }

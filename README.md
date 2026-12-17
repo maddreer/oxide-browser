@@ -53,7 +53,9 @@ unknown publisher because the installer isn't code-signed.
   is on, and "Check my IP address" shows what sites see. Changes apply after a one-click restart that reopens your tabs.
 - **SmartScreen**: Microsoft Defender SmartScreen warnings for phishing and malware sites and downloads are on
   (the wry library turns them off by default; Oxide turns them back on). It can be switched off in Settings.
-- **Task manager** (Shift+Esc, or click the memory figure in the toolbar): Oxide's real total memory, every process included.
+- **Task manager** (Shift+Esc, or click the memory figure in the toolbar): every tab with its status (open, running,
+  sleeping, unloaded, playing sound), memory and CPU, with buttons to go to, sleep or close it; running extensions;
+  and Oxide's own processes explained in plain words. The total includes every process, so it matches Windows.
 - **Memory saver**: background tabs drop to low memory right away and go to sleep after 10 minutes unused
   (2 minutes on "Maximum", for low-end PCs). They wake when clicked; tabs playing sound never sleep.
 - Settings at `oxide://settings`: ad blocker on/off, update lists, your own filter rules, search engine, clear site data

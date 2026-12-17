@@ -121,6 +121,8 @@ struct Shared {
     themes_dir: PathBuf,
     /// What each WebView2 process is (for the task manager), refreshed by the app.
     procs: Arc<Mutex<std::collections::HashMap<u32, memory::ProcessLabel>>>,
+    /// The open tabs, for the task manager.
+    tab_info: Mutex<Vec<memory::TabInfo>>,
     /// The WebView2 start-up arguments Oxide is running with (proxy, SmartScreen…).
     started_args: String,
 }
@@ -239,7 +241,9 @@ fn serve_internal(shared: &Shared, request: Request<Vec<u8>>) -> Response<Cow<'s
     // Live numbers for the task manager page.
     if path == "/memory.json" {
         let labels = shared.procs.lock().unwrap().clone();
-        let json = serde_json::to_vec(&memory::report(&labels)).unwrap_or_default();
+        let tabs = shared.tab_info.lock().unwrap().clone();
+        let limit = shared.store.lock().unwrap().settings.ram_limit_mb as u64 * 1024 * 1024;
+        let json = serde_json::to_vec(&memory::report(&labels, tabs, limit)).unwrap_or_default();
         return Response::builder()
             .header("Content-Type", "application/json")
             .header("Cache-Control", "no-store")
@@ -559,12 +563,41 @@ impl App {
         self.save_session();
     }
 
-    /// Asks WebView2 which process is which, for the task manager.
+    /// Asks WebView2 which process is which, and notes each tab's state, for the task manager.
     fn refresh_process_labels(&self) {
+        let info = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| memory::TabInfo {
+                id: t.id,
+                title: t.title.clone(),
+                url: t.url.clone(),
+                active: i == self.active,
+                sleeping: t.sleeping && !t.discarded,
+                unloaded: t.discarded,
+                loading: t.loading,
+                #[cfg(windows)]
+                audio: !t.discarded && win::is_playing_audio(&t.webview),
+                #[cfg(not(windows))]
+                audio: false,
+                private: t.private,
+            })
+            .collect();
+        *self.shared.tab_info.lock().unwrap() = info;
         #[cfg(windows)]
         {
-            let tabs = self.tabs.iter().map(|t| (t.url.clone(), t.title.clone())).collect();
-            win::refresh_process_labels(&self.toolbar, tabs, self.shared.procs.clone());
+            let tabs = self.tabs.iter().filter(|t| !t.discarded).map(|t| (t.id, t.url.clone(), t.title.clone())).collect();
+            let extensions = self
+                .shared
+                .extensions
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| !e.id.is_empty())
+                .map(|e| (e.id.clone(), e.name.clone()))
+                .collect();
+            win::refresh_process_labels(&self.toolbar, tabs, extensions, self.shared.procs.clone());
         }
     }
 
@@ -1222,6 +1255,28 @@ impl App {
         let store = self.shared.store.clone();
         match s("a").as_str() {
             "refresh_processes" => self.refresh_process_labels(),
+            // Task manager buttons.
+            "tm_activate" | "tm_sleep" | "tm_close" => {
+                let id = msg.get("id").and_then(Value::as_u64).unwrap_or(0) as u32;
+                if let Some(index) = self.tab_index(id) {
+                    match s("a").as_str() {
+                        "tm_activate" => self.activate(index),
+                        "tm_sleep" => {
+                            if index != self.active && !self.tabs[index].discarded {
+                                #[cfg(windows)]
+                                {
+                                    win::set_low_memory(&self.tabs[index].webview, true);
+                                    win::sleep_tab(&self.tabs[index].webview);
+                                }
+                                self.tabs[index].sleeping = true;
+                                self.sync_toolbar();
+                            }
+                        }
+                        _ => self.close_tab(id),
+                    }
+                }
+                self.refresh_process_labels();
+            }
             "navigate" => {
                 let search = store.lock().unwrap().settings.search_url.clone();
                 let url = pages::resolve_input(&s("text"), &search);
@@ -1939,6 +1994,7 @@ fn main() -> wry::Result<()> {
         filters_dir,
         themes_dir: data_dir.join("themes"),
         procs: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        tab_info: Mutex::new(Vec::new()),
         started_args: network::browser_args(&Store::load(&data_dir).settings),
     });
     // Themes installed as extensions by older versions move to the themes folder.
