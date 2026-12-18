@@ -1187,7 +1187,8 @@ pub const DOWNLOAD_PANEL_HTML: &str = r##"<!doctype html>
   header button { background: none; border: 0; color: #aab; font-size: 15px; cursor: pointer; border-radius: 6px; width: 26px; height: 26px; }
   header button:hover { background: #2d3038; color: #fff; }
   #list { flex: 1; overflow-y: auto; padding: 0 6px; }
-  .row { display: flex; gap: 10px; align-items: center; padding: 8px; border-radius: 8px; cursor: default; animation: in .25s ease-out; }
+  .row { display: flex; gap: 10px; align-items: center; padding: 8px; border-radius: 8px; cursor: default; }
+  .row.new { animation: in .25s ease-out; }
   .row:hover { background: #2a2d35; }
   .row.done { cursor: pointer; }
   .icon { width: 34px; height: 34px; border-radius: 8px; background: #2d3240; display: grid; place-items: center; flex: none; font-size: 11px;
@@ -1221,33 +1222,70 @@ const size = b => b >= 1073741824 ? (b / 1073741824).toFixed(1) + ' GB' : b >= 1
 const seen = {};      // id → [time, bytes], for download speed
 let timer = null, hideTimer = null, hovering = false, opened = Date.now();
 
-function row(d) {
+// One download's parts, so a row can be updated in place instead of rebuilt (rebuilding made rows jump).
+function parts(d) {
   const ext = (d.name.match(/\.([a-z0-9]{1,4})$/i) || [, 'FILE'])[1].toUpperCase();
-  let sub = '', bar = '';
+  let sub = '', pct = -1;
   if (d.state === 'Downloading') {
     const now = Date.now(), prev = seen[d.id];
     let speed = '';
     if (prev && now > prev[0]) { const bps = (d.received - prev[1]) * 1000 / (now - prev[0]); if (bps > 0) speed = ' · ' + size(bps) + '/s'; }
     if (!prev || now - prev[0] > 900) seen[d.id] = [now, d.received];
     sub = d.total ? `${size(d.received)} of ${size(d.total)}${speed}` : `${size(d.received)}${speed}`;
-    const pct = d.total ? Math.min(100, d.received * 100 / d.total) : 0;
-    bar = `<div class="bar ${d.total ? '' : 'unknown'}"><div style="width:${pct}%"></div></div>`;
+    pct = d.total ? Math.min(100, d.received * 100 / d.total) : 0;
   } else if (d.state === 'Done') {
     sub = d.exists ? `${d.total ? size(d.total) + ' · ' : ''}${esc(d.host || 'Done')}` : 'Deleted or moved';
   } else {
     sub = 'Failed';
   }
-  const cls = d.state === 'Done' ? (d.exists ? 'done' : 'missing') : d.state === 'Failed' ? 'failed' : '';
-  const acts = d.state === 'Done' && d.exists
-    ? `<div class="acts"><button data-a="dl_show" title="Show in folder">📁</button></div>` : '';
-  return `<div class="row ${cls}" data-path="${esc(d.path)}"><div class="icon">${esc(ext)}</div>
-    <div class="info"><div class="name">${esc(d.name || 'Download')}</div><div class="sub">${sub}</div>${bar}</div>${acts}</div>`;
+  const cls = d.state === 'Done' ? (d.exists ? 'done' : 'missing') : d.state === 'Failed' ? 'failed' : 'busy';
+  return { ext, cls, sub, pct, known: !!d.total, canShow: d.state === 'Done' && d.exists };
 }
+// The row's fixed layout; while it downloads only the text under the name and the bar change.
+function shell(d, p) {
+  const bar = p.pct >= 0 ? `<div class="bar ${p.known ? '' : 'unknown'}"><div style="width:${p.pct}%"></div></div>` : '';
+  const acts = p.canShow ? `<div class="acts"><button data-a="dl_show" title="Show in folder">📁</button></div>` : '';
+  return `<div class="icon">${esc(p.ext)}</div><div class="info"><div class="name">${esc(d.name || 'Download')}</div>
+    <div class="sub">${p.sub}</div>${bar}</div>${acts}`;
+}
+let lastJson = '';
 async function load() {
-  try {
-    const list = await (await fetch('/downloads.json', { cache: 'no-store' })).json();
-    document.getElementById('list').innerHTML = list.length ? list.map(row).join('') : '<div class="empty">No downloads yet</div>';
-  } catch (e) {}
+  let list;
+  try { list = await (await fetch('/downloads.json', { cache: 'no-store' })).json(); } catch (e) { return; }
+  const json = JSON.stringify(list);
+  if (json === lastJson && !list.some(d => d.state === 'Downloading')) return; // nothing changed
+  lastJson = json;
+  const box = document.getElementById('list');
+  if (!list.length) { box.innerHTML = '<div class="empty">No downloads yet</div>'; return; }
+  const empty = box.querySelector('.empty'); if (empty) empty.remove();
+  const keys = list.map(d => String(d.id || d.path));
+  box.querySelectorAll('.row').forEach(el => { if (!keys.includes(el.dataset.key)) el.remove(); });
+  list.forEach((d, i) => {
+    const p = parts(d);
+    let el = [...box.children].find(c => c.dataset.key === keys[i]);
+    if (!el) {
+      // A new download: slides in once.
+      el = document.createElement('div');
+      el.dataset.key = keys[i];
+      el.className = 'row new ' + p.cls;
+      el.dataset.cls = p.cls;
+      el.innerHTML = shell(d, p);
+      el.addEventListener('animationend', () => el.classList.remove('new'), { once: true });
+    } else if (el.dataset.cls !== p.cls) {
+      // Finished or failed: redraw this row only.
+      el.className = 'row ' + p.cls;
+      el.dataset.cls = p.cls;
+      el.innerHTML = shell(d, p);
+    } else {
+      // Same state: just the numbers and the bar.
+      const sub = el.querySelector('.sub');
+      if (sub.innerHTML !== p.sub) sub.innerHTML = p.sub;
+      const fill = el.querySelector('.bar div');
+      if (fill && p.pct >= 0) fill.style.width = p.pct + '%';
+    }
+    el.dataset.path = d.path;
+    if (box.children[i] !== el) box.insertBefore(el, box.children[i] || null);
+  });
 }
 // Opened by Oxide. auto: a download just started, so hide again after a while unless the mouse is here.
 window.rbPanelOpen = auto => {
