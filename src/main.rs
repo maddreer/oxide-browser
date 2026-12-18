@@ -1233,6 +1233,28 @@ impl App {
         ((local / tab).floor().max(0.0) as usize).min(self.tabs.len())
     }
 
+    /// Moves the current window with the mouse (called while the button is down on empty tab-strip space).
+    /// A maximized window first goes back to its normal size, placed so the same spot of the tab strip stays
+    /// under the mouse, the way Chrome and Edge do it. (Windows doesn't do that by itself for a window without
+    /// a title bar, so the drag used to do nothing at all while maximized.)
+    fn drag_window(&mut self) {
+        if self.window.is_maximized() {
+            if let (Some((cx, cy)), Ok(pos)) = (cursor_position(), self.window.outer_position()) {
+                let max_w = self.window.outer_size().width.max(1) as f64;
+                let frac = ((cx - pos.x) as f64 / max_w).clamp(0.0, 1.0);
+                let grab_y = (cy - pos.y).clamp(0, 30);
+                self.window.set_maximized(false);
+                let w = self.window.outer_size().width as f64;
+                // Keep the mouse on the tab strip, away from the window buttons at the right end.
+                let x_in = (frac * w).clamp(40.0, (w - 160.0).max(40.0));
+                self.window.set_outer_position(tao::dpi::PhysicalPosition::new(cx - x_in as i32, cy - grab_y));
+                self.layout();
+                self.sync_toolbar();
+            }
+        }
+        let _ = self.window.drag_window();
+    }
+
     /// Starts dragging a tab out of the current window's tab strip.
     fn tear_start(&mut self, id: u32, x: i32, y: i32, grab: (i32, i32)) {
         if self.tear.is_some() || self.tab_index(id).is_none() {
@@ -1243,8 +1265,8 @@ impl App {
         // it can be off when the tab has moved, which put the window away from the mouse.)
         let _ = grab;
         if self.tabs.len() == 1 && self.window.is_maximized() {
-            // Maximized: let Windows drag it, which also restores it to its normal size.
-            let _ = self.window.drag_window();
+            // Maximized: restore it under the mouse and drag it, like dragging a maximized Chrome window.
+            self.drag_window();
             return;
         }
         if self.tabs.len() == 1 {
@@ -2346,9 +2368,7 @@ impl App {
                 }
             }
             "win" => match s("a").as_str() {
-                "drag" => {
-                    let _ = self.window.drag_window();
-                }
+                "drag" => self.drag_window(),
                 "resize_top" => {
                     let _ = self.window.drag_resize_window(tao::window::ResizeDirection::North);
                 }
