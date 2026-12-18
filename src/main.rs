@@ -84,6 +84,10 @@ struct PendingLogin {
     username: String,
     password: String,
     update: bool,
+    /// The bar shows only once the login has gone through (the page moved on, the password box went away,
+    /// or a few seconds passed), so it never resizes the page while the site is signing in.
+    ready: bool,
+    since: std::time::Instant,
 }
 
 /// Script that tells youtube.js whether to stay out of the way.
@@ -535,7 +539,7 @@ impl App {
         if self.shared.store.lock().unwrap().settings.show_bookmarks_bar {
             h += BOOKMARKS_BAR_HEIGHT;
         }
-        if self.active_tab().map(|t| t.pending_login.is_some()).unwrap_or(false) {
+        if self.active_tab().map(|t| t.pending_login.as_ref().map_or(false, |l| l.ready)).unwrap_or(false) {
             h += PASSWORD_BAR_HEIGHT;
         }
         if self.find_open {
@@ -1875,7 +1879,7 @@ impl App {
                 }
             }
         };
-        let login = active.pending_login.as_ref().map(|l| {
+        let login = active.pending_login.as_ref().filter(|l| l.ready).map(|l| {
             json!({"host": passwords::display_host(&l.origin), "username": l.username, "update": l.update})
         });
         let bookmarks_bar: Option<Vec<Value>> = {
@@ -2294,10 +2298,17 @@ impl App {
                     }
                 };
                 let Some(index) = self.tab_index(tab_id) else { return };
-                self.tabs[index].pending_login = Some(PendingLogin { origin, username, password, update });
-                if index == self.active {
-                    self.layout();
+                let was_showing = self.tabs[index].pending_login.as_ref().map_or(false, |l| l.ready);
+                self.tabs[index].pending_login =
+                    Some(PendingLogin { origin, username, password, update, ready: was_showing, since: std::time::Instant::now() });
+                if was_showing && index == self.active {
                     self.sync_toolbar();
+                }
+            }
+            // The login form went away (the site signed in without loading a new page): offer to save now.
+            "pw_settled" => {
+                if let Some(index) = self.tab_index(tab_id) {
+                    self.show_save_password_bar(index);
                 }
             }
             "pw_query" => self.send_password_accounts(tab_id, source),
@@ -2617,6 +2628,19 @@ impl App {
         }
     }
 
+    /// Shows the "save password?" bar for a login captured in this tab, if it isn't showing yet.
+    fn show_save_password_bar(&mut self, index: usize) {
+        let Some(login) = self.tabs.get_mut(index).and_then(|t| t.pending_login.as_mut()) else { return };
+        if login.ready {
+            return;
+        }
+        login.ready = true;
+        if index == self.active {
+            self.layout();
+            self.sync_toolbar();
+        }
+    }
+
     /// Gives a page's password picker the usernames saved for its site, with a new one-time token.
     fn send_password_accounts(&mut self, tab_id: u32, source: &str) {
         let Some(origin) = passwords::origin_of(source) else { return };
@@ -2892,6 +2916,10 @@ impl App {
                 if !started && !self.tabs[index].private {
                     self.save_session();
                 }
+                // A login was sent and the next page has loaded: now offer to save it.
+                if !started {
+                    self.show_save_password_bar(index);
+                }
                 if !started && is_web_page(&url) && !self.tabs[index].private {
                     let title = self.tabs[index].title.clone();
                     let mut store = self.shared.store.lock().unwrap();
@@ -2980,6 +3008,13 @@ impl App {
             UserEvent::TearMove(x, y) => self.tear_move(x, y),
             UserEvent::TearEnd(x, y) => self.tear_end(x, y),
             UserEvent::Tick(n) => {
+                // A login that went through without the page changing at all: offer after a few seconds.
+                let waiting: Vec<usize> = (0..self.tabs.len())
+                    .filter(|&i| self.tabs[i].pending_login.as_ref().map_or(false, |l| !l.ready && l.since.elapsed().as_secs() >= 6))
+                    .collect();
+                for i in waiting {
+                    self.show_save_password_bar(i);
+                }
                 if (n == 4 || n % 4320 == 0) && self.shared.store.lock().unwrap().settings.auto_update {
                     self.check_for_updates(false);
                 }

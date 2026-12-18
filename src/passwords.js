@@ -36,8 +36,12 @@
     const key = username + '\u0000' + pw.value;
     if (key === lastSent) return;
     lastSent = key;
+    awaitingSettle = true;
     send({ t: 'pw_capture', username, password: pw.value });
   }
+  // After a login is sent, tell Oxide once the password box has gone (the site signed in without a new page),
+  // so it can offer to save. Oxide waits for that, or the next page, before showing anything.
+  let awaitingSettle = false;
   document.addEventListener('submit', e => capture(e.target), true);
   document.addEventListener('click', e => {
     const btn = e.target && e.target.closest && e.target.closest('button, input[type=submit], [role=button]');
@@ -69,8 +73,12 @@
 
   // The picker lives in a closed shadow root so the page can't read or click it.
   let host = null, list = null;
+  // The picker is only added once the page has fully loaded. Adding anything to a page while it's still starting
+  // up makes many modern sites (React, Next.js…) throw their page away and rebuild it, which looked like a refresh.
+  let pageReady = document.readyState === 'complete';
+  window.addEventListener('load', () => setTimeout(() => { pageReady = true; }, 800));
   function ensurePicker() {
-    if (host) return;
+    if (host) { if (!host.isConnected) document.documentElement.appendChild(host); return; }
     host = document.createElement('oxide-password-picker');
     const root = host.attachShadow({ mode: 'closed' });
     root.innerHTML = `<style>
@@ -88,10 +96,18 @@
       const item = e.composedPath().find(n => n.dataset && n.dataset.user !== undefined);
       if (item && e.isTrusted) send({ t: 'pw_pick', username: item.dataset.user, token });
     });
-    (document.body || document.documentElement).appendChild(host);
+    // On <html>, not inside <body>, which the page's own framework manages.
+    document.documentElement.appendChild(host);
   }
   function show(field) {
     if (!accounts.length) return;
+    if (!pageReady) {
+      // Still loading (or only just loaded): offer the logins a moment later, if the box still has focus.
+      const later = () => setTimeout(() => { if (document.activeElement === field) show(field); }, 900);
+      if (document.readyState === 'complete') later();
+      else window.addEventListener('load', later, { once: true });
+      return;
+    }
     ensurePicker();
     const r = field.getBoundingClientRect();
     list.style.left = Math.max(4, r.left) + 'px';
@@ -124,6 +140,7 @@
   }
 
   function look() {
+    if (awaitingSettle && !passwordFields().some(p => p.value)) { awaitingSettle = false; send({ t: 'pw_settled' }); }
     if (!passwordFields().length) return;
     if (!queried) { queried = true; send({ t: 'pw_query' }); }
     else attach();
