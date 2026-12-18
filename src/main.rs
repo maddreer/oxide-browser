@@ -54,6 +54,9 @@ const PASSWORD_BAR_HEIGHT: f64 = 44.0;
 const BOOKMARKS_BAR_HEIGHT: f64 = 33.0;
 const FIND_BAR_HEIGHT: f64 = 41.0;
 const UPDATE_BAR_HEIGHT: f64 = 44.0;
+/// The side bar's icon rail, and the drawer that slides out of it.
+const SIDEBAR_WIDTH: f64 = 52.0;
+const DRAWER_WIDTH: f64 = 392.0;
 
 /// Well-known sites the address bar can complete to before you've visited them (most visited first).
 const POPULAR_SITES: &[&str] = &[
@@ -219,6 +222,9 @@ struct App {
     /// The download panel (made the first time it's shown), and whether it's showing.
     dl_panel: Option<WebView>,
     dl_panel_shown: bool,
+    /// The side bar (icon rail + drawer), and whether its drawer is open.
+    sidebar: Option<WebView>,
+    drawer_open: bool,
     /// When a download panel last closed (clicking the button that closed it shouldn't reopen it).
     dl_panel_closed: Option<std::time::Instant>,
     /// Oxide's other windows. The fields above (window, toolbar, tabs…) belong to the window being worked on;
@@ -230,6 +236,9 @@ struct App {
     pending_window: Option<PendingWindow>,
     /// A tab being dragged out of / between windows.
     tear: Option<Tear>,
+    /// When Oxide started, and whether the user has clicked or typed anything since (see `UserEvent::OpenTab`).
+    started_at: std::time::Instant,
+    user_acted: bool,
     /// A hidden, ready-made window, so a tab pulled off the strip gets a window instantly (made when a tab drag starts).
     spare: Option<WinState>,
     want_spare: bool,
@@ -268,6 +277,8 @@ struct WinState {
     f11: bool,
     dl_panel: Option<WebView>,
     dl_panel_shown: bool,
+    sidebar: Option<WebView>,
+    drawer_open: bool,
 }
 
 struct PendingWindow {
@@ -417,6 +428,57 @@ fn serve_internal(shared: &Shared, request: Request<Vec<u8>>) -> Response<Cow<'s
             .header("Content-Type", "text/html; charset=utf-8")
             .header("Cache-Control", "no-store")
             .body(Cow::Borrowed(TOOLBAR_HTML.as_bytes()))
+            .unwrap();
+    }
+    // The side bar and the numbers and settings it shows.
+    if path == "/sidebar" {
+        return Response::builder()
+            .header("Content-Type", "text/html; charset=utf-8")
+            .body(Cow::Borrowed(pages::SIDEBAR_HTML.as_bytes()))
+            .unwrap();
+    }
+    if path == "/sidebar.json" {
+        let (settings, version) = {
+            let st = shared.store.lock().unwrap();
+            (st.settings.clone(), updater::CURRENT)
+        };
+        let update = match &*shared.update.lock().unwrap() {
+            updater::Status::Idle => json!({"phase": "idle"}),
+            updater::Status::Checking => json!({"phase": "checking"}),
+            updater::Status::UpToDate => json!({"phase": "uptodate"}),
+            updater::Status::Available(r) => json!({"phase": "available", "version": r.version}),
+            updater::Status::Downloading(r, pct) => json!({"phase": "downloading", "version": r.version, "progress": pct}),
+            updater::Status::Installing => json!({"phase": "installing"}),
+            updater::Status::Failed(e) => json!({"phase": "failed", "error": e}),
+        };
+        let tabs = shared.tab_info.lock().unwrap().clone();
+        let themes: Vec<Value> = themes::list(&shared.themes_dir)
+            .into_iter()
+            .map(|t| json!({"id": t.id, "name": t.name, "frame": t.frame, "toolbar": t.toolbar}))
+            .collect();
+        let s = &settings;
+        let body = json!({
+            "version": version,
+            "update": update,
+            "autoUpdate": s.auto_update,
+            "network": {
+                "mode": s.proxy_mode, "scheme": s.proxy_scheme, "host": s.proxy_host, "port": s.proxy_port,
+                "bypass": s.proxy_bypass, "torPort": s.tor_port, "webrtc": s.webrtc_protect, "smartscreen": s.smartscreen,
+                "restartNeeded": network::browser_args(s) != shared.started_args,
+            },
+            "perf": {
+                "saver": s.memory_saver, "limitMb": s.ram_limit_mb, "hard": s.ram_hard_limit,
+                "total": memory::total(), "system": memory::system_total(),
+                "tabs": tabs.len(), "sleeping": tabs.iter().filter(|t| t.sleeping).count(),
+                "unloaded": tabs.iter().filter(|t| t.unloaded).count(),
+            },
+            "theme": s.theme,
+            "themes": themes,
+        });
+        return Response::builder()
+            .header("Content-Type", "application/json")
+            .header("Cache-Control", "no-store")
+            .body(Cow::Owned(serde_json::to_vec(&body).unwrap_or_default()))
             .unwrap();
     }
     // The download panel and its list (most recent first, with live progress).
@@ -775,10 +837,81 @@ impl App {
     fn content_rect(&self) -> Rect {
         let (w, h) = self.logical_size();
         let top = self.toolbar_height();
+        let left = if self.sidebar_shown() { SIDEBAR_WIDTH } else { 0.0 };
+        Rect {
+            position: LogicalPosition::new(left, top).into(),
+            size: LogicalSize::new((w - left).max(1.0), (h - top).max(1.0)).into(),
+        }
+    }
+
+    fn sidebar_shown(&self) -> bool {
+        !self.is_fullscreen() && self.shared.store.lock().unwrap().settings.show_sidebar
+    }
+
+    /// The side bar: the icon rail down the left, widened over the page while its drawer is open.
+    fn sidebar_rect(&self) -> Rect {
+        let (w, h) = self.logical_size();
+        let top = self.toolbar_height();
+        let width = if self.drawer_open { (SIDEBAR_WIDTH + DRAWER_WIDTH).min(w) } else { SIDEBAR_WIDTH };
         Rect {
             position: LogicalPosition::new(0.0, top).into(),
-            size: LogicalSize::new(w, (h - top).max(1.0)).into(),
+            size: LogicalSize::new(width, (h - top).max(1.0)).into(),
         }
+    }
+
+    /// Makes the current window's side bar if it hasn't got one.
+    fn ensure_sidebar(&mut self) {
+        if self.sidebar.is_some() {
+            return;
+        }
+        let wid = self.window.id();
+        let p = self.proxy.clone();
+        let shared = self.shared.clone();
+        let rect = self.sidebar_rect();
+        let skip_protocol = cfg!(target_os = "linux") && self.context.is_custom_protocol_registered("oxide");
+        let builder = WebViewBuilder::new_with_web_context(&mut self.context)
+            .with_url(format!("{INTERNAL_PREFIX}sidebar"))
+            .with_bounds(rect)
+            .with_background_color((22, 23, 28, 255))
+            .with_ipc_handler(move |request: Request<String>| {
+                let _ = p.send_event(UserEvent::Toolbar(wid, request.body().clone()));
+            });
+        let builder = if skip_protocol {
+            builder
+        } else {
+            builder.with_custom_protocol("oxide".into(), move |_id, request| serve_internal(&shared, request))
+        };
+        // Same engine options as every other web view in Oxide (WebView2 refuses a view whose options differ).
+        #[cfg(windows)]
+        let builder = builder
+            .with_browser_extensions_enabled(true)
+            .with_additional_browser_args(self.shared.started_args.clone());
+        match builder.build_as_child(&self.window) {
+            Ok(sidebar) => self.sidebar = Some(sidebar),
+            Err(e) => eprintln!("could not make the side bar: {e}"),
+        }
+    }
+
+    /// Puts every background tab in every window to sleep now (from the Performance drawer).
+    fn sleep_all_background_tabs(&mut self) {
+        self.for_all_windows(|app| {
+            let active = app.active;
+            for (i, tab) in app.tabs.iter_mut().enumerate() {
+                if i == active || tab.sleeping || tab.discarded || tab.loading {
+                    continue;
+                }
+                #[cfg(windows)]
+                {
+                    if win::is_playing_audio(&tab.webview) {
+                        continue;
+                    }
+                    win::set_low_memory(&tab.webview, true);
+                    win::sleep_tab(&tab.webview);
+                }
+                tab.sleeping = true;
+            }
+            app.sync_toolbar();
+        });
     }
 
     fn layout(&self) {
@@ -786,6 +919,13 @@ impl App {
         let _ = self.toolbar.set_bounds(self.toolbar_rect());
         if let Some(panel) = &self.dl_panel {
             let _ = panel.set_bounds(self.dl_panel_rect());
+        }
+        if let Some(sidebar) = &self.sidebar {
+            let shown = self.sidebar_shown();
+            let _ = sidebar.set_visible(shown);
+            if shown {
+                let _ = sidebar.set_bounds(self.sidebar_rect());
+            }
         }
         if let Some(tab) = self.tabs.get(self.active) {
             let _ = tab.webview.set_bounds(self.content_rect());
@@ -807,6 +947,8 @@ impl App {
         std::mem::swap(&mut self.f11, &mut w.f11);
         std::mem::swap(&mut self.dl_panel, &mut w.dl_panel);
         std::mem::swap(&mut self.dl_panel_shown, &mut w.dl_panel_shown);
+        std::mem::swap(&mut self.sidebar, &mut w.sidebar);
+        std::mem::swap(&mut self.drawer_open, &mut w.drawer_open);
     }
 
     /// Makes the window with this id current. False if there is no such window.
@@ -963,9 +1105,12 @@ impl App {
             f11: false,
             dl_panel: None,
             dl_panel_shown: false,
+            sidebar: None,
+            drawer_open: false,
         });
         let k = self.others.len() - 1;
         self.swap_with(k);
+        self.ensure_sidebar();
         match moved {
             Some(tab) => self.attach_tab(tab),
             None => self.new_tab(HOME),
@@ -1019,6 +1164,8 @@ impl App {
                     f11: false,
                     dl_panel: None,
                     dl_panel_shown: false,
+                    sidebar: None,
+                    drawer_open: false,
                 })
             }
             Err(e) => eprintln!("could not prepare a window: {e}"),
@@ -1038,6 +1185,7 @@ impl App {
         self.others.push(spare);
         let k = self.others.len() - 1;
         self.swap_with(k);
+        self.ensure_sidebar();
         self.attach_tab(tab);
         self.layout();
         self.sync_toolbar();
@@ -2000,6 +2148,11 @@ impl App {
 
     fn handle_toolbar(&mut self, msg: Value) {
         let s = |key: &str| msg.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+        // Using the tab strip or toolbar counts as the user doing something (see `UserEvent::OpenTab`);
+        // a few messages the toolbar sends by itself (when it loads or the address bar gets focus) don't.
+        if !matches!(s("t").as_str(), "ready" | "top_sites" | "suggest_close" | "dl_panel_close") {
+            self.user_acted = true;
+        }
         let id = msg.get("id").and_then(Value::as_u64).map(|v| v as u32);
         match msg.get("t").and_then(Value::as_str).unwrap_or("") {
             "ready" => {
@@ -2082,6 +2235,28 @@ impl App {
                 let _ = self
                     .toolbar
                     .evaluate_script(&format!("window.rbSuggest({}, {})", json!(text), Value::Array(list)));
+            }
+            // The side bar: its drawer opened or closed, or a setting changed in it.
+            "sb" => match s("a").as_str() {
+                "open" => {
+                    self.drawer_open = true;
+                    self.layout();
+                    #[cfg(windows)]
+                    if let Some(sidebar) = &self.sidebar {
+                        win::bring_to_front(sidebar);
+                    }
+                }
+                "closed" => {
+                    self.drawer_open = false;
+                    self.layout();
+                }
+                "settings" => self.open_page(&format!("{INTERNAL_PREFIX}settings")),
+                _ => {}
+            },
+            "rb" => {
+                if let Some(id) = self.active_tab().map(|t| t.id) {
+                    self.handle_internal_action(id, &msg);
+                }
             }
             // The download button: show or hide the download panel (or the Downloads page if there are none).
             "dl_toggle" => {
@@ -2236,6 +2411,8 @@ impl App {
     fn handle_page(&mut self, tab_id: u32, source: &str, msg: Value) {
         let s = |key: &str| msg.get(key).and_then(Value::as_str).unwrap_or("").to_string();
         match msg.get("t").and_then(Value::as_str).unwrap_or("") {
+            // The user clicked or typed in a page.
+            "input" => self.user_acted = true,
             // Any page may ask for browser shortcuts and ad-hiding CSS.
             "key" => self.shortcut(&s("k")),
             "cosmetic" => {
@@ -2544,6 +2721,26 @@ impl App {
                 let mut st = store.lock().unwrap();
                 st.settings.restore_session = msg.get("on").and_then(Value::as_bool).unwrap_or(true);
                 st.save_settings();
+            }
+            "set_sidebar" => {
+                {
+                    let mut st = store.lock().unwrap();
+                    st.settings.show_sidebar = msg.get("on").and_then(Value::as_bool).unwrap_or(true);
+                    st.save_settings();
+                }
+                self.for_all_windows(|app| {
+                    app.drawer_open = false;
+                    app.layout();
+                });
+            }
+            "sleep_all" => self.sleep_all_background_tabs(),
+            // Links from the side bar (more themes, release notes).
+            "open_url" => {
+                let url = s("url");
+                let allowed = ["https://chromewebstore.google.com/", "https://github.com/maddreer/oxide-browser/"];
+                if allowed.iter().any(|p| url.starts_with(p)) {
+                    self.new_tab(&url);
+                }
             }
             "set_bookmarks_bar" => {
                 {
@@ -2931,6 +3128,27 @@ impl App {
                 }
             }
             UserEvent::OpenTab(url) => {
+                // Right after launch, before the user has done anything, nothing should open tabs by itself.
+                // Some extensions (Dark Reader) open their help or welcome page at every start under WebView2.
+                if !self.user_acted && self.started_at.elapsed() < std::time::Duration::from_secs(20) {
+                    eprintln!("ignored a tab opened by itself at startup: {url}");
+                    return;
+                }
+                // Already open (in any window): go to it instead of opening it twice.
+                let same = |u: &str| u.trim_end_matches('/') == url.trim_end_matches('/');
+                if let Some(i) = self.tabs.iter().position(|t| same(&t.url)) {
+                    self.activate(i);
+                    return;
+                }
+                if let Some(k) = self.others.iter().position(|w| w.tabs.iter().any(|t| same(&t.url))) {
+                    self.swap_with(k);
+                    if let Some(i) = self.tabs.iter().position(|t| same(&t.url)) {
+                        self.activate(i);
+                    }
+                    self.window.set_focus();
+                    self.focused = self.window.id();
+                    return;
+                }
                 // A link opened from a private tab stays private.
                 let private = self.active_tab().map(|t| t.private).unwrap_or(false);
                 self.open_tab(&url, private);
@@ -3008,6 +3226,8 @@ impl App {
             UserEvent::TearMove(x, y) => self.tear_move(x, y),
             UserEvent::TearEnd(x, y) => self.tear_end(x, y),
             UserEvent::Tick(n) => {
+                // Keeps the tab counts that the side bar and task manager show up to date.
+                self.refresh_process_labels();
                 // A login that went through without the page changing at all: offer after a few seconds.
                 let waiting: Vec<usize> = (0..self.tabs.len())
                     .filter(|&i| self.tabs[i].pending_login.as_ref().map_or(false, |l| !l.ready && l.since.elapsed().as_secs() >= 6))
@@ -3230,6 +3450,8 @@ fn main() -> wry::Result<()> {
         f11: false,
         dl_panel: None,
         dl_panel_shown: false,
+        sidebar: None,
+        drawer_open: false,
         dl_panel_closed: None,
         others: Vec::new(),
         focused: window_id,
@@ -3237,6 +3459,8 @@ fn main() -> wry::Result<()> {
         tear: None,
         spare: None,
         want_spare: false,
+        started_at: std::time::Instant::now(),
+        user_acted: false,
         update_bar_hidden: false,
     };
     {
@@ -3283,6 +3507,8 @@ fn main() -> wry::Result<()> {
     } else if start_urls.is_empty() {
         app.new_tab(HOME);
     }
+    app.ensure_sidebar();
+    app.layout();
     for url in &start_urls {
         app.new_tab(url);
     }

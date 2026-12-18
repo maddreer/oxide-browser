@@ -548,6 +548,7 @@ fn settings(ctx: &PageContext) -> String {
 <h2>Appearance</h2>
 <div class="card">
   <label><input type="checkbox" id="bbar" {bbar}> Show bookmarks bar (Ctrl+Shift+B)</label>
+  <label style="display:block; margin-top:8px"><input type="checkbox" id="sidebar" {sidebar}> Show the side bar (Proxy &amp; VPN, Performance, Themes, Updates)</label>
 </div>
 <h2>New Tab page</h2>
 <div class="card">
@@ -617,6 +618,7 @@ fn settings(ctx: &PageContext) -> String {
         restore_on = if s.restore_session { "checked" } else { "" },
         restore_off = if s.restore_session { "" } else { "checked" },
         bbar = if s.show_bookmarks_bar { "checked" } else { "" },
+        sidebar = if s.show_sidebar { "checked" } else { "" },
         show_clock = if s.show_clock { "checked" } else { "" },
         mem_off = if s.memory_saver == "off" { "checked" } else { "" },
         mem_bal = if s.memory_saver != "off" && s.memory_saver != "maximum" { "checked" } else { "" },
@@ -700,6 +702,7 @@ document.getElementById('themes').addEventListener('click', e => {
   if (t.removeTheme) act('remove_theme', {id: t.removeTheme});
 });
 document.getElementById('bbar').addEventListener('change', e => act('set_bookmarks_bar', {on: e.target.checked}));
+document.getElementById('sidebar').addEventListener('change', e => act('set_sidebar', {on: e.target.checked}));
 document.getElementById('ytp').addEventListener('change', e => act('set_youtube_premium', {on: e.target.checked}));
 document.getElementById('se').addEventListener('change', e => act('set_search', {url: e.target.value}));
 document.getElementById('clear').addEventListener('click', () => { if (confirm('Clear all cookies, cache and site data? This signs you out of websites.')) act('clear_data'); });
@@ -1174,6 +1177,9 @@ mod tests {
         assert_eq!(display_url(HOME), "");
     }
 }
+
+/// The side bar and its drawer (served at /sidebar).
+pub const SIDEBAR_HTML: &str = include_str!("sidebar.html");
 
 /// The download panel that drops down under the toolbar's download button (served at /downloads-panel).
 pub const DOWNLOAD_PANEL_HTML: &str = r##"<!doctype html>

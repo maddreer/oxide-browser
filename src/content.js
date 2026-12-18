@@ -6,6 +6,13 @@
 
   const send = msg => { try { window.ipc.postMessage(JSON.stringify(msg)); } catch (e) {} };
 
+  // Tell Oxide once that the user has clicked or typed in a page (it ignores tabs that extensions try to open
+  // by themselves right after launch, before the user has done anything).
+  let told = false;
+  const acted = e => { if (!told && e.isTrusted) { told = true; send({ t: 'input' }); } };
+  window.addEventListener('pointerdown', acted, true);
+  window.addEventListener('keydown', acted, true);
+
   // Chrome's keyboard shortcuts while a web page has keyboard focus (same list as the toolbar).
   function shortcut(e) {
     const k = (e.key || '').toLowerCase(), c = e.ctrlKey && !e.altKey, cs = c && e.shiftKey;

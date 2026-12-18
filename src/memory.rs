@@ -112,6 +112,19 @@ fn cpu_percent(samples: &[(u32, bool, u64, u64)]) -> HashMap<u32, f32> {
     out
 }
 
+/// The PC's total RAM in bytes (0 if unknown).
+pub fn system_total() -> u64 {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        if GlobalMemoryStatusEx(&mut status).is_ok() {
+            return status.ullTotalPhys;
+        }
+    }
+    0
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     let mb = bytes as f64 / (1024.0 * 1024.0);
     if mb >= 1024.0 { format!("{:.1} GB", mb / 1024.0) } else { format!("{mb:.0} MB") }

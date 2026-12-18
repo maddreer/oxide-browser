@@ -19,6 +19,10 @@ unknown publisher because the installer isn't code-signed.
 
 ## Features
 
+- **Side bar** (Opera GX-style) down the left of the window, with live RAM use. Its drawer slides out with
+  **Proxy & VPN** (pick a mode, check your IP), **Performance** (a RAM gauge, memory saver, RAM limiter and
+  "Sleep background tabs now"), **Themes** (preview cards, one click to apply) and **Updates**. It can be hidden
+  in Settings → Appearance.
 - **Download indicator** like Chrome: the download button bounces when a download starts, shows a progress ring
   while files download, and flashes green (or red) when they finish. A panel drops down under it with recent
   downloads, live progress and speed; click a finished one to open it, or the folder icon to show it in its folder.

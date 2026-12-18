@@ -59,6 +59,8 @@ pub struct Settings {
     pub auto_update: bool,
     /// A version the user chose to skip.
     pub skipped_version: String,
+    /// The Opera GX-style side bar on the left (Proxy & VPN, Performance, Themes, Updates).
+    pub show_sidebar: bool,
 }
 
 impl Default for Settings {
@@ -90,6 +92,7 @@ impl Default for Settings {
             ram_hard_limit: false,
             auto_update: true,
             skipped_version: String::new(),
+            show_sidebar: true,
         }
     }
 }

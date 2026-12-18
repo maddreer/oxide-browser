@@ -1,0 +1,418 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<!-- Oxide's side bar: an icon rail down the left of the window, and a drawer that slides out of it with
+     Proxy & VPN, Performance (memory saver and RAM limiter), Themes and Updates. Opera GX-style. -->
+<style>
+  :root {
+    --bg: #16171c; --rail: #111216; --card: #1d1f26; --card2: #23252e; --line: #2c2f39; --text: #eceef3; --dim: #9497a6;
+    --accent: #ff7a45; --accent2: #ff3d6e; --good: #4cd68a; --warn: #ffb347;
+    --glow: 0 0 18px rgba(255, 106, 70, .45);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; color: var(--text);
+    font: 13px "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; user-select: none; }
+  button, input, select { font: inherit; color: inherit; }
+
+  /* ---------- Icon rail ---------- */
+  #rail { position: absolute; left: 0; top: 0; bottom: 0; width: 52px; background: var(--rail); border-right: 1px solid #1f2128;
+    display: flex; flex-direction: column; align-items: center; padding: 10px 0; gap: 6px; z-index: 2; }
+  .ri { position: relative; width: 38px; height: 38px; border: 0; border-radius: 11px; background: none; color: #a3a6b4;
+    display: grid; place-items: center; cursor: pointer; transition: background .15s, color .15s, transform .15s; }
+  .ri svg { width: 21px; height: 21px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .ri:hover { background: #1d1f26; color: #fff; transform: translateY(-1px); }
+  .ri.on { color: #fff; background: linear-gradient(135deg, rgba(255,122,69,.22), rgba(255,61,110,.18)); box-shadow: inset 0 0 0 1px rgba(255,122,69,.35); }
+  .ri.on::before { content: ""; position: absolute; left: -7px; top: 9px; bottom: 9px; width: 3px; border-radius: 2px;
+    background: linear-gradient(var(--accent), var(--accent2)); box-shadow: var(--glow); }
+  .ri .dot { position: absolute; top: 6px; right: 6px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
+    box-shadow: 0 0 0 2px var(--rail), var(--glow); display: none; animation: pulse 1.8s ease-in-out infinite; }
+  .ri.has-dot .dot { display: block; }
+  .ri .tip { position: absolute; left: 46px; white-space: nowrap; background: #000c; padding: 4px 8px; border-radius: 6px; font-size: 12px;
+    opacity: 0; pointer-events: none; transform: translateX(-4px); transition: .15s; z-index: 5; }
+  body:not(.open) .ri:hover .tip { opacity: 1; transform: none; }
+  #ram { font-size: 10px; color: var(--dim); text-align: center; line-height: 1.15; margin-top: -2px; font-variant-numeric: tabular-nums; }
+  #ram.warn { color: var(--warn); }
+  .spacer { flex: 1; }
+
+  /* ---------- Drawer ---------- */
+  #drawer { position: absolute; left: 52px; top: 0; bottom: 0; width: 392px; background: var(--bg); border-right: 1px solid var(--line);
+    box-shadow: 18px 0 40px rgba(0,0,0,.45); transform: translateX(-104%); opacity: .4;
+    transition: transform .26s cubic-bezier(.2,.9,.25,1), opacity .2s; display: flex; flex-direction: column; z-index: 1; }
+  body.open #drawer { transform: none; opacity: 1; }
+  #drawer::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 160px; pointer-events: none;
+    background: radial-gradient(80% 100% at 0% 0%, rgba(255,106,70,.13), transparent 70%); }
+  header { position: relative; padding: 18px 20px 10px; display: flex; align-items: flex-start; gap: 10px; }
+  header h1 { margin: 0; font-size: 19px; font-weight: 600; letter-spacing: -.2px; }
+  header p { margin: 3px 0 0; color: var(--dim); font-size: 12px; }
+  header .x { margin-left: auto; width: 30px; height: 30px; border: 0; border-radius: 8px; background: none; color: var(--dim); cursor: pointer; font-size: 15px; }
+  header .x:hover { background: var(--card2); color: #fff; }
+  #content { position: relative; flex: 1; overflow-y: auto; padding: 6px 16px 22px; }
+  #content::-webkit-scrollbar { width: 8px; } #content::-webkit-scrollbar-thumb { background: #2c2f39; border-radius: 4px; }
+  .panel > * { animation: rise .32s cubic-bezier(.2,.9,.25,1) both; }
+  .panel > *:nth-child(2) { animation-delay: .04s; } .panel > *:nth-child(3) { animation-delay: .08s; }
+  .panel > *:nth-child(4) { animation-delay: .12s; } .panel > *:nth-child(5) { animation-delay: .16s; } .panel > *:nth-child(n+6) { animation-delay: .2s; }
+
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+  .card h2 { margin: 0 0 4px; font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .card .sub { color: var(--dim); font-size: 12px; line-height: 1.45; }
+  .row { display: flex; align-items: center; gap: 10px; }
+  .row .grow { flex: 1; min-width: 0; }
+  .muted { color: var(--dim); }
+  .btn { border: 1px solid var(--line); background: var(--card2); border-radius: 9px; padding: 8px 14px; cursor: pointer; transition: .15s; }
+  .btn:hover { border-color: #3a3e4b; background: #2a2d37; }
+  .btn.primary { border: 0; color: #fff; background: linear-gradient(135deg, var(--accent), var(--accent2)); box-shadow: 0 4px 16px rgba(255,80,80,.25); }
+  .btn.primary:hover { filter: brightness(1.08); box-shadow: var(--glow); }
+  .btn.wide { width: 100%; }
+  .btn:disabled { opacity: .5; cursor: default; }
+  input[type=text] { width: 100%; background: #14151a; border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; outline: none; }
+  input[type=text]:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(255,122,69,.15); }
+  select { background: #14151a; border: 1px solid var(--line); border-radius: 9px; padding: 8px; outline: none; }
+  label.f { display: block; color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; margin: 10px 0 5px; }
+
+  /* Switch */
+  .sw { position: relative; width: 40px; height: 22px; flex: none; }
+  .sw input { opacity: 0; width: 0; height: 0; position: absolute; }
+  .sw span { position: absolute; inset: 0; border-radius: 11px; background: #343744; transition: .2s; cursor: pointer; }
+  .sw span::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: .2s cubic-bezier(.3,1.4,.5,1); }
+  .sw input:checked + span { background: linear-gradient(135deg, var(--accent), var(--accent2)); box-shadow: 0 0 12px rgba(255,90,80,.35); }
+  .sw input:checked + span::after { transform: translateX(18px); }
+
+  /* Segmented control */
+  .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; background: #14151a; border: 1px solid var(--line); border-radius: 11px; padding: 3px; position: relative; }
+  .seg button { border: 0; background: none; padding: 8px 4px; border-radius: 8px; cursor: pointer; color: var(--dim); position: relative; z-index: 1; transition: color .2s; }
+  .seg button.on { color: #fff; }
+  .seg .pill { position: absolute; top: 3px; bottom: 3px; border-radius: 8px; background: linear-gradient(135deg, var(--accent), var(--accent2));
+    box-shadow: var(--glow); transition: left .28s cubic-bezier(.3,1.2,.4,1), width .28s; }
+
+  /* Gauge */
+  .gauge { position: relative; width: 210px; height: 210px; margin: 2px auto 6px; }
+  .gauge svg { width: 100%; height: 100%; transform: rotate(135deg); }
+  .gauge .track { fill: none; stroke: #262833; stroke-width: 14; stroke-linecap: round; }
+  .gauge .val { fill: none; stroke: url(#g); stroke-width: 14; stroke-linecap: round; transition: stroke-dashoffset .8s cubic-bezier(.2,.9,.25,1); filter: drop-shadow(0 0 8px rgba(255,90,80,.55)); }
+  .gauge .mid { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; }
+  .gauge .big { font-size: 34px; font-weight: 600; letter-spacing: -1px; font-variant-numeric: tabular-nums; }
+  .gauge .of { color: var(--dim); font-size: 12px; margin-top: 2px; }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
+  .stat { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px; text-align: center; }
+  .stat b { display: block; font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .stat span { color: var(--dim); font-size: 11px; }
+  input[type=range] { -webkit-appearance: none; width: 100%; height: 6px; border-radius: 3px; background: #2a2c36; outline: none; margin: 12px 0 4px; }
+  input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 18px; height: 18px; border-radius: 50%; background: #fff; cursor: pointer;
+    box-shadow: 0 0 0 4px rgba(255,122,69,.35), var(--glow); }
+  input[type=range]:disabled { opacity: .4; }
+  .ticks { display: flex; justify-content: space-between; color: var(--dim); font-size: 10px; }
+  .big-val { font-size: 22px; font-weight: 600; background: linear-gradient(135deg, var(--accent), var(--accent2)); -webkit-background-clip: text; color: transparent; }
+
+  /* Proxy mode cards */
+  .modes { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .mode { border: 1px solid var(--line); background: var(--card); border-radius: 12px; padding: 11px; cursor: pointer; transition: .18s; text-align: left; }
+  .mode:hover { border-color: #3a3e4b; transform: translateY(-1px); }
+  .mode.on { border-color: transparent; background: linear-gradient(var(--card), var(--card)) padding-box, linear-gradient(135deg, var(--accent), var(--accent2)) border-box;
+    border: 1px solid transparent; box-shadow: 0 0 20px rgba(255,90,80,.15); }
+  .mode .ic { font-size: 18px; } .mode b { display: block; margin: 4px 0 2px; font-weight: 600; } .mode span { color: var(--dim); font-size: 11px; line-height: 1.35; }
+  .ipbox { display: flex; align-items: center; gap: 10px; padding: 12px; border-radius: 12px; background: #14151a; border: 1px dashed var(--line); min-height: 52px; }
+  .ipbox .flag { font-size: 22px; }
+  .banner { border-radius: 12px; padding: 12px; margin-bottom: 12px; display: flex; align-items: center; gap: 10px;
+    background: rgba(255,179,71,.1); border: 1px solid rgba(255,179,71,.4); }
+
+  /* Themes */
+  .themes { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .th { position: relative; border-radius: 13px; overflow: hidden; border: 1px solid var(--line); cursor: pointer; background: var(--card); transition: .18s; }
+  .th:hover { transform: translateY(-2px); border-color: #3a3e4b; }
+  .th.on { border-color: transparent; box-shadow: 0 0 0 2px var(--accent), var(--glow); }
+  .th .pv { height: 74px; position: relative; }
+  .th .pv .tb { position: absolute; left: 10px; top: 12px; width: 46%; height: 16px; border-radius: 6px 6px 0 0; }
+  .th .pv .ad { position: absolute; left: 0; right: 0; top: 28px; height: 18px; }
+  .th .pv .pg { position: absolute; left: 0; right: 0; top: 46px; bottom: 0; background: #0d0e11; opacity: .6; }
+  .th .nm { padding: 8px 10px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .th .ck { position: absolute; top: 8px; right: 8px; width: 22px; height: 22px; border-radius: 50%; display: none; place-items: center; color: #fff; font-size: 12px;
+    background: linear-gradient(135deg, var(--accent), var(--accent2)); box-shadow: var(--glow); }
+  .th.on .ck { display: grid; animation: pop .35s cubic-bezier(.3,1.6,.5,1); }
+  .th .rm { position: absolute; top: 6px; left: 6px; width: 22px; height: 22px; border: 0; border-radius: 6px; background: #000a; color: #fff;
+    display: none; cursor: pointer; font-size: 12px; }
+  .th:hover .rm { display: block; }
+
+  /* Updates */
+  .ver { text-align: center; padding: 10px 0 4px; }
+  .ver .logo { width: 76px; height: 76px; filter: drop-shadow(0 6px 22px rgba(255,100,60,.4)); animation: float 4s ease-in-out infinite; }
+  .ver .v { font-size: 26px; font-weight: 600; margin-top: 8px; letter-spacing: -.5px; }
+  .status { display: flex; align-items: center; gap: 8px; justify-content: center; color: var(--dim); margin: 4px 0 14px; }
+  .status .led { width: 9px; height: 9px; border-radius: 50%; background: var(--good); box-shadow: 0 0 10px var(--good); }
+  .status .led.busy { background: var(--accent); box-shadow: var(--glow); animation: pulse 1s infinite; }
+  .status .led.bad { background: #ff5c5c; box-shadow: 0 0 10px #ff5c5c; }
+  .prog { height: 8px; border-radius: 4px; background: #262833; overflow: hidden; margin: 6px 0 12px; }
+  .prog div { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width .4s; box-shadow: var(--glow); }
+  a.lnk { color: #ff9a70; cursor: pointer; text-decoration: none; } a.lnk:hover { text-decoration: underline; }
+
+  @keyframes rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+  @keyframes pulse { 50% { opacity: .45; } }
+  @keyframes pop { from { transform: scale(.3); } to { transform: none; } }
+  @keyframes float { 50% { transform: translateY(-5px); } }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style></head>
+<body>
+<div id="rail">
+  <button class="ri" data-p="network"><svg viewBox="0 0 24 24"><path d="M12 3l7.5 3v5.5c0 4.8-3.2 8.3-7.5 9.5-4.3-1.2-7.5-4.7-7.5-9.5V6z"/><path d="M9 12.5l2 2 4-4.5"/></svg><span class="tip">Proxy &amp; VPN</span></button>
+  <button class="ri" data-p="perf"><svg viewBox="0 0 24 24"><path d="M4.5 17a8.5 8.5 0 1 1 15 0"/><path d="M12 14l4.5-4.5"/><circle cx="12" cy="14" r="1.3"/></svg><span class="tip">Performance</span></button>
+  <div id="ram">…</div>
+  <button class="ri" data-p="themes"><svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18c1.2 0 1.8-.8 1.8-1.7 0-1.1-.9-1.4-.9-2.4 0-.9.7-1.6 1.6-1.6H17a4 4 0 0 0 4-4C21 6.6 17 3 12 3z"/><circle cx="7.5" cy="11" r="1.1"/><circle cx="10" cy="7" r="1.1"/><circle cx="14.5" cy="7" r="1.1"/></svg><span class="tip">Themes</span></button>
+  <button class="ri" data-p="updates"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4v4.5h-4.5"/><path d="M12 8v4.5l3 1.8"/></svg><span class="dot"></span><span class="tip">Updates</span></button>
+  <div class="spacer"></div>
+  <button class="ri" id="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span class="tip">Settings</span></button>
+</div>
+<div id="drawer">
+  <header><div><h1 id="title"></h1><p id="subtitle"></p></div><button class="x" id="close" title="Close (Esc)">✕</button></header>
+  <div id="content"></div>
+</div>
+<script>
+const send = (t, extra) => { try { window.ipc.postMessage(JSON.stringify(Object.assign({ t }, extra || {}))); } catch (e) {} };
+const act = (a, extra) => send('rb', Object.assign({ a }, extra || {}));
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const size = b => b >= 1073741824 ? (b / 1073741824).toFixed(b >= 10737418240 ? 0 : 1) + ' GB' : Math.round(b / 1048576) + ' MB';
+const LIMITS = [512, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384];
+const mbLabel = mb => mb >= 1024 ? (mb / 1024) + ' GB' : mb + ' MB';
+
+let data = null, panel = null, isOpen = false, openedAt = 0, poll = null, sig = '';
+
+const PANELS = {
+  network: { title: 'Proxy & VPN', sub: 'Choose how Oxide connects to the internet', render: renderNetwork },
+  perf: { title: 'Performance', sub: 'Memory saver and RAM limiter', render: renderPerf, live: livePerf },
+  themes: { title: 'Themes', sub: 'Make Oxide yours', render: renderThemes },
+  updates: { title: 'Updates', sub: 'Oxide Browser keeps itself up to date', render: renderUpdates, live: liveUpdates },
+};
+
+async function load() {
+  try { data = await (await fetch('/sidebar.json', { cache: 'no-store' })).json(); } catch (e) { return; }
+  // Rail: live RAM and the update dot.
+  const p = data.perf, lim = p.limitMb * 1048576;
+  $('ram').textContent = size(p.total);
+  $('ram').classList.toggle('warn', lim > 0 && p.total >= lim * 0.9);
+  document.querySelector('[data-p=updates]').classList.toggle('has-dot', ['available', 'downloading'].includes(data.update.phase));
+  if (!isOpen || !panel) return;
+  // Redraw the panel only when its settings changed (redrawing all the time made things jump); otherwise
+  // just update the live numbers.
+  const s = signature(panel);
+  if (s !== sig && !document.activeElement.matches('input[type=text]')) { sig = s; draw(false); }
+  else if (PANELS[panel].live) PANELS[panel].live();
+}
+function signature(p) {
+  const d = data;
+  if (p === 'network') return JSON.stringify(d.network);
+  if (p === 'perf') return JSON.stringify([d.perf.saver, d.perf.limitMb, d.perf.hard]);
+  if (p === 'themes') return JSON.stringify([d.theme, d.themes]);
+  if (p === 'updates') return JSON.stringify([d.update.phase, d.autoUpdate, d.update.version, d.update.error]);
+  return '';
+}
+function draw(animate) {
+  const P = PANELS[panel];
+  $('title').textContent = P.title;
+  $('subtitle').textContent = P.sub;
+  const c = $('content');
+  const top = c.scrollTop;
+  c.innerHTML = `<div class="panel">${P.render()}</div>`;
+  if (!animate) { c.querySelector('.panel').querySelectorAll(':scope > *').forEach(el => el.style.animation = 'none'); c.scrollTop = top; }
+  wire();
+  if (P.live) P.live();
+}
+
+async function open(p) {
+  document.querySelectorAll('.ri[data-p]').forEach(b => b.classList.toggle('on', b.dataset.p === p));
+  if (isOpen && panel === p) { close(); return; }
+  panel = p;
+  if (!isOpen) {
+    isOpen = true; openedAt = Date.now();
+    send('sb', { a: 'open' });          // Oxide widens the side bar over the page
+    await new Promise(r => setTimeout(r, 30));
+    document.body.classList.add('open'); // then the drawer slides out
+  }
+  await load();
+  sig = signature(p);
+  draw(true);
+  clearInterval(poll);
+  poll = setInterval(load, 1500);
+}
+function close() {
+  if (!isOpen) return;
+  isOpen = false;
+  clearInterval(poll);
+  document.body.classList.remove('open');
+  document.querySelectorAll('.ri[data-p]').forEach(b => b.classList.remove('on'));
+  setTimeout(() => { if (!isOpen) send('sb', { a: 'closed' }); }, 260);
+}
+document.querySelectorAll('.ri[data-p]').forEach(b => b.onclick = () => open(b.dataset.p));
+$('settings').onclick = () => { close(); send('sb', { a: 'settings' }); };
+$('close').onclick = close;
+window.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+// Clicking anywhere else in Oxide closes the drawer.
+window.addEventListener('blur', () => { if (isOpen && Date.now() - openedAt > 400) close(); });
+load();
+setInterval(() => { if (!isOpen) load(); }, 5000);
+
+// ---------- Performance ----------
+function renderPerf() {
+  const p = data.perf;
+  const modes = [['off', 'Off'], ['balanced', 'Balanced'], ['maximum', 'Maximum']];
+  const desc = { off: 'Tabs stay awake in the background.', balanced: 'Tabs you haven\'t used for 10 minutes go to sleep.', maximum: 'Tabs you haven\'t used for 2 minutes go to sleep. Best for low-end PCs.' };
+  const idx = Math.max(0, LIMITS.indexOf(p.limitMb));
+  return `
+  <div class="card" style="padding-top:18px">
+    <div class="gauge"><svg viewBox="0 0 200 200"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff7a45"/><stop offset="1" stop-color="#ff3d6e"/></linearGradient></defs>
+      <circle class="track" cx="100" cy="100" r="82" stroke-dasharray="386.4 515.2"/>
+      <circle class="val" id="gv" cx="100" cy="100" r="82" stroke-dasharray="386.4 515.2" stroke-dashoffset="386.4"/></svg>
+      <div class="mid"><div class="big" id="gbig">…</div><div class="of" id="gof"></div></div></div>
+  </div>
+  <div class="stats"><div class="stat"><b id="st-tabs">0</b><span>Tabs</span></div><div class="stat"><b id="st-sleep">0</b><span>Sleeping</span></div><div class="stat"><b id="st-unl">0</b><span>Unloaded</span></div></div>
+  <div class="card">
+    <h2>💤 Memory saver</h2>
+    <div class="seg" id="saver" style="margin-top:10px"><div class="pill"></div>${modes.map(([v, n]) => `<button data-v="${v}" class="${p.saver === v ? 'on' : ''}">${n}</button>`).join('')}</div>
+    <div class="sub" id="saverdesc" style="margin-top:8px">${desc[p.saver] || desc.balanced}</div>
+  </div>
+  <div class="card">
+    <div class="row"><div class="grow"><h2>🧠 RAM limiter</h2><div class="sub">Keeps Oxide under a memory limit by putting the tabs you used least to sleep.</div></div>
+      <label class="sw"><input type="checkbox" id="limon" ${p.limitMb ? 'checked' : ''}><span></span></label></div>
+    <div class="row" style="margin-top:12px"><span class="muted grow">Limit</span><span class="big-val" id="limval">${mbLabel(LIMITS[idx])}</span></div>
+    <input type="range" id="lim" min="0" max="${LIMITS.length - 1}" step="1" value="${idx}" ${p.limitMb ? '' : 'disabled'}>
+    <div class="ticks"><span>512 MB</span><span>4 GB</span><span>16 GB</span></div>
+    <div class="row" style="margin-top:14px"><div class="grow"><b>Hard limit</b><div class="sub">If sleeping isn't enough, unload tabs completely (they reload when clicked).</div></div>
+      <label class="sw"><input type="checkbox" id="hard" ${p.hard ? 'checked' : ''} ${p.limitMb ? '' : 'disabled'}><span></span></label></div>
+  </div>
+  <button class="btn primary wide" id="sleepall">⚡ Sleep background tabs now</button>`;
+}
+function livePerf() {
+  const p = data.perf, lim = p.limitMb * 1048576, base = lim || p.system || p.total * 2;
+  const frac = Math.min(1, p.total / base);
+  const gv = $('gv'); if (!gv) return;
+  gv.style.strokeDashoffset = String(386.4 * (1 - frac));
+  $('gbig').textContent = size(p.total);
+  $('gof').textContent = lim ? `of ${size(lim)} limit` : p.system ? `of ${size(p.system)} on this PC` : 'in use';
+  $('st-tabs').textContent = p.tabs; $('st-sleep').textContent = p.sleeping; $('st-unl').textContent = p.unloaded;
+  movePill();
+}
+function movePill() {
+  const seg = $('saver'); if (!seg) return;
+  const on = seg.querySelector('button.on') || seg.querySelector('button[data-v=balanced]');
+  const pill = seg.querySelector('.pill');
+  pill.style.left = on.offsetLeft + 'px'; pill.style.width = on.offsetWidth + 'px';
+}
+
+// ---------- Proxy & VPN ----------
+function renderNetwork() {
+  const n = data.network;
+  const modes = [
+    ['system', '🖥️', 'Windows settings', 'Follows Windows, including any VPN app you run.'],
+    ['direct', '⚡', 'No proxy', 'Connect directly, ignoring Windows\' proxy.'],
+    ['manual', '🛰️', 'Proxy server', 'Your own HTTP, HTTPS or SOCKS5 proxy.'],
+    ['tor', '🧅', 'Tor', 'Through Tor Browser or the Tor service.'],
+  ];
+  const restart = n.restartNeeded ? `<div class="banner"><span style="font-size:18px">↻</span><div class="grow">Restart Oxide to use these settings. Your tabs will reopen.</div><button class="btn primary" id="restart">Restart</button></div>` : '';
+  return `${restart}
+  <div class="card">
+    <h2>🌐 Your connection</h2>
+    <div class="ipbox" id="ipbox"><span class="flag">🔎</span><div class="grow"><b>Check what websites see</b><div class="sub">Your IP address and rough location</div></div><button class="btn" id="checkip">Check</button></div>
+  </div>
+  <div class="modes">${modes.map(([v, ic, nm, d]) => `<button class="mode ${n.mode === v ? 'on' : ''}" data-mode="${v}"><span class="ic">${ic}</span><b>${nm}</b><span>${d}</span></button>`).join('')}</div>
+  <div class="card" id="manualbox" style="margin-top:12px; ${n.mode === 'manual' ? '' : 'display:none'}">
+    <h2>Proxy server</h2>
+    <div class="row" style="margin-top:6px"><select id="scheme">${['http', 'https', 'socks5'].map(v => `<option value="${v}" ${n.scheme === v ? 'selected' : ''}>${v.toUpperCase()}</option>`).join('')}</select>
+      <input type="text" id="host" placeholder="Address" value="${esc(n.host)}" style="flex:1"><input type="text" id="port" placeholder="Port" value="${esc(n.port)}" style="width:72px"></div>
+    <label class="f">Skip the proxy for</label><input type="text" id="bypass" placeholder="*.local, 192.168.*" value="${esc(n.bypass)}">
+  </div>
+  <div class="card" id="torbox" style="margin-top:12px; ${n.mode === 'tor' ? '' : 'display:none'}">
+    <h2>Tor</h2><div class="row" style="margin-top:6px"><span class="grow sub">9150 for Tor Browser, 9050 for the Tor service</span><input type="text" id="torport" value="${esc(n.torPort)}" style="width:80px"></div>
+  </div>
+  <div class="card" style="margin-top:12px">
+    <div class="row"><div class="grow"><b>WebRTC leak protection</b><div class="sub">Stops video-call features from revealing your real IP while a proxy is on.</div></div><label class="sw"><input type="checkbox" id="webrtc" ${n.webrtc ? 'checked' : ''}><span></span></label></div>
+    <div class="row" style="margin-top:12px"><div class="grow"><b>SmartScreen</b><div class="sub">Warn about phishing and dangerous downloads.</div></div><label class="sw"><input type="checkbox" id="smart" ${n.smartscreen ? 'checked' : ''}><span></span></label></div>
+  </div>
+  <button class="btn primary wide" id="savenet">Save</button>`;
+}
+function saveNetwork(mode) {
+  const v = id => ($(id) ? $(id).value.trim() : '');
+  act('set_network', { mode: mode || (document.querySelector('.mode.on') || {}).dataset?.mode || data.network.mode,
+    scheme: v('scheme') || data.network.scheme, host: v('host'), port: v('port'), bypass: v('bypass'),
+    tor_port: v('torport') || data.network.torPort, webrtc: $('webrtc') ? $('webrtc').checked : true });
+  setTimeout(load, 250);
+}
+
+// ---------- Themes ----------
+function renderThemes() {
+  const card = (id, name, frame, toolbar) => `<div class="th ${data.theme === id ? 'on' : ''}" data-theme="${esc(id)}">
+      <div class="pv" style="background:${esc(frame)}"><div class="tb" style="background:${esc(toolbar)}"></div><div class="ad" style="background:${esc(toolbar)}"></div><div class="pg"></div></div>
+      <div class="nm">${esc(name)}</div><span class="ck">✓</span>${id ? `<button class="rm" data-rm="${esc(id)}" title="Remove">✕</button>` : ''}</div>`;
+  return `<div class="themes">${card('', 'Oxide Dark', '#1b1c21', '#23252d')}${data.themes.map(t => card(t.id, t.name, t.frame, t.toolbar)).join('')}</div>
+  <div class="card" style="margin-top:12px"><h2>🎨 More themes</h2><div class="sub">Oxide works with Chrome Web Store themes. Open a theme there and click <b>Add to Chrome</b>.</div>
+    <button class="btn primary wide" id="getthemes" style="margin-top:10px">Browse themes</button></div>`;
+}
+
+// ---------- Updates ----------
+function renderUpdates() {
+  return `<div class="ver"><img class="logo" src="/logo.png" alt=""><div class="v">Oxide Browser ${esc(data.version)}</div></div>
+  <div class="status" id="ustatus"></div>
+  <div id="uprog"></div>
+  <div class="card"><div class="row"><div class="grow"><b>Check automatically</b><div class="sub">Oxide always asks before installing anything.</div></div>
+    <label class="sw"><input type="checkbox" id="auto" ${data.autoUpdate ? 'checked' : ''}><span></span></label></div></div>
+  <div id="uact"></div>
+  <p class="sub" style="text-align:center; margin-top:14px">Updates come from Oxide's GitHub releases and are checked against GitHub's fingerprint before they run.<br><a class="lnk" id="notes">Release notes</a></p>`;
+}
+function liveUpdates() {
+  const u = data.update, st = $('ustatus'); if (!st) return;
+  const text = { idle: ['', 'Up to date as far as we know'], checking: ['busy', 'Checking for updates…'], uptodate: ['', 'You\'re up to date'],
+    available: ['busy', `Version ${esc(u.version)} is available`], downloading: ['busy', `Downloading ${esc(u.version)}… ${u.progress || 0}%`],
+    installing: ['busy', 'Installing. Oxide will restart…'], failed: ['bad', `Update failed: ${esc(u.error)}`] }[u.phase] || ['', ''];
+  st.innerHTML = `<span class="led ${text[0]}"></span>${text[1]}`;
+  $('uprog').innerHTML = u.phase === 'downloading' || u.phase === 'installing' ? `<div class="prog"><div style="width:${u.phase === 'installing' ? 100 : (u.progress || 0)}%"></div></div>` : '';
+  const btn = u.phase === 'available' ? `<button class="btn primary wide" id="uinstall">⬆ Update to ${esc(u.version)}</button>`
+    : ['downloading', 'installing', 'checking'].includes(u.phase) ? '' : `<button class="btn wide" id="ucheck">Check for updates</button>`;
+  if ($('uact').dataset.btn !== btn) { $('uact').dataset.btn = btn; $('uact').innerHTML = btn; wire(); }
+}
+
+// ---------- Wiring ----------
+function wire() {
+  const on = (id, ev, fn) => { const el = $(id); if (el && !el['_w' + ev]) { el['_w' + ev] = 1; el.addEventListener(ev, fn); } };
+  // Performance
+  document.querySelectorAll('#saver button').forEach(b => b.onclick = () => {
+    document.querySelectorAll('#saver button').forEach(x => x.classList.toggle('on', x === b));
+    movePill(); act('set_memory_saver', { mode: b.dataset.v }); setTimeout(load, 250);
+  });
+  const ramSave = () => { const enabled = $('limon').checked; act('set_ram_limit', { mb: enabled ? LIMITS[+$('lim').value] : 0, hard: $('hard').checked }); setTimeout(load, 250); };
+  on('limon', 'change', ramSave); on('hard', 'change', ramSave); on('lim', 'change', ramSave);
+  on('lim', 'input', () => { $('limval').textContent = mbLabel(LIMITS[+$('lim').value]); });
+  on('sleepall', 'click', () => { act('sleep_all'); const b = $('sleepall'); b.textContent = '✓ Background tabs are asleep'; setTimeout(load, 600); });
+  // Network
+  document.querySelectorAll('.mode').forEach(m => m.onclick = () => {
+    document.querySelectorAll('.mode').forEach(x => x.classList.toggle('on', x === m));
+    $('manualbox').style.display = m.dataset.mode === 'manual' ? '' : 'none';
+    $('torbox').style.display = m.dataset.mode === 'tor' ? '' : 'none';
+    if (m.dataset.mode === 'system' || m.dataset.mode === 'direct') saveNetwork(m.dataset.mode);
+  });
+  on('savenet', 'click', () => saveNetwork());
+  on('webrtc', 'change', () => saveNetwork());
+  on('smart', 'change', e => { act('set_smartscreen', { on: e.target.checked }); setTimeout(load, 250); });
+  on('restart', 'click', () => act('restart_browser'));
+  on('checkip', 'click', async () => {
+    const box = $('ipbox'); box.innerHTML = '<span class="flag">⏳</span><div class="grow">Checking…</div>';
+    try {
+      const r = await (await fetch('https://get.geojs.io/v1/ip/geo.json', { cache: 'no-store' })).json();
+      const flag = (r.country_code || '').toUpperCase().replace(/./g, c => String.fromCodePoint(127397 + c.charCodeAt(0)));
+      box.innerHTML = `<span class="flag">${flag || '🌐'}</span><div class="grow"><b>${esc(r.ip)}</b><div class="sub">${esc([r.city, r.region, r.country].filter(Boolean).join(', '))}</div></div><button class="btn" id="checkip">Again</button>`;
+    } catch (e) {
+      box.innerHTML = '<span class="flag">⚠️</span><div class="grow"><b>Couldn\'t reach the internet</b><div class="sub">Check the proxy address and port.</div></div><button class="btn" id="checkip">Retry</button>';
+    }
+    wire();
+  });
+  // Themes
+  document.querySelectorAll('.th').forEach(t => t.onclick = e => {
+    const rm = e.target.closest('[data-rm]');
+    if (rm) { e.stopPropagation(); if (rm.dataset.sure) { act('remove_theme', { id: rm.dataset.rm }); setTimeout(load, 300); } else { rm.dataset.sure = 1; rm.textContent = '?'; rm.title = 'Click again to remove'; } return; }
+    document.querySelectorAll('.th').forEach(x => x.classList.toggle('on', x === t));
+    act('set_theme', { id: t.dataset.theme }); setTimeout(load, 300);
+  });
+  on('getthemes', 'click', () => act('open_url', { url: 'https://chromewebstore.google.com/category/themes' }));
+  // Updates
+  on('auto', 'change', e => { act('set_auto_update', { on: e.target.checked }); setTimeout(load, 250); });
+  on('ucheck', 'click', () => { act('check_updates'); setTimeout(load, 300); });
+  on('uinstall', 'click', () => { act('install_update'); setTimeout(load, 300); });
+  on('notes', 'click', () => act('open_url', { url: 'https://github.com/maddreer/oxide-browser/releases' }));
+}
+</script>
+</body></html>
