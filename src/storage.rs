@@ -157,6 +157,14 @@ pub struct Download {
     /// "Downloading", "Done" or "Failed"
     pub state: String,
     pub time: u64,
+    /// This session's id for the download (0 for older ones).
+    #[serde(default)]
+    pub id: u64,
+    /// Size in bytes (0 if the server didn't say) and how much has arrived.
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub received: u64,
 }
 
 impl Store {

@@ -57,6 +57,23 @@
     cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0 6px; gap: 4px; }
   .b:hover:not(:disabled) { background: #2b2e37; }
   .b:disabled { opacity: .3; cursor: default; }
+  /* Download button: a ring shows progress while files download; it bounces when one starts and flashes when done. */
+  #downloads { position: relative; }
+  #downloads .dlring { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); pointer-events: none;
+                       opacity: 0; transition: opacity .2s; fill: none; stroke-width: 2.5; }
+  #downloads.active .dlring { opacity: 1; }
+  #downloads .dlring .track { stroke: rgba(255,255,255,.14); }
+  #downloads .dlring .fill { stroke: #6d8bff; stroke-linecap: round; stroke-dasharray: 94.25; stroke-dashoffset: 94.25;
+                             transition: stroke-dashoffset .3s; }
+  #downloads.unknown .dlring .fill { stroke-dashoffset: 70; animation: dlspin 1s linear infinite; transform-origin: 18px 18px; }
+  #downloads.active > svg:first-child { color: #8fa8ff; }
+  #downloads.bounce > svg:first-child { animation: dlbounce .6s ease 2; }
+  #downloads.done { animation: dldone 1.4s ease; }
+  #downloads.failed { animation: dlfail 1.4s ease; }
+  @keyframes dlbounce { 0%,100% { transform: translateY(0); } 40% { transform: translateY(3px); } 70% { transform: translateY(-1px); } }
+  @keyframes dlspin { to { transform: rotate(360deg); } }
+  @keyframes dldone { 0%,60% { background: rgba(70,200,130,.28); color: #7ee0a8; } 100% { background: transparent; } }
+  @keyframes dlfail { 0%,60% { background: rgba(230,80,80,.28); color: #ff8a8a; } 100% { background: transparent; } }
   #mem { font-size: 12px; padding: 0 8px; opacity: .8; font-variant-numeric: tabular-nums; white-space: nowrap; }
   #mem:empty { display: none; }
   #mem.warn { color: #ffb347; opacity: 1; }
@@ -135,7 +152,7 @@
   <button class="b" id="bookmarks" title="Bookmarks"><svg viewBox="0 0 24 24"><path d="M6 3h12v18l-6-4-6 4z"/></svg></button>
   <button class="b" id="history" title="History"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></button>
   <button class="b" id="extensions" title="Extensions"><svg viewBox="0 0 24 24"><path d="M9 3h4v3a2 2 0 1 0 4 0V3h4v8h-3a2 2 0 1 0 0 4h3v6H3V11h3a2 2 0 1 0 0-4H3V3z"/></svg></button>
-  <button class="b" id="downloads" title="Downloads (Ctrl+J)"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg></button>
+  <button class="b" id="downloads" title="Downloads (Ctrl+J)"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg><svg class="dlring" viewBox="0 0 36 36"><circle class="track" cx="18" cy="18" r="15"/><circle class="fill" cx="18" cy="18" r="15"/></svg></button>
   <button class="b" id="passwords" title="Passwords"><svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3M15 8l2 2"/></svg></button>
   <button class="b" id="settings" title="Settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0-1.2-2.9H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 2.9-1.2V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0 1.2 2.9H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.2 1.4z"/></svg></button>
 </div>
@@ -412,7 +429,23 @@ $('store').onclick = () => send('install_ext');
 $('shield').onclick = () => send('shield');
 window.rbMemory = (text, warn) => { $('mem').textContent = text; $('mem').classList.toggle('warn', !!warn); };
 $('mem').onclick = () => send('key', { k: 'taskmgr' });
-for (const page of ['bookmarks', 'history', 'downloads', 'passwords', 'extensions', 'settings']) $(page).onclick = () => send('open', { url: 'oxide://' + page });
+for (const page of ['bookmarks', 'history', 'passwords', 'extensions', 'settings']) $(page).onclick = () => send('open', { url: 'oxide://' + page });
+// Download button: opens the download panel.
+$('downloads').onclick = () => send('dl_toggle');
+window.rbDl = (active, pct, event) => {
+  const b = $('downloads');
+  b.classList.toggle('active', active > 0);
+  b.classList.toggle('unknown', active > 0 && pct < 0);
+  b.querySelector('.fill').style.strokeDashoffset = String(94.25 * (1 - Math.max(0, pct) / 100));
+  b.title = active ? `Downloading ${active} file${active > 1 ? 's' : ''}${pct >= 0 ? ' · ' + pct + '%' : ''}` : 'Downloads (Ctrl+J)';
+  if (event === 'start' || event === 'done' || event === 'failed') {
+    const cls = event === 'start' ? 'bounce' : event;
+    b.classList.remove('bounce', 'done', 'failed');
+    void b.offsetWidth; // restart the animation
+    b.classList.add(cls);
+    setTimeout(() => b.classList.remove(cls), 1500);
+  }
+};
 
 const addr = $('addr');
 let suggestions = [], sel = -1, typed = '';

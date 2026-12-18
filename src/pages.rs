@@ -1149,3 +1149,100 @@ mod tests {
         assert_eq!(display_url(HOME), "");
     }
 }
+
+/// The download panel that drops down under the toolbar's download button (served at /downloads-panel).
+pub const DOWNLOAD_PANEL_HTML: &str = r##"<!doctype html>
+<html><head><meta charset="utf-8"><style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #202228; color: #e8e8ec; font: 13px "Segoe UI", system-ui, sans-serif;
+               overflow: hidden; user-select: none; }
+  body { border: 1px solid #3a3d48; border-radius: 10px; display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; padding: 10px 12px 6px 14px; font-weight: 600; font-size: 14px; }
+  header span { flex: 1; }
+  header button { background: none; border: 0; color: #aab; font-size: 15px; cursor: pointer; border-radius: 6px; width: 26px; height: 26px; }
+  header button:hover { background: #2d3038; color: #fff; }
+  #list { flex: 1; overflow-y: auto; padding: 0 6px; }
+  .row { display: flex; gap: 10px; align-items: center; padding: 8px; border-radius: 8px; cursor: default; animation: in .25s ease-out; }
+  .row:hover { background: #2a2d35; }
+  .row.done { cursor: pointer; }
+  .icon { width: 34px; height: 34px; border-radius: 8px; background: #2d3240; display: grid; place-items: center; flex: none; font-size: 11px;
+          font-weight: 700; color: #9fb4ff; letter-spacing: .02em; }
+  .row.failed .icon { background: #3b2629; color: #ff8a8a; }
+  .row.done .icon { background: #23352d; color: #7ee0a8; }
+  .info { flex: 1; min-width: 0; }
+  .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row.missing .name { text-decoration: line-through; opacity: .6; }
+  .sub { color: #9a9cab; font-size: 12px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar { height: 4px; background: #34374a; border-radius: 2px; margin-top: 6px; overflow: hidden; }
+  .bar div { height: 100%; background: #6d8bff; border-radius: 2px; transition: width .3s; }
+  .bar.unknown div { width: 30% !important; animation: slide 1.1s linear infinite; }
+  .acts { display: flex; gap: 2px; flex: none; }
+  .acts button { background: none; border: 0; color: #b9bccb; cursor: pointer; border-radius: 6px; padding: 5px 7px; font: inherit; font-size: 12px; }
+  .acts button:hover { background: #363a46; color: #fff; }
+  footer { border-top: 1px solid #30333d; padding: 8px 14px; }
+  footer a { color: #8fa8ff; cursor: pointer; text-decoration: none; }
+  footer a:hover { text-decoration: underline; }
+  .empty { color: #9a9cab; padding: 18px 8px; text-align: center; }
+  @keyframes in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+  @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+</style></head><body>
+<header><span>Recent downloads</span><button id="close" title="Close">✕</button></header>
+<div id="list"></div>
+<footer><a id="all">See all downloads</a></footer>
+<script>
+const send = (t, extra) => window.ipc.postMessage(JSON.stringify(Object.assign({ t }, extra || {})));
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const size = b => b >= 1073741824 ? (b / 1073741824).toFixed(1) + ' GB' : b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : b >= 1024 ? Math.round(b / 1024) + ' KB' : b + ' B';
+const seen = {};      // id → [time, bytes], for download speed
+let timer = null, hideTimer = null, hovering = false;
+
+function row(d) {
+  const ext = (d.name.match(/\.([a-z0-9]{1,4})$/i) || [, 'FILE'])[1].toUpperCase();
+  let sub = '', bar = '';
+  if (d.state === 'Downloading') {
+    const now = Date.now(), prev = seen[d.id];
+    let speed = '';
+    if (prev && now > prev[0]) { const bps = (d.received - prev[1]) * 1000 / (now - prev[0]); if (bps > 0) speed = ' · ' + size(bps) + '/s'; }
+    if (!prev || now - prev[0] > 900) seen[d.id] = [now, d.received];
+    sub = d.total ? `${size(d.received)} of ${size(d.total)}${speed}` : `${size(d.received)}${speed}`;
+    const pct = d.total ? Math.min(100, d.received * 100 / d.total) : 0;
+    bar = `<div class="bar ${d.total ? '' : 'unknown'}"><div style="width:${pct}%"></div></div>`;
+  } else if (d.state === 'Done') {
+    sub = d.exists ? `${d.total ? size(d.total) + ' · ' : ''}${esc(d.host || 'Done')}` : 'Deleted or moved';
+  } else {
+    sub = 'Failed';
+  }
+  const cls = d.state === 'Done' ? (d.exists ? 'done' : 'missing') : d.state === 'Failed' ? 'failed' : '';
+  const acts = d.state === 'Done' && d.exists
+    ? `<div class="acts"><button data-a="dl_show" title="Show in folder">📁</button></div>` : '';
+  return `<div class="row ${cls}" data-path="${esc(d.path)}"><div class="icon">${esc(ext)}</div>
+    <div class="info"><div class="name">${esc(d.name || 'Download')}</div><div class="sub">${sub}</div>${bar}</div>${acts}</div>`;
+}
+async function load() {
+  try {
+    const list = await (await fetch('/downloads.json', { cache: 'no-store' })).json();
+    document.getElementById('list').innerHTML = list.length ? list.map(row).join('') : '<div class="empty">No downloads yet</div>';
+  } catch (e) {}
+}
+// Opened by Oxide. auto: a download just started, so hide again after a while unless the mouse is here.
+window.rbPanelOpen = auto => {
+  load();
+  clearInterval(timer);
+  timer = setInterval(load, 500);
+  clearTimeout(hideTimer);
+  if (auto) hideTimer = setTimeout(() => { if (!hovering) close(); }, 6000);
+};
+function close() { clearInterval(timer); clearTimeout(hideTimer); send('dl_panel_close'); }
+document.body.addEventListener('mouseenter', () => { hovering = true; clearTimeout(hideTimer); });
+document.body.addEventListener('mouseleave', () => { hovering = false; });
+window.addEventListener('blur', () => close());
+window.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+document.getElementById('close').onclick = close;
+document.getElementById('all').onclick = () => send('dl_all');
+document.getElementById('list').addEventListener('click', e => {
+  const r = e.target.closest('.row'); if (!r) return;
+  const b = e.target.closest('button[data-a]');
+  if (b) send(b.dataset.a, { path: r.dataset.path });
+  else if (r.classList.contains('done')) send('dl_open', { path: r.dataset.path });
+});
+</script></body></html>"##;

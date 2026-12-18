@@ -818,3 +818,71 @@ pub fn refresh_process_labels(
         )));
     }
 }
+
+use crate::DownloadEvent;
+
+/// Tracks this tab's downloads with live progress (wry only reports start and finish). WebView2's own
+/// download pop-up is hidden; Oxide shows its own indicator and panel instead.
+pub fn watch_downloads(webview: &WebView, report: impl Fn(DownloadEvent) + Clone + 'static) -> windows::core::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    unsafe {
+        let core4 = webview.webview().cast::<ICoreWebView2_4>()?;
+        let mut token = 0i64;
+        core4.add_DownloadStarting(
+            &DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let op = args.DownloadOperation()?;
+                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let mut uri = PWSTR::null();
+                op.Uri(&mut uri)?;
+                let mut path = PWSTR::null();
+                args.ResultFilePath(&mut path)?;
+                let mut total = 0i64;
+                let _ = op.TotalBytesToReceive(&mut total);
+                args.SetHandled(true)?;
+                report(DownloadEvent::Started { id, url: take_pwstr(uri), path: take_pwstr(path), total: total.max(0) as u64 });
+
+                // Progress, at most about 8 times a second.
+                let r = report.clone();
+                let last = std::cell::Cell::new(std::time::Instant::now() - std::time::Duration::from_secs(1));
+                let mut t1 = 0i64;
+                op.add_BytesReceivedChanged(
+                    &BytesReceivedChangedEventHandler::create(Box::new(move |op, _| {
+                        let Some(op) = op else { return Ok(()) };
+                        if last.get().elapsed() < std::time::Duration::from_millis(120) {
+                            return Ok(());
+                        }
+                        last.set(std::time::Instant::now());
+                        let (mut received, mut total) = (0i64, 0i64);
+                        op.BytesReceived(&mut received)?;
+                        let _ = op.TotalBytesToReceive(&mut total);
+                        r(DownloadEvent::Progress { id, received: received.max(0) as u64, total: total.max(0) as u64 });
+                        Ok(())
+                    })),
+                    &mut t1,
+                )?;
+                let r = report.clone();
+                let mut t2 = 0i64;
+                op.add_StateChanged(
+                    &StateChangedEventHandler::create(Box::new(move |op, _| {
+                        let Some(op) = op else { return Ok(()) };
+                        let mut state = COREWEBVIEW2_DOWNLOAD_STATE::default();
+                        op.State(&mut state)?;
+                        if state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+                            return Ok(());
+                        }
+                        let mut path = PWSTR::null();
+                        op.ResultFilePath(&mut path)?;
+                        r(DownloadEvent::Done { id, path: take_pwstr(path), ok: state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED });
+                        Ok(())
+                    })),
+                    &mut t2,
+                )?;
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+    Ok(())
+}

@@ -113,8 +113,8 @@ enum UserEvent {
     Fullscreen(u32, bool),
     /// Links from another app (or a second start of Oxide).
     External(Vec<String>),
-    DownloadStarted { url: String, path: String },
-    DownloadDone { url: String, path: Option<PathBuf>, ok: bool },
+    /// A download started, moved on or finished.
+    Download(DownloadEvent),
     FindCount(String, u64),
     /// Every 5 seconds: update the memory figure; every 30: check which background tabs should sleep.
     Tick(u64),
@@ -212,6 +212,11 @@ struct App {
     /// A page is fullscreen (video) / F11 fullscreen.
     page_fullscreen: bool,
     f11: bool,
+    /// The download panel (made the first time it's shown), and whether it's showing.
+    dl_panel: Option<WebView>,
+    dl_panel_shown: bool,
+    /// When a download panel last closed (clicking the button that closed it shouldn't reopen it).
+    dl_panel_closed: Option<std::time::Instant>,
     /// Oxide's other windows. The fields above (window, toolbar, tabs…) belong to the window being worked on;
     /// `make_current_*` swaps another window's state in.
     others: Vec<WinState>,
@@ -240,6 +245,13 @@ struct Tear {
     opening: bool,
 }
 
+/// Download events, from WebView2 (with progress) or, elsewhere, from wry.
+pub enum DownloadEvent {
+    Started { id: u64, url: String, path: String, total: u64 },
+    Progress { id: u64, received: u64, total: u64 },
+    Done { id: u64, path: String, ok: bool },
+}
+
 /// One browser window's own state (see `App::others`).
 struct WinState {
     window: Window,
@@ -250,6 +262,8 @@ struct WinState {
     suggest_rows: usize,
     page_fullscreen: bool,
     f11: bool,
+    dl_panel: Option<WebView>,
+    dl_panel_shown: bool,
 }
 
 struct PendingWindow {
@@ -401,6 +415,33 @@ fn serve_internal(shared: &Shared, request: Request<Vec<u8>>) -> Response<Cow<'s
             .body(Cow::Borrowed(TOOLBAR_HTML.as_bytes()))
             .unwrap();
     }
+    // The download panel and its list (most recent first, with live progress).
+    if path == "/downloads-panel" {
+        return Response::builder()
+            .header("Content-Type", "text/html; charset=utf-8")
+            .body(Cow::Borrowed(pages::DOWNLOAD_PANEL_HTML.as_bytes()))
+            .unwrap();
+    }
+    if path == "/downloads.json" {
+        let list = shared.downloads.lock().unwrap();
+        let recent: Vec<Value> = list
+            .iter()
+            .rev()
+            .take(5)
+            .map(|d| {
+                let name = std::path::Path::new(&d.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let host = url::Url::parse(&d.url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
+                json!({"id": d.id, "name": name, "path": d.path, "state": d.state, "received": d.received, "total": d.total,
+                       "host": host, "exists": d.state != "Done" || std::path::Path::new(&d.path).exists()})
+            })
+            .collect();
+        let json = serde_json::to_vec(&recent).unwrap_or_default();
+        return Response::builder()
+            .header("Content-Type", "application/json")
+            .header("Cache-Control", "no-store")
+            .body(Cow::Owned(json))
+            .unwrap();
+    }
     // Live numbers for the task manager page.
     if path == "/memory.json" {
         let labels = shared.procs.lock().unwrap().clone();
@@ -519,6 +560,156 @@ impl App {
         }
     }
 
+    // ---- Downloads ---------------------------------------------------------------------------
+
+    fn on_download(&mut self, event: DownloadEvent) {
+        match event {
+            DownloadEvent::Started { id, url, path, total } => {
+                {
+                    let mut list = self.shared.downloads.lock().unwrap();
+                    list.push(storage::Download { url, path, state: "Downloading".into(), time: storage::now(), id, total, received: 0 });
+                    if list.len() > 300 {
+                        list.remove(0);
+                    }
+                    self.shared.store.lock().unwrap().save_downloads(&list);
+                }
+                self.reload_internal_pages("downloads");
+                self.dl_indicator("start");
+                // Like Chrome: the panel drops down by itself for a few seconds.
+                self.show_dl_panel(true);
+            }
+            DownloadEvent::Progress { id, received, total } => {
+                if let Some(d) = self.shared.downloads.lock().unwrap().iter_mut().rev().find(|d| d.id == id) {
+                    d.received = received;
+                    if total > 0 {
+                        d.total = total;
+                    }
+                }
+                self.dl_indicator("");
+            }
+            DownloadEvent::Done { id, path, ok } => {
+                {
+                    let mut list = self.shared.downloads.lock().unwrap();
+                    if let Some(d) = list.iter_mut().rev().find(|d| d.id == id && d.state == "Downloading") {
+                        d.state = if ok { "Done".into() } else { "Failed".into() };
+                        d.time = storage::now();
+                        if !path.is_empty() {
+                            d.path = path;
+                        }
+                        if ok {
+                            if d.total == 0 {
+                                d.total = std::fs::metadata(&d.path).map(|m| m.len()).unwrap_or(0);
+                            }
+                            d.received = d.total;
+                        }
+                    }
+                    self.shared.store.lock().unwrap().save_downloads(&list);
+                }
+                self.reload_internal_pages("downloads");
+                self.dl_indicator(if ok { "done" } else { "failed" });
+            }
+        }
+    }
+
+    /// Overall progress of downloads still running: (how many, percent or -1 when sizes aren't known).
+    fn dl_progress(&self) -> (usize, i64) {
+        let list = self.shared.downloads.lock().unwrap();
+        let active: Vec<_> = list.iter().filter(|d| d.state == "Downloading").collect();
+        let (got, total) = active.iter().fold((0u64, 0u64), |(g, t), d| (g + d.received, t + d.total));
+        let pct = if active.is_empty() || total == 0 || active.iter().any(|d| d.total == 0) { -1 } else { (got * 100 / total) as i64 };
+        (active.len(), pct)
+    }
+
+    /// Updates the download button in every window: progress ring, and a bounce / flash for `event`.
+    fn dl_indicator(&mut self, event: &str) {
+        let (active, pct) = self.dl_progress();
+        let js = format!("window.rbDl && rbDl({active}, {pct}, {})", json!(event));
+        self.for_all_windows(|app| {
+            let _ = app.toolbar.evaluate_script(&js);
+        });
+    }
+
+    /// Where the download panel goes: under the download button, at the right.
+    fn dl_panel_rect(&self) -> Rect {
+        let (w, h) = self.logical_size();
+        let rows = self.shared.downloads.lock().unwrap().len().clamp(1, 5) as f64;
+        let height = (rows * 64.0 + 96.0).min(h - TOOLBAR_HEIGHT - 10.0).max(120.0);
+        let width = 380.0f64.min(w - 20.0);
+        Rect {
+            position: LogicalPosition::new((w - width - 10.0).max(0.0), TOOLBAR_HEIGHT - 4.0).into(),
+            size: LogicalSize::new(width, height).into(),
+        }
+    }
+
+    /// Shows the download panel in the current window. `auto`: dropped down because a download started, so it
+    /// hides again by itself unless the mouse is on it.
+    fn show_dl_panel(&mut self, auto: bool) {
+        if self.dl_panel.is_none() {
+            let wid = self.window.id();
+            let p = self.proxy.clone();
+            let shared = self.shared.clone();
+            let skip_protocol = cfg!(target_os = "linux") && self.context.is_custom_protocol_registered("oxide");
+            let rect = self.dl_panel_rect();
+            let builder = WebViewBuilder::new_with_web_context(&mut self.context)
+                .with_url(format!("{INTERNAL_PREFIX}downloads-panel"))
+                .with_bounds(rect)
+                .with_background_color((32, 34, 40, 255))
+                .with_ipc_handler(move |request: Request<String>| {
+                    let _ = p.send_event(UserEvent::Toolbar(wid, request.body().clone()));
+                });
+            let builder = if skip_protocol {
+                builder
+            } else {
+                builder.with_custom_protocol("oxide".into(), move |_id, request| serve_internal(&shared, request))
+            };
+            #[cfg(windows)]
+            let builder = builder.with_additional_browser_args(self.shared.started_args.clone());
+            match builder.build_as_child(&self.window) {
+                Ok(panel) => self.dl_panel = Some(panel),
+                Err(e) => {
+                    eprintln!("could not show the download panel: {e}");
+                    return;
+                }
+            }
+        }
+        let rect = self.dl_panel_rect();
+        if let Some(panel) = &self.dl_panel {
+            let _ = panel.set_bounds(rect);
+            let _ = panel.set_visible(true);
+            #[cfg(windows)]
+            win::bring_to_front(panel);
+            self.dl_panel_shown = true;
+            let _ = panel.evaluate_script(&format!("window.rbPanelOpen && rbPanelOpen({auto})"));
+            if !auto {
+                let _ = panel.focus();
+            }
+        }
+    }
+
+    fn hide_dl_panel(&mut self) {
+        if let Some(panel) = &self.dl_panel {
+            let _ = panel.set_visible(false);
+        }
+        if self.dl_panel_shown {
+            self.dl_panel_closed = Some(std::time::Instant::now());
+        }
+        self.dl_panel_shown = false;
+    }
+
+    /// Opens a downloaded file, or shows it in its folder. Only files Oxide downloaded.
+    fn open_download(&self, path: &str, show_in_folder: bool) {
+        let known = self.shared.downloads.lock().unwrap().iter().any(|d| d.path == path && d.state == "Done");
+        if known && std::path::Path::new(path).exists() {
+            let mut cmd = std::process::Command::new("explorer");
+            if show_in_folder {
+                cmd.arg(format!("/select,{path}"));
+            } else {
+                cmd.arg(path);
+            }
+            let _ = cmd.spawn();
+        }
+    }
+
     /// Asks GitHub for a newer version, in the background.
     fn check_for_updates(&self, manual: bool) {
         {
@@ -586,6 +777,9 @@ impl App {
     fn layout(&self) {
         let _ = self.toolbar.set_visible(!self.is_fullscreen());
         let _ = self.toolbar.set_bounds(self.toolbar_rect());
+        if let Some(panel) = &self.dl_panel {
+            let _ = panel.set_bounds(self.dl_panel_rect());
+        }
         if let Some(tab) = self.tabs.get(self.active) {
             let _ = tab.webview.set_bounds(self.content_rect());
         }
@@ -604,6 +798,8 @@ impl App {
         std::mem::swap(&mut self.suggest_rows, &mut w.suggest_rows);
         std::mem::swap(&mut self.page_fullscreen, &mut w.page_fullscreen);
         std::mem::swap(&mut self.f11, &mut w.f11);
+        std::mem::swap(&mut self.dl_panel, &mut w.dl_panel);
+        std::mem::swap(&mut self.dl_panel_shown, &mut w.dl_panel_shown);
     }
 
     /// Makes the window with this id current. False if there is no such window.
@@ -758,6 +954,8 @@ impl App {
             suggest_rows: 0,
             page_fullscreen: false,
             f11: false,
+            dl_panel: None,
+            dl_panel_shown: false,
         });
         let k = self.others.len() - 1;
         self.swap_with(k);
@@ -812,6 +1010,8 @@ impl App {
                     suggest_rows: 0,
                     page_fullscreen: false,
                     f11: false,
+                    dl_panel: None,
+                    dl_panel_shown: false,
                 })
             }
             Err(e) => eprintln!("could not prepare a window: {e}"),
@@ -1096,13 +1296,6 @@ impl App {
                 .with_devtools(true)
                 .with_hotkeys_zoom(true)
                 .with_incognito(private)
-                .with_download_started_handler(move |url, path| {
-                    let _ = p_dl.send_event(UserEvent::DownloadStarted { url, path: path.to_string_lossy().into_owned() });
-                    true
-                })
-                .with_download_completed_handler(move |url, path, ok| {
-                    let _ = p_dl_done.send_event(UserEvent::DownloadDone { url, path, ok });
-                })
                 .with_initialization_script_for_main_only(CONTENT_JS, true)
                 .with_initialization_script_for_main_only(youtube_flag_js(youtube_off), true)
                 .with_initialization_script_for_main_only(YOUTUBE_JS, true)
@@ -1141,6 +1334,28 @@ impl App {
             let builder = builder
                 .with_browser_extensions_enabled(true)
                 .with_additional_browser_args(self.shared.started_args.clone());
+            // On Windows downloads are tracked with live progress after the view is made (win::watch_downloads).
+            #[cfg(not(windows))]
+            let builder = {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                let ids: Rc<RefCell<std::collections::HashMap<String, u64>>> = Rc::default();
+                let ids2 = ids.clone();
+                builder
+                    .with_download_started_handler(move |url, path| {
+                        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        ids.borrow_mut().insert(url.clone(), id);
+                        let path = path.to_string_lossy().into_owned();
+                        let _ = p_dl.send_event(UserEvent::Download(DownloadEvent::Started { id, url, path, total: 0 }));
+                        true
+                    })
+                    .with_download_completed_handler(move |url, path, ok| {
+                        let id = ids2.borrow_mut().remove(&url).unwrap_or(0);
+                        let path = path.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                        let _ = p_dl_done.send_event(UserEvent::Download(DownloadEvent::Done { id, path, ok }));
+                    })
+            };
+            #[cfg(windows)]
+            let _ = (&p_dl, &p_dl_done);
             builder
         };
 
@@ -1159,6 +1374,12 @@ impl App {
             win::on_fullscreen_change(&webview, move |on| {
                 let _ = p_full.send_event(UserEvent::Fullscreen(id, on));
             });
+            let p_dl = self.proxy.clone();
+            if let Err(e) = win::watch_downloads(&webview, move |e| {
+                let _ = p_dl.send_event(UserEvent::Download(e));
+            }) {
+                eprintln!("downloads could not be tracked: {e}");
+            }
             if let Err(e) = win::install_adblock(
                 &webview,
                 self.engine.clone(),
@@ -1855,6 +2076,29 @@ impl App {
                     .toolbar
                     .evaluate_script(&format!("window.rbSuggest({}, {})", json!(text), Value::Array(list)));
             }
+            // The download button: show or hide the download panel (or the Downloads page if there are none).
+            "dl_toggle" => {
+                let just_closed = self.dl_panel_closed.map_or(false, |t| t.elapsed() < std::time::Duration::from_millis(350));
+                if self.dl_panel_shown {
+                    self.hide_dl_panel();
+                } else if just_closed {
+                    // The click that closed it (the panel lost focus) — leave it closed.
+                } else if self.shared.downloads.lock().unwrap().is_empty() {
+                    self.open_page(&format!("{INTERNAL_PREFIX}downloads"));
+                } else {
+                    self.show_dl_panel(false);
+                }
+            }
+            // From the download panel.
+            "dl_panel_close" => self.hide_dl_panel(),
+            "dl_open" | "dl_show" => {
+                self.open_download(&s("path"), s("t") == "dl_show");
+                self.hide_dl_panel();
+            }
+            "dl_all" => {
+                self.hide_dl_panel();
+                self.open_page(&format!("{INTERNAL_PREFIX}downloads"));
+            }
             "suggest_close" => {
                 self.suggest_rows = 0;
                 self.layout();
@@ -2302,20 +2546,7 @@ impl App {
                     .arg("ms-settings:defaultapps?registeredAppUser=Oxide%20Browser")
                     .spawn();
             }
-            "open_download" | "show_download" => {
-                let path = s("path");
-                // Only files Oxide downloaded.
-                let known = self.shared.downloads.lock().unwrap().iter().any(|d| d.path == path && d.state == "Done");
-                if known && std::path::Path::new(&path).exists() {
-                    let mut cmd = std::process::Command::new("explorer");
-                    if s("a") == "show_download" {
-                        cmd.arg(format!("/select,{path}"));
-                    } else {
-                        cmd.arg(&path);
-                    }
-                    let _ = cmd.spawn();
-                }
-            }
+            "open_download" | "show_download" => self.open_download(&s("path"), s("a") == "show_download"),
             "clear_downloads" => {
                 let mut list = self.shared.downloads.lock().unwrap();
                 list.retain(|d| d.state == "Downloading");
@@ -2686,29 +2917,7 @@ impl App {
                 self.window.set_minimized(false);
                 self.window.set_focus();
             }
-            UserEvent::DownloadStarted { url, path } => {
-                let mut list = self.shared.downloads.lock().unwrap();
-                list.push(storage::Download { url, path, state: "Downloading".into(), time: storage::now() });
-                if list.len() > 300 {
-                    list.remove(0);
-                }
-                self.shared.store.lock().unwrap().save_downloads(&list);
-                drop(list);
-                self.reload_internal_pages("downloads");
-            }
-            UserEvent::DownloadDone { url, path, ok } => {
-                let mut list = self.shared.downloads.lock().unwrap();
-                if let Some(d) = list.iter_mut().rev().find(|d| d.url == url && d.state == "Downloading") {
-                    d.state = if ok { "Done".into() } else { "Failed".into() };
-                    d.time = storage::now();
-                    if let Some(p) = path {
-                        d.path = p.to_string_lossy().into_owned();
-                    }
-                }
-                self.shared.store.lock().unwrap().save_downloads(&list);
-                drop(list);
-                self.reload_internal_pages("downloads");
-            }
+            UserEvent::Download(event) => self.on_download(event),
             UserEvent::UpdateChecked { result, manual } => {
                 let skipped = self.shared.store.lock().unwrap().settings.skipped_version.clone();
                 let status = match result {
@@ -2981,6 +3190,9 @@ fn main() -> wry::Result<()> {
         suggest_rows: 0,
         page_fullscreen: false,
         f11: false,
+        dl_panel: None,
+        dl_panel_shown: false,
+        dl_panel_closed: None,
         others: Vec::new(),
         focused: window_id,
         pending_window: None,

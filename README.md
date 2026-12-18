@@ -19,6 +19,9 @@ unknown publisher because the installer isn't code-signed.
 
 ## Features
 
+- **Download indicator** like Chrome: the download button bounces when a download starts, shows a progress ring
+  while files download, and flashes green (or red) when they finish. A panel drops down under it with recent
+  downloads, live progress and speed; click a finished one to open it, or the folder icon to show it in its folder.
 - **Address bar completion** like Chrome: type the start of a site you use (`yo`) and it fills in the rest
   (`youtube.com`), so Enter goes straight there. Sites you visit most rank first, then bookmarks and well-known
   sites. Backspace removes the completion to search for what you typed.
