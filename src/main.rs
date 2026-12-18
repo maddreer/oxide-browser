@@ -651,7 +651,7 @@ impl App {
             let skip_protocol = cfg!(target_os = "linux") && self.context.is_custom_protocol_registered("oxide");
             let rect = self.dl_panel_rect();
             let builder = WebViewBuilder::new_with_web_context(&mut self.context)
-                .with_url(format!("{INTERNAL_PREFIX}downloads-panel"))
+                .with_url(format!("{INTERNAL_PREFIX}downloads-panel{}", if auto { "?auto" } else { "" }))
                 .with_bounds(rect)
                 .with_background_color((32, 34, 40, 255))
                 .with_ipc_handler(move |request: Request<String>| {
@@ -662,8 +662,11 @@ impl App {
             } else {
                 builder.with_custom_protocol("oxide".into(), move |_id, request| serve_internal(&shared, request))
             };
+            // Every web view in Oxide must be made with the same engine options, or WebView2 refuses to make it.
             #[cfg(windows)]
-            let builder = builder.with_additional_browser_args(self.shared.started_args.clone());
+            let builder = builder
+                .with_browser_extensions_enabled(true)
+                .with_additional_browser_args(self.shared.started_args.clone());
             match builder.build_as_child(&self.window) {
                 Ok(panel) => self.dl_panel = Some(panel),
                 Err(e) => {

@@ -1219,7 +1219,7 @@ const send = (t, extra) => window.ipc.postMessage(JSON.stringify(Object.assign({
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const size = b => b >= 1073741824 ? (b / 1073741824).toFixed(1) + ' GB' : b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : b >= 1024 ? Math.round(b / 1024) + ' KB' : b + ' B';
 const seen = {};      // id → [time, bytes], for download speed
-let timer = null, hideTimer = null, hovering = false;
+let timer = null, hideTimer = null, hovering = false, opened = Date.now();
 
 function row(d) {
   const ext = (d.name.match(/\.([a-z0-9]{1,4})$/i) || [, 'FILE'])[1].toUpperCase();
@@ -1251,6 +1251,7 @@ async function load() {
 }
 // Opened by Oxide. auto: a download just started, so hide again after a while unless the mouse is here.
 window.rbPanelOpen = auto => {
+  opened = Date.now();
   load();
   clearInterval(timer);
   timer = setInterval(load, 500);
@@ -1260,10 +1261,13 @@ window.rbPanelOpen = auto => {
 function close() { clearInterval(timer); clearTimeout(hideTimer); send('dl_panel_close'); }
 document.body.addEventListener('mouseenter', () => { hovering = true; clearTimeout(hideTimer); });
 document.body.addEventListener('mouseleave', () => { hovering = false; });
-window.addEventListener('blur', () => close());
+// Clicking anywhere else closes it (not the focus change from opening it).
+window.addEventListener('blur', () => { if (Date.now() - opened > 400) close(); });
 window.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
 document.getElementById('close').onclick = close;
 document.getElementById('all').onclick = () => send('dl_all');
+// The first time it's shown the page is still loading when Oxide asks it to open, so it opens itself.
+window.rbPanelOpen(location.search.includes('auto'));
 document.getElementById('list').addEventListener('click', e => {
   const r = e.target.closest('.row'); if (!r) return;
   const b = e.target.closest('button[data-a]');
