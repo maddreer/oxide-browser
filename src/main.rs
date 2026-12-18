@@ -2068,6 +2068,7 @@ impl App {
             "bookmarksBar": bookmarks_bar,
             "find": self.find_open,
             "maximized": self.window.is_maximized(),
+            "sidebar": self.shared.store.lock().unwrap().settings.show_sidebar,
             "login": login,
             "store": store_state,
             "update": self.update_bar_state(),
@@ -2273,6 +2274,19 @@ impl App {
                     self.layout();
                 }
                 "settings" => self.open_page(&format!("{INTERNAL_PREFIX}settings")),
+                // The little arrow at the left of the toolbar: show or hide the side bar (in every window).
+                "toggle" => {
+                    {
+                        let mut st = self.shared.store.lock().unwrap();
+                        st.settings.show_sidebar = !st.settings.show_sidebar;
+                        st.save_settings();
+                    }
+                    self.for_all_windows(|app| {
+                        app.drawer_open = false;
+                        app.layout();
+                        app.sync_toolbar();
+                    });
+                }
                 _ => {}
             },
             "rb" => {
@@ -2295,6 +2309,21 @@ impl App {
             }
             // From the download panel.
             "dl_panel_close" => self.hide_dl_panel(),
+            // A finished download dragged out of the panel: Windows' own file drag, so it can be dropped into
+            // a folder, on the desktop or into another app (Discord, an email...).
+            "dl_drag" => {
+                let path = s("path");
+                let known = self.shared.downloads.lock().unwrap().iter().any(|d| d.path == path && d.state == "Done");
+                #[cfg(windows)]
+                if known && std::path::Path::new(&path).exists() {
+                    if let Some(panel) = &self.dl_panel {
+                        win::drag_file_out(panel, &path);
+                        let _ = panel.focus();
+                    }
+                }
+                #[cfg(not(windows))]
+                let _ = known;
+            }
             "dl_open" | "dl_show" => {
                 self.open_download(&s("path"), s("t") == "dl_show");
                 self.hide_dl_panel();
@@ -2751,6 +2780,7 @@ impl App {
                 self.for_all_windows(|app| {
                     app.drawer_open = false;
                     app.layout();
+                    app.sync_toolbar();
                 });
             }
             "sleep_all" => self.sleep_all_background_tabs(),

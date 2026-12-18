@@ -21,11 +21,12 @@ unknown publisher because the installer isn't code-signed.
 
 - **Side bar** (Opera GX-style) down the left of the window, with live RAM use. Its drawer slides out with
   **Proxy & VPN** (pick a mode, check your IP), **Performance** (a RAM gauge, memory saver, RAM limiter and
-  "Sleep background tabs now"), **Themes** (preview cards, one click to apply) and **Updates**. It can be hidden
-  in Settings → Appearance.
+  "Sleep background tabs now"), **Themes** (preview cards, one click to apply) and **Updates**. Hide or show it
+  with the little arrow at the left end of the toolbar.
 - **Download indicator** like Chrome: the download button bounces when a download starts, shows a progress ring
   while files download, and flashes green (or red) when they finish. A panel drops down under it with recent
   downloads, live progress and speed; click a finished one to open it, or the folder icon to show it in its folder.
+- **Drag downloads out**: drag a finished file from the download list into a folder, onto the desktop or into another app.
 - **Address bar completion** like Chrome: type the start of a site you use (`yo`) and it fills in the rest
   (`youtube.com`), so Enter goes straight there. Sites you visit most rank first, then bookmarks and well-known
   sites. Backspace removes the completion to search for what you typed.

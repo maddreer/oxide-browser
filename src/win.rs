@@ -652,6 +652,25 @@ pub fn on_fullscreen_change(webview: &WebView, on_change: impl Fn(bool) + 'stati
 }
 
 /// Puts a web view above its sibling web views (used so the address-bar suggestions can overlap the page).
+/// Starts Windows' file drag for one file, from a web view where the mouse button is down. Returns when it's
+/// dropped (or cancelled). Explorer copies or moves it, like dragging the file out of a folder.
+pub fn drag_file_out(webview: &WebView, path: &str) {
+    use windows::Win32::System::Com::{IBindCtx, IDataObject};
+    use windows::Win32::System::Ole::{IDropSource, OleInitialize, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+    use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SHDoDragDrop, BHID_DataObject};
+    unsafe {
+        let _ = OleInitialize(None); // already done on this thread normally; harmless if so
+        let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(path), None::<&IBindCtx>) else { return };
+        let Ok(data) = item.BindToHandler::<_, IDataObject>(None::<&IBindCtx>, &BHID_DataObject) else { return };
+        let _ = SHDoDragDrop(
+            Some(webview.hwnd()),
+            &data,
+            None::<&IDropSource>,
+            DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+        );
+    }
+}
+
 pub fn bring_to_front(webview: &WebView) {
     use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
     unsafe {

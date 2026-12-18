@@ -1194,6 +1194,8 @@ pub const DOWNLOAD_PANEL_HTML: &str = r##"<!doctype html>
   header button:hover { background: #2d3038; color: #fff; }
   #list { flex: 1; overflow-y: auto; padding: 0 6px; }
   .row { display: flex; gap: 10px; align-items: center; padding: 8px; border-radius: 8px; cursor: default; }
+  .row.done { cursor: grab; }
+  .row.dragging { opacity: .55; transform: scale(.98); transition: .12s; }
   .row.new { animation: in .25s ease-out; }
   .row:hover { background: #2a2d35; }
   .row.done { cursor: pointer; }
@@ -1312,7 +1314,28 @@ document.getElementById('close').onclick = close;
 document.getElementById('all').onclick = () => send('dl_all');
 // The first time it's shown the page is still loading when Oxide asks it to open, so it opens itself.
 window.rbPanelOpen(location.search.includes('auto'));
+// Dragging a finished download out of the list hands it to Windows as a file, like dragging it from a folder.
+let press = null, dragged = false;
+document.getElementById('list').addEventListener('mousedown', e => {
+  const r = e.target.closest('.row.done');
+  press = (e.button === 0 && r && !e.target.closest('button')) ? { r, x: e.clientX, y: e.clientY } : null;
+  dragged = false;
+  if (press) e.preventDefault(); // no text selection
+});
+window.addEventListener('mousemove', e => {
+  if (!press || !(e.buttons & 1)) { press = null; return; }
+  if (Math.hypot(e.clientX - press.x, e.clientY - press.y) < 6) return;
+  const r = press.r; press = null; dragged = true;
+  r.classList.add('dragging');
+  opened = Date.now() + 60000; // dropping somewhere else takes focus; don't close mid-drag
+  send('dl_drag', { path: r.dataset.path });
+  setTimeout(() => r.classList.remove('dragging'), 800);
+});
+window.addEventListener('mouseup', () => { press = null; });
+// Oxide gives the panel focus back after the drop; from then on clicking elsewhere closes it again.
+window.addEventListener('focus', () => { if (opened > Date.now()) opened = Date.now() - 1000; });
 document.getElementById('list').addEventListener('click', e => {
+  if (dragged) { dragged = false; return; }
   const r = e.target.closest('.row'); if (!r) return;
   const b = e.target.closest('button[data-a]');
   if (b) send(b.dataset.a, { path: r.dataset.path });
