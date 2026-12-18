@@ -293,6 +293,31 @@ fn newtab(ctx: &PageContext, private: bool) -> String {
   .tile:hover { background:#272a32; text-decoration:none; }
   .tile img { width:28px; height:28px; margin-bottom:6px; }
   .tile div { font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+
+  /* Opening animations: the logo spins in out of a blur and glows once, the title settles, the search box rises
+     and widens, the bookmark tiles cascade in, and the clock and weather slide in from the sides. */
+  body::before { content: ""; position: fixed; inset: 0; pointer-events: none; z-index: -1;
+    background: radial-gradient(60% 45% at 50% 28%, rgba(91,140,255,.16), transparent 70%); animation: ox-bloom 1.6s ease-out both; }
+  .hero img { animation: ox-logo .9s cubic-bezier(.2,1.3,.4,1) both, ox-glow 1.6s ease-out .55s both; }
+  .hero h1 { animation: ox-title .8s cubic-bezier(.2,.8,.2,1) .18s both; }
+  .hero form { animation: ox-search .75s cubic-bezier(.2,.9,.25,1.05) .3s both; }
+  .hero input:focus { box-shadow: 0 0 0 3px rgba(91,140,255,.25), 0 8px 30px rgba(91,140,255,.12); transition: box-shadow .25s; }
+  .tile { animation: ox-tile .5s cubic-bezier(.2,1.2,.4,1) both; animation-delay: calc(var(--i, 0) * 45ms + 420ms); transition: transform .15s, background .15s; }
+  .tile:hover { transform: translateY(-2px); }
+  #clock:not([hidden]) { animation: ox-left .7s cubic-bezier(.2,.9,.25,1) .25s both; }
+  #weather:not([hidden]) { animation: ox-right .7s cubic-bezier(.2,.9,.25,1) .25s both; }
+  @keyframes ox-bloom { from { opacity: 0; transform: scale(.85); } to { opacity: 1; transform: none; } }
+  @keyframes ox-logo { 0% { opacity: 0; transform: scale(.5) rotate(-35deg); filter: blur(8px); }
+                       70% { opacity: 1; filter: blur(0); } 100% { opacity: 1; transform: none; filter: none; } }
+  @keyframes ox-glow { 0% { filter: drop-shadow(0 0 0 rgba(91,140,255,0)); } 35% { filter: drop-shadow(0 0 22px rgba(91,140,255,.75)); }
+                       100% { filter: drop-shadow(0 0 0 rgba(91,140,255,0)); } }
+  @keyframes ox-title { from { opacity: 0; letter-spacing: 6px; transform: translateY(8px); filter: blur(3px); }
+                        to { opacity: 1; letter-spacing: -0.5px; transform: none; filter: none; } }
+  @keyframes ox-search { from { opacity: 0; transform: translateY(16px) scaleX(.82); } to { opacity: 1; transform: none; } }
+  @keyframes ox-tile { from { opacity: 0; transform: translateY(14px) scale(.9); } to { opacity: 1; transform: none; } }
+  @keyframes ox-left { from { opacity: 0; transform: translateX(-24px); } to { opacity: 1; transform: none; } }
+  @keyframes ox-right { from { opacity: 0; transform: translateX(24px); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { *, *::before { animation: none !important; transition: none !important; } }
 </style>
 <div class="hero">
   <img src="/logo.png" width="96" height="96" alt="" style="margin-bottom:10px">
@@ -313,8 +338,8 @@ fn newtab(ctx: &PageContext, private: bool) -> String {
 const W = {};
 {}
 document.getElementById('f').addEventListener('submit', e => {{ e.preventDefault(); act('navigate', {{text: document.getElementById('q').value}}); }});
-document.getElementById('tiles').innerHTML = marks.slice(0, 24).map(b =>
-  `<a class="tile" href="${{esc(b.url)}}"><img src="${{esc(fav(b.url))}}" onerror="this.style.visibility='hidden'"><div>${{esc(b.title || b.url)}}</div></a>`).join('');"#,
+document.getElementById('tiles').innerHTML = marks.slice(0, 24).map((b, i) =>
+  `<a class="tile" style="--i:${{i}}" href="${{esc(b.url)}}"><img src="${{esc(fav(b.url))}}" onerror="this.style.visibility='hidden'"><div>${{esc(b.title || b.url)}}</div></a>`).join('');"#,
         script_json(&json!(marks)),
         script_json(&widget_settings),
         WIDGETS_JS

@@ -100,8 +100,20 @@
   #tabs.reordering .tab.dragging { transition: none; z-index: 5; box-shadow: 0 3px 12px rgba(0,0,0,.45); cursor: grabbing; }
   /* A tab carried in from another window, still held: lifted like the dragged one. */
   .tab.held { z-index: 5; box-shadow: 0 3px 12px rgba(0,0,0,.45); }
-  .tab.appear { animation: tab-in .18s ease-out; }
-  @keyframes tab-in { from { opacity: 0; transform: scaleX(.6); } to { opacity: 1; transform: none; } }
+  /* A new tab grows out of the strip with a little spring, then a soft light sweeps across it once.
+     The tabs after it and the + button glide along as it widens. */
+  .tab.appear { animation: tab-grow .5s cubic-bezier(.35,.75,.3,1) both; }
+  .tab.appear > * { animation: tab-content .5s cubic-bezier(.2,1.4,.4,1) .06s both; }
+  .tab.appear::after { content: ""; position: absolute; inset: 0; pointer-events: none; border-radius: inherit;
+    background: linear-gradient(100deg, transparent 20%, rgba(140,170,255,.28) 50%, transparent 80%);
+    background-size: 250% 100%; animation: tab-sweep .7s ease-out .15s both; }
+  @keyframes tab-grow { from { max-width: 0; min-width: 0; padding-left: 0; padding-right: 0; opacity: 0; }
+                        35% { opacity: 1; } to { max-width: 220px; opacity: 1; } }
+  @keyframes tab-content { from { opacity: 0; transform: translateY(7px) scale(.7); } to { opacity: 1; transform: none; } }
+  @keyframes tab-sweep { from { background-position: 120% 0; opacity: 1; } to { background-position: -30% 0; opacity: 0; } }
+  #newtab.spin-once { animation: plus-turn .35s cubic-bezier(.2,1.4,.4,1); }
+  @keyframes plus-turn { from { transform: rotate(0) scale(.85); } to { transform: rotate(90deg) scale(1); } }
+  @media (prefers-reduced-motion: reduce) { .tab.appear, .tab.appear > *, .tab.appear::after, #newtab.spin-once { animation: none !important; } }
   /* Bookmarks bar */
   #bbar { display: none; height: 32px; align-items: center; gap: 2px; padding: 0 8px; border-bottom: 1px solid #2b2d35; overflow: hidden; }
   #bbar.show { display: flex; }
@@ -406,7 +418,11 @@ window.addEventListener('mouseup', () => {
   }
   endTabDrag(moving);
 });
-$('newtab').onclick = () => send('new');
+$('newtab').onclick = () => {
+  const b = $('newtab');
+  b.classList.remove('spin-once'); void b.offsetWidth; b.classList.add('spin-once');
+  send('new');
+};
 $('wmin').onclick = () => send('win', { a: 'min' });
 $('wmax').onclick = () => send('win', { a: 'max' });
 $('wclose').onclick = () => send('win', { a: 'close' });
