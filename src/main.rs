@@ -1496,8 +1496,15 @@ impl App {
                     let started = matches!(event, PageLoadEvent::Started);
                     let _ = p_load.send_event(UserEvent::Load { tab: id, started, url });
                 })
-                .with_new_window_req_handler(move |url, _features| {
-                    // Links that open a new window (target=_blank, window.open) open as a new tab.
+                .with_new_window_req_handler(move |url, features| {
+                    // A pop-up that asks for a size or place (window.open with width/height, "popup") is a
+                    // sign-in or payment window, like "Sign in with Google", GitHub app authorisation, PayPal.
+                    // Those must stay real pop-ups: the page that opened one waits for it to report back and
+                    // close itself, which can't happen if it opens as an ordinary tab. Chrome does the same.
+                    if features.size.is_some() || features.position.is_some() {
+                        return NewWindowResponse::Allow;
+                    }
+                    // Other links that open a new window (target=_blank, plain window.open) open as a new tab.
                     let _ = p_new.send_event(UserEvent::OpenTab(url));
                     NewWindowResponse::Deny
                 });
