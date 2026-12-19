@@ -68,6 +68,35 @@
     transition: filter .15s, transform .15s; }
   .btn:hover { filter: brightness(1.1); } .btn:active { transform: scale(.96); }
   .err { color: #ff8f8f; font-size: 12px; padding: 4px 6px 0; min-height: 0; }
+  /* Site info */
+  .si-head { display: flex; gap: 10px; align-items: center; padding: 8px 8px 4px; }
+  .si-head .big { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; flex: none; }
+  .si-head .big svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .si-head .big.ok { background: rgba(129,201,149,.16); color: #81c995; } .si-head .big.bad { background: rgba(242,139,130,.16); color: #f28b82; }
+  .si-head .big.int { background: rgba(138,180,248,.16); color: #8ab4f8; }
+  .si-head b { display: block; font-size: 14px; } .si-head span { color: #8f92a0; font-size: 12px; }
+  .perm { display: flex; align-items: center; gap: 10px; padding: 5px 10px; }
+  .perm .n { flex: 1; } .perm .ic { width: 20px; text-align: center; }
+  .perm select { background: #121317; color: #e7e8ec; border: 1px solid #3a3d48; border-radius: 7px; padding: 3px 6px; font: inherit; }
+  .muted { color: #8f92a0; padding: 4px 10px 6px; font-size: 12px; }
+  /* Zoom */
+  .zoomrow { display: flex; align-items: center; gap: 8px; padding: 8px; }
+  .zoomrow .v { flex: 1; text-align: center; font: 600 16px "Segoe UI", system-ui, sans-serif; }
+  .zbtn { width: 36px; height: 32px; border-radius: 8px; border: 1px solid #3a3d48; background: #262830; color: #e7e8ec; font-size: 18px; cursor: pointer;
+    transition: background-color .15s, transform .15s; }
+  .zbtn:hover { background: #2f3340; } .zbtn:active { transform: scale(.9); }
+  .zreset { height: 32px; padding: 0 12px; border-radius: 8px; border: none; background: #3d6cf0; color: #fff; font: 600 12px "Segoe UI", system-ui, sans-serif; cursor: pointer; }
+  /* Share */
+  .qr { display: grid; place-items: center; padding: 10px 0 4px; }
+  .qr canvas { background: #fff; border-radius: 10px; padding: 10px; width: 180px; height: 180px; image-rendering: pixelated; box-sizing: content-box; }
+  .share-url { font-size: 12px; color: #8f92a0; text-align: center; padding: 6px 12px 2px; word-break: break-all; max-height: 34px; overflow: hidden; }
+  /* Tab preview */
+  .pv { padding: 8px; pointer-events: none; }
+  .pv .t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pv .u { color: #8f92a0; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 6px; }
+  .pv img.shot { width: 100%; border-radius: 6px; display: block; background: #15161a; animation: pvfade .25s ease; }
+  .pv .tag { font-size: 11px; color: #a9abb5; margin-top: 6px; }
+  @keyframes pvfade { from { opacity: 0; } to { opacity: 1; } }
   @media (prefers-reduced-motion: reduce) { #root.pop, .ts.gone { animation: none !important; } }
 </style></head>
 <body><div id="root"></div>
@@ -91,8 +120,19 @@ window.rbPopup = p => {
   root.classList.remove('pop'); void root.offsetWidth; root.classList.add('pop');
   fit();
 };
-window.rbPopupData = d => { data = d || {}; render(true); fit(); };
+window.rbPopupData = d => { data = Object.assign({}, data, d || {}); render(true); fit(); };
 window.rbPopupError = msg => { const e = $('err'); if (e) e.textContent = msg; fit(); };
+const PERM_NAMES = {1:['🎤','Microphone'],2:['📷','Camera'],3:['📍','Location'],4:['🔔','Notifications'],5:['📡','Sensors'],
+  6:['📋','Clipboard'],7:['⬇️','Automatic downloads'],8:['📁','Files on your PC'],9:['▶️','Sound autoplay'],10:['🔤','Fonts'],11:['🎹','MIDI'],12:['🪟','Window management']};
+window.rbPopupPerms = list => {
+  const box = $('perms'); if (!box) return;
+  box.innerHTML = list.length ? list.map(p => { const n = PERM_NAMES[p.kind] || ['❔', 'Other']; return `<div class="perm"><span class="ic">${n[0]}</span><span class="n">${n[1]}</span>
+    <select data-k="${p.kind}"><option value="1"${p.state === 1 ? ' selected' : ''}>Allow</option><option value="2"${p.state === 2 ? ' selected' : ''}>Block</option>
+    <option value="0">Ask</option></select></div>`; }).join('')
+    : '<div class="muted">This site hasn\'t asked for anything yet.</div>';
+  fit();
+};
+window.rbPopupDataZoom = null;
 
 const ICON = {
   plus: '＋', group: '▦', out: '↗', reload: '⟳', dup: '⧉', close: '✕', closeall: '⊠', tab: '▢',
@@ -112,6 +152,10 @@ function render(refresh) {
       h += others.map(g => `<div class="item" data-a="tab_group_add" data-group="${g.id}"><span class="ic"><span class="dot" style="background:var(--g-${esc(g.color)});display:inline-block"></span></span>${esc(g.name || 'Unnamed group')}</div>`).join('');
     }
     if (d.group) h += item('tab_group_remove', 'Remove from group', ICON.out);
+    h += '<div class="sep"></div>';
+    h += d.pinned ? item('tab_unpin', 'Unpin tab', '📌') : item('tab_pin', 'Pin tab', '📌');
+    if (d.audio || d.muted) h += item('tab_mute', d.muted ? 'Unmute tab' : 'Mute tab', d.muted ? '🔈' : '🔇');
+    h += d.inSplit ? item('split_end', 'Exit split screen', '◫') : item('tab_split', 'Open in split screen', '◫');
     h += '<div class="sep"></div>' + item('tab_reload', 'Reload', ICON.reload, '', '') + item('tab_dup', 'Duplicate', ICON.dup);
     h += '<div class="sep"></div>' + item('tab_close', 'Close tab', ICON.close, '', 'danger');
     if (d.count > 1) h += item('tab_close_others', 'Close other tabs', ICON.closeall, '', 'danger');
@@ -184,6 +228,68 @@ function render(refresh) {
       <div class="shot" data-mode="full"><svg viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M9 6h6M9 10h6M9 14h6M9 18h3"/></svg><b>Full page</b><span>The whole page, top to bottom</span></div>
     </div><div class="head" style="text-transform:none;letter-spacing:0;padding-bottom:6px">Saved to your Downloads folder</div>`;
     root.onclick = e => { const s = e.target.closest('.shot'); if (s) pm('shot', { mode: s.dataset.mode }); };
+  } else if (kind === 'siteinfo') {
+    const d = data;
+    const state = d.internal ? 'int' : d.secure ? 'ok' : 'bad';
+    const icon = state === 'bad' ? '<path d="M12 3l9 16H3z"/><path d="M12 10v4M12 17v.5"/>' : state === 'int' ? '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>'
+      : '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>';
+    const what = d.internal ? 'This is an Oxide page' : d.file ? 'This is a file on your PC'
+      : d.secure ? 'Connection is secure' : 'Connection is not secure';
+    const sub = d.internal || d.file ? '' : d.secure ? 'Information you send to this site is encrypted.'
+      : "Don't enter passwords or card details here: they could be seen on the way.";
+    let h = `<div class="si-head"><div class="big ${state}"><svg viewBox="0 0 24 24">${icon}</svg></div>
+      <div><b>${esc(d.host || 'Oxide')}</b><span>${what}</span></div></div>${sub ? `<div class="muted">${sub}</div>` : ''}`;
+    if (!d.internal && !d.file) {
+      h += '<div class="sep"></div><div class="head">Permissions</div><div id="perms"><div class="muted">Checking…</div></div>';
+      h += '<div class="sep"></div>';
+      if (d.inApp) h += item('app_open_browser', 'Open in Oxide Browser', '↗');
+      else if (!d.appInstalled) h += item('app_install', 'Install as app', '⊞');
+      h += item('site_clear', 'Clear cookies and site data', '🧹', '', 'danger');
+      h += item('site_settings', 'Site permissions for all sites', '⚙');
+    }
+    root.innerHTML = h;
+    root.onclick = e => {
+      const it = e.target.closest('.item');
+      if (!it) return;
+      if (it.dataset.a === 'site_clear' && !it.dataset.sure) { it.dataset.sure = 1; it.lastChild.textContent = 'Clear them? Click again (you\'ll be signed out)'; return; }
+      pm(it.dataset.a);
+    };
+    root.onchange = e => {
+      const sel = e.target.closest('select'); if (!sel) return;
+      pm('perm_set', { kind: Number(sel.dataset.k), state: Number(sel.value) });
+    };
+  } else if (kind === 'zoom') {
+    const z = Math.round((data.zoom || 1) * 100);
+    root.innerHTML = `<div class="head">Zoom</div><div class="zoomrow"><button class="zbtn" data-a="zoom_out" title="Zoom out (Ctrl -)">−</button>
+      <span class="v">${z}%</span><button class="zbtn" data-a="zoom_in" title="Zoom in (Ctrl +)">+</button>
+      <button class="zreset" data-a="zoom_reset">Reset</button></div><div class="muted">Oxide remembers the zoom for this site.</div>`;
+    root.onclick = e => { const b = e.target.closest('[data-a]'); if (b) pm(b.dataset.a); };
+  } else if (kind === 'share') {
+    const d = data;
+    root.innerHTML = `<div class="head">Share this page</div>
+      ${item('copy', 'Copy link', '🔗')}${item('share_email', 'Email link', '✉')}${d.canInstall ? item('app_install', 'Install as app', '⊞') : ''}
+      <div class="sep"></div><div class="head">Scan to open on your phone</div><div class="qr"><canvas id="qrc"></canvas></div>
+      <div class="share-url">${esc(d.url)}</div>`;
+    try { drawQr($('qrc'), d.url); } catch (e) { $('qrc').replaceWith(Object.assign(document.createElement('div'), { className: 'muted', textContent: 'This address is too long for a QR code.' })); }
+    root.onclick = async e => {
+      const it = e.target.closest('.item'); if (!it) return;
+      if (it.dataset.a === 'copy') {
+        try { await navigator.clipboard.writeText(d.url); } catch (err) {
+          const ta = document.createElement('textarea'); ta.value = d.url; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+        }
+        it.lastChild.textContent = 'Copied ✓';
+        setTimeout(close, 700);
+        return;
+      }
+      pm(it.dataset.a);
+    };
+  } else if (kind === 'preview') {
+    const d = data;
+    root.innerHTML = `<div class="pv"><div class="t">${esc(d.title || 'New tab')}</div><div class="u">${esc(d.url || '')}</div>
+      ${d.thumb ? `<img class="shot" src="${d.thumb}">` : ''}
+      ${d.sleeping ? '<div class="tag">💤 Sleeping to save memory</div>' : d.audio ? `<div class="tag">${d.muted ? '🔇 Muted' : '🔊 Playing sound'}</div>` : ''}</div>`;
+    const img = root.querySelector('img.shot');
+    if (img) img.onload = fit;
   } else if (kind === 'profiles') {
     const list = data.list || [];
     const me = list.find(p => p.current) || list[0];
@@ -227,6 +333,107 @@ function render(refresh) {
       }
     };
   }
+}
+// ---------- QR codes (byte mode, error correction level M), drawn on a canvas. After Project Nayuki's
+// QR Code generator (MIT), cut down to what Oxide needs.
+const QR_ECC = [-1, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28, 28, 28, 28];
+const QR_BLOCKS = [-1, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23];
+function qrRawModules(v) { let r = (16 * v + 128) * v + 64; if (v >= 2) { const n = Math.floor(v / 7) + 2; r -= (25 * n - 10) * n - 55; if (v >= 7) r -= 36; } return r; }
+function qrDataCodewords(v) { return Math.floor(qrRawModules(v) / 8) - QR_ECC[v] * QR_BLOCKS[v]; }
+function gfMul(x, y) { let z = 0; for (let i = 7; i >= 0; i--) { z = (z << 1) ^ ((z >>> 7) * 0x11D); z ^= ((y >>> i) & 1) * x; } return z & 0xFF; }
+function rsDivisor(d) { const r = new Array(d).fill(0); r[d - 1] = 1; let root = 1;
+  for (let i = 0; i < d; i++) { for (let j = 0; j < d; j++) { r[j] = gfMul(r[j], root); if (j + 1 < d) r[j] ^= r[j + 1]; } root = gfMul(root, 0x02); } return r; }
+function rsRemainder(data, div) { const r = div.map(() => 0);
+  for (const b of data) { const f = b ^ r.shift(); r.push(0); div.forEach((c, i) => { r[i] ^= gfMul(c, f); }); } return r; }
+function makeQr(text) {
+  const bytes = Array.from(new TextEncoder().encode(text));
+  let ver = 1;
+  for (; ver <= 26; ver++) { const cc = ver <= 9 ? 8 : 16; if (4 + cc + bytes.length * 8 <= qrDataCodewords(ver) * 8) break; }
+  if (ver > 26) throw new Error('too long');
+  const cap = qrDataCodewords(ver) * 8;
+  const bits = [];
+  const put = (val, len) => { for (let i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1); };
+  put(4, 4); put(bytes.length, ver <= 9 ? 8 : 16); bytes.forEach(b => put(b, 8));
+  put(0, Math.min(4, cap - bits.length)); put(0, (8 - bits.length % 8) % 8);
+  for (let pad = 0xEC; bits.length < cap; pad ^= 0xEC ^ 0x11) put(pad, 8);
+  const data = []; for (let i = 0; i < bits.length; i += 8) data.push(parseInt(bits.slice(i, i + 8).join(''), 2));
+  // Error correction, block by block, then interleaved.
+  const nb = QR_BLOCKS[ver], el = QR_ECC[ver], raw = Math.floor(qrRawModules(ver) / 8);
+  const nShort = nb - raw % nb, shortLen = Math.floor(raw / nb), div = rsDivisor(el);
+  const blocks = []; let k = 0;
+  for (let i = 0; i < nb; i++) {
+    const dat = data.slice(k, k + shortLen - el + (i < nShort ? 0 : 1)); k += dat.length;
+    const ecc = rsRemainder(dat, div); if (i < nShort) dat.push(0); blocks.push(dat.concat(ecc));
+  }
+  const all = [];
+  for (let i = 0; i < blocks[0].length; i++) blocks.forEach((b, j) => { if (i !== shortLen - el || j >= nShort) all.push(b[i]); });
+  // The grid.
+  const size = ver * 4 + 17;
+  const mod = Array.from({ length: size }, () => new Array(size).fill(false));
+  const fn = Array.from({ length: size }, () => new Array(size).fill(false));
+  const set = (x, y, d) => { mod[y][x] = d; fn[y][x] = true; };
+  for (let i = 0; i < size; i++) { set(6, i, i % 2 === 0); set(i, 6, i % 2 === 0); }
+  for (const [cx, cy] of [[3, 3], [size - 4, 3], [3, size - 4]])
+    for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
+      const x = cx + dx, y = cy + dy, dist = Math.max(Math.abs(dx), Math.abs(dy));
+      if (x >= 0 && x < size && y >= 0 && y < size) set(x, y, dist !== 2 && dist !== 4);
+    }
+  if (ver > 1) {
+    const n = Math.floor(ver / 7) + 2, step = Math.ceil((ver * 4 + 4) / (n * 2 - 2)) * 2;
+    const pos = [6]; for (let p = size - 7; pos.length < n; p -= step) pos.splice(1, 0, p);
+    pos.forEach((a, i) => pos.forEach((b, j) => {
+      if ((i === 0 && j === 0) || (i === 0 && j === n - 1) || (i === n - 1 && j === 0)) return;
+      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) set(a + dx, b + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+    }));
+  }
+  const formatBits = mask => {
+    const d = (0 << 3) | mask; let rem = d; // level M = 0
+    for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
+    const b = ((d << 10) | rem) ^ 0x5412, bit = i => ((b >>> i) & 1) === 1;
+    for (let i = 0; i <= 5; i++) set(8, i, bit(i));
+    set(8, 7, bit(6)); set(8, 8, bit(7)); set(7, 8, bit(8));
+    for (let i = 9; i < 15; i++) set(14 - i, 8, bit(i));
+    for (let i = 0; i < 8; i++) set(size - 1 - i, 8, bit(i));
+    for (let i = 8; i < 15; i++) set(8, size - 15 + i, bit(i));
+    set(8, size - 8, true);
+  };
+  formatBits(0);
+  if (ver >= 7) {
+    let rem = ver; for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1F25);
+    const b = (ver << 12) | rem;
+    for (let i = 0; i < 18; i++) { const d = ((b >>> i) & 1) === 1, a = size - 11 + i % 3, c = Math.floor(i / 3); set(a, c, d); set(c, a, d); }
+  }
+  let i = 0;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let vert = 0; vert < size; vert++) for (let j = 0; j < 2; j++) {
+      const x = right - j, up = ((right + 1) & 2) === 0, y = up ? size - 1 - vert : vert;
+      if (!fn[y][x] && i < all.length * 8) { mod[y][x] = ((all[i >>> 3] >>> (7 - (i & 7))) & 1) === 1; i++; }
+    }
+  }
+  // Pick the mask that gives the fewest long runs and the best dark/light balance.
+  const MASKS = [(x, y) => (x + y) % 2 === 0, (x, y) => y % 2 === 0, (x, y) => x % 3 === 0, (x, y) => (x + y) % 3 === 0,
+    (x, y) => (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0, (x, y) => x * y % 2 + x * y % 3 === 0,
+    (x, y) => (x * y % 2 + x * y % 3) % 2 === 0, (x, y) => ((x + y) % 2 + x * y % 3) % 2 === 0];
+  const apply = m => { for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) if (!fn[y][x] && MASKS[m](x, y)) mod[y][x] = !mod[y][x]; };
+  const penalty = () => {
+    let p = 0, dark = 0;
+    for (let y = 0; y < size; y++) { let run = 1; for (let x = 1; x < size; x++) { if (mod[y][x] === mod[y][x - 1]) { run++; if (run === 5) p += 3; else if (run > 5) p++; } else run = 1; } }
+    for (let x = 0; x < size; x++) { let run = 1; for (let y = 1; y < size; y++) { if (mod[y][x] === mod[y - 1][x]) { run++; if (run === 5) p += 3; else if (run > 5) p++; } else run = 1; } }
+    mod.forEach(r => r.forEach(v => { if (v) dark++; }));
+    return p + Math.floor(Math.abs(dark * 20 - size * size * 10) / (size * size)) * 10;
+  };
+  let best = 0, bestP = Infinity;
+  for (let m = 0; m < 8; m++) { apply(m); formatBits(m); const p = penalty(); if (p < bestP) { bestP = p; best = m; } apply(m); }
+  apply(best); formatBits(best);
+  return mod;
+}
+function drawQr(canvas, text) {
+  const m = makeQr(text), n = m.length, q = 4, px = Math.max(2, Math.floor(180 / (n + q * 2)));
+  canvas.width = canvas.height = (n + q * 2) * px;
+  const c = canvas.getContext('2d');
+  c.fillStyle = '#fff'; c.fillRect(0, 0, canvas.width, canvas.height); c.fillStyle = '#000';
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (m[y][x]) c.fillRect((x + q) * px, (y + q) * px, px, px);
 }
 send('popup_ready');
 </script>

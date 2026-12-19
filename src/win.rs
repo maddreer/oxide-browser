@@ -935,7 +935,7 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
 /// whole page from top to bottom. `done` gets the PNG bytes or an error.
 pub fn capture_screenshot(webview: &WebView, full: bool, done: impl FnOnce(std::result::Result<Vec<u8>, String>) + 'static) {
     let done: Box<dyn FnOnce(std::result::Result<Vec<u8>, String>)> = Box::new(done);
-    let core = unsafe { webview.webview() };
+    let core = webview.webview();
     let shoot = move |core: ICoreWebView2, params: String, done: Box<dyn FnOnce(std::result::Result<Vec<u8>, String>)>| {
         let done = std::cell::RefCell::new(Some(done));
         let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
@@ -982,4 +982,245 @@ pub fn capture_screenshot(webview: &WebView, full: bool, done: impl FnOnce(std::
     unsafe {
         let _ = core.CallDevToolsProtocolMethod(&HSTRING::from("Page.getLayoutMetrics"), &HSTRING::from("{}"), &handler);
     }
+}
+
+// ---- Sound, zoom, focus -----------------------------------------------------------------------------
+
+/// Calls `on_change(playing, muted)` whenever the tab starts or stops playing sound, or is muted or unmuted.
+pub fn watch_audio(webview: &WebView, on_change: impl Fn(bool, bool) + Clone + 'static) -> windows::core::Result<()> {
+    fn state(core: &ICoreWebView2) -> (bool, bool) {
+        unsafe {
+            let Ok(c8) = core.cast::<ICoreWebView2_8>() else { return (false, false) };
+            let (mut playing, mut muted) = (BOOL::default(), BOOL::default());
+            let _ = c8.IsDocumentPlayingAudio(&mut playing);
+            let _ = c8.IsMuted(&mut muted);
+            (playing.as_bool(), muted.as_bool())
+        }
+    }
+    unsafe {
+        let core8 = webview.webview().cast::<ICoreWebView2_8>()?;
+        let (a, b) = (on_change.clone(), on_change);
+        let mut t1 = 0i64;
+        core8.add_IsDocumentPlayingAudioChanged(
+            &IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |sender, _| {
+                if let Some(s) = sender {
+                    let (p, m) = state(&s);
+                    a(p, m);
+                }
+                Ok(())
+            })),
+            &mut t1,
+        )?;
+        let mut t2 = 0i64;
+        core8.add_IsMutedChanged(
+            &IsMutedChangedEventHandler::create(Box::new(move |sender, _| {
+                if let Some(s) = sender {
+                    let (p, m) = state(&s);
+                    b(p, m);
+                }
+                Ok(())
+            })),
+            &mut t2,
+        )?;
+    }
+    Ok(())
+}
+
+pub fn set_muted(webview: &WebView, muted: bool) {
+    unsafe {
+        if let Ok(c8) = webview.webview().cast::<ICoreWebView2_8>() {
+            let _ = c8.SetIsMuted(muted);
+        }
+    }
+}
+
+/// Calls `on_change(factor)` when the page's zoom changes (Ctrl + scroll, Ctrl +/-, or Oxide setting it).
+pub fn watch_zoom(webview: &WebView, on_change: impl Fn(f64) + 'static) {
+    unsafe {
+        let controller = webview.controller();
+        let mut token = 0i64;
+        let _ = controller.add_ZoomFactorChanged(
+            &ZoomFactorChangedEventHandler::create(Box::new(move |sender, _| {
+                if let Some(c) = sender {
+                    let mut f = 1.0f64;
+                    let _ = c.ZoomFactor(&mut f);
+                    on_change(f);
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+    }
+}
+
+pub fn set_zoom(webview: &WebView, factor: f64) {
+    unsafe {
+        let _ = webview.controller().SetZoomFactor(factor.clamp(0.25, 5.0));
+    }
+}
+
+/// Calls `on_focus` when the page gets keyboard focus (the user clicked into it).
+pub fn on_got_focus(webview: &WebView, on_focus: impl Fn() + 'static) {
+    unsafe {
+        let mut token = 0i64;
+        let _ = webview.controller().add_GotFocus(
+            &FocusChangedEventHandler::create(Box::new(move |_, _| {
+                on_focus();
+                Ok(())
+            })),
+            &mut token,
+        );
+    }
+}
+
+// ---- Site permissions ---------------------------------------------------------------------------------
+
+fn profile4(webview: &WebView) -> Option<ICoreWebView2Profile4> {
+    unsafe { webview.webview().cast::<ICoreWebView2_13>().ok()?.Profile().ok()?.cast::<ICoreWebView2Profile4>().ok() }
+}
+
+/// The permissions sites have been given or refused (camera, microphone, location…): (kind, origin, state),
+/// where state is 1 = allowed, 2 = blocked.
+pub fn get_permissions(webview: &WebView, done: impl FnOnce(Vec<(i32, String, i32)>) + 'static) {
+    let Some(profile) = profile4(webview) else { return done(vec![]) };
+    let done = RefCell::new(Some(done));
+    let handler = GetNonDefaultPermissionSettingsCompletedHandler::create(Box::new(move |_, list| {
+        let mut out = Vec::new();
+        if let Some(list) = list {
+            unsafe {
+                let mut count = 0u32;
+                let _ = list.Count(&mut count);
+                for i in 0..count {
+                    let Ok(item) = list.GetValueAtIndex(i) else { continue };
+                    let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                    let mut state = COREWEBVIEW2_PERMISSION_STATE::default();
+                    let mut origin = PWSTR::null();
+                    let _ = item.PermissionKind(&mut kind);
+                    let _ = item.PermissionState(&mut state);
+                    let _ = item.PermissionOrigin(&mut origin);
+                    out.push((kind.0, take_pwstr(origin), state.0));
+                }
+            }
+        }
+        if let Some(done) = done.borrow_mut().take() {
+            done(out);
+        }
+        Ok(())
+    }));
+    unsafe {
+        let _ = profile.GetNonDefaultPermissionSettings(&handler);
+    }
+}
+
+/// Allows (1), blocks (2) or resets to "ask" (0) a permission for a site.
+pub fn set_permission(webview: &WebView, kind: i32, origin: &str, state: i32, done: impl FnOnce() + 'static) {
+    let Some(profile) = profile4(webview) else { return done() };
+    let done = RefCell::new(Some(done));
+    let handler = SetPermissionStateCompletedHandler::create(Box::new(move |_| {
+        if let Some(done) = done.borrow_mut().take() {
+            done();
+        }
+        Ok(())
+    }));
+    unsafe {
+        let _ = profile.SetPermissionState(
+            COREWEBVIEW2_PERMISSION_KIND(kind),
+            &HSTRING::from(origin),
+            COREWEBVIEW2_PERMISSION_STATE(state),
+            &handler,
+        );
+    }
+}
+
+/// Deletes a site's cookies and stored data (like "Clear site data" in Chrome's site info).
+pub fn clear_site_data(webview: &WebView, origin: &str) {
+    let params = serde_json::json!({"origin": origin, "storageTypes": "all"}).to_string();
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+    unsafe {
+        let _ = webview.webview().CallDevToolsProtocolMethod(
+            &HSTRING::from("Storage.clearDataForOrigin"),
+            &HSTRING::from(params),
+            &handler,
+        );
+    }
+}
+
+/// A small JPEG picture of what the tab shows (for the tab hover preview), as a data: URL.
+pub fn capture_thumbnail(webview: &WebView, width: f64, height: f64, done: impl FnOnce(Option<String>) + 'static) {
+    let done = RefCell::new(Some(done));
+    let params = format!(
+        r#"{{"format":"jpeg","quality":60,"clip":{{"x":0,"y":0,"width":{},"height":{},"scale":0.3}}}}"#,
+        width.max(1.0),
+        height.max(1.0)
+    );
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
+        let shot = result.ok().and_then(|_| serde_json::from_str::<serde_json::Value>(&json).ok()).and_then(|v| {
+            v.get("data").and_then(|d| d.as_str()).map(|d| format!("data:image/jpeg;base64,{d}"))
+        });
+        if let Some(done) = done.borrow_mut().take() {
+            done(shot);
+        }
+        Ok(())
+    }));
+    unsafe {
+        let _ = webview.webview().CallDevToolsProtocolMethod(&HSTRING::from("Page.captureScreenshot"), &HSTRING::from(params), &handler);
+    }
+}
+
+// ---- Site apps --------------------------------------------------------------------------------------
+
+/// A string PROPVARIANT (VT_LPWSTR) pointing at `wide`, which must outlive it. Never cleared (forgotten after use).
+unsafe fn lpwstr_propvariant(wide: &[u16]) -> windows::Win32::System::Com::StructuredStorage::PROPVARIANT {
+    use windows::Win32::System::Variant::VT_LPWSTR;
+    let mut pv = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::default();
+    unsafe {
+        (*pv.Anonymous.Anonymous).vt = VT_LPWSTR;
+        (*pv.Anonymous.Anonymous).Anonymous.pwszVal = PWSTR(wide.as_ptr() as *mut u16);
+    }
+    pv
+}
+
+/// Gives a window its own taskbar button and icon group (an installed site app), separate from Oxide's.
+pub fn set_app_user_model_id(hwnd: isize, id: &str) {
+    use windows::Win32::{
+        Foundation::HWND, Storage::EnhancedStorage::PKEY_AppUserModel_ID,
+        UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+    };
+    let wide: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let Ok(store) = SHGetPropertyStoreForWindow::<IPropertyStore>(HWND(hwnd as *mut _)) else { return };
+        let pv = lpwstr_propvariant(&wide);
+        let _ = store.SetValue(&PKEY_AppUserModel_ID, &pv);
+        let _ = store.Commit();
+        std::mem::forget(pv);
+    }
+}
+
+/// Makes a Start menu shortcut that opens a site app (`args`), with its icon and taskbar identity.
+pub fn create_shortcut(lnk: &Path, exe: &Path, args: &str, icon: &Path, app_id: &str, description: &str) -> std::result::Result<(), String> {
+    use windows::Win32::{
+        Storage::EnhancedStorage::PKEY_AppUserModel_ID,
+        System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER},
+        UI::Shell::{IShellLinkW, PropertiesSystem::IPropertyStore, ShellLink},
+    };
+    if let Some(dir) = lnk.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let wide: Vec<u16> = app_id.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(|e| e.message().to_string())?;
+        link.SetPath(&HSTRING::from(exe)).map_err(|e| e.message().to_string())?;
+        link.SetArguments(&HSTRING::from(args)).map_err(|e| e.message().to_string())?;
+        let _ = link.SetIconLocation(&HSTRING::from(icon), 0);
+        let _ = link.SetDescription(&HSTRING::from(description));
+        if let Ok(store) = link.cast::<IPropertyStore>() {
+            let pv = lpwstr_propvariant(&wide);
+            let _ = store.SetValue(&PKEY_AppUserModel_ID, &pv);
+            let _ = store.Commit();
+            std::mem::forget(pv);
+        }
+        let file: IPersistFile = link.cast().map_err(|e| e.message().to_string())?;
+        file.Save(&HSTRING::from(lnk), true).map_err(|e| e.message().to_string())?;
+    }
+    Ok(())
 }

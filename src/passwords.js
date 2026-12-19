@@ -89,12 +89,18 @@
       .item { padding: 7px 10px; border-radius: 6px; cursor: pointer; display: flex; gap: 8px; align-items: center; }
       .item:hover { background: #2f3340; }
       .key { opacity: .7; }
+      .gen { flex-direction: column; align-items: flex-start; gap: 2px; }
+      .gen .pw { font: 12px Consolas, monospace; color: #8ab4f8; letter-spacing: .02em; }
+      .gen .note { color: #9a9ca6; font-size: 11px; }
     </style><div class="box" hidden><div class="head">Saved logins</div><div class="list"></div></div>`;
     list = root.querySelector('.box');
     list.addEventListener('mousedown', e => {
       e.preventDefault();
+      if (!e.isTrusted) return;
+      const gen = e.composedPath().find(n => n.dataset && n.dataset.gen !== undefined);
+      if (gen) { useGenerated(); return; }
       const item = e.composedPath().find(n => n.dataset && n.dataset.user !== undefined);
-      if (item && e.isTrusted) send({ t: 'pw_pick', username: item.dataset.user, token });
+      if (item) send({ t: 'pw_pick', username: item.dataset.user, token });
     });
     // On <html>, not inside <body>, which the page's own framework manages.
     document.documentElement.appendChild(host);
@@ -112,6 +118,7 @@
     const r = field.getBoundingClientRect();
     list.style.left = Math.max(4, r.left) + 'px';
     list.style.top = (r.bottom + 4) + 'px';
+    list.querySelector('.head').textContent = 'Saved logins';
     const items = list.querySelector('.list');
     items.textContent = '';
     for (const name of accounts) {
@@ -125,6 +132,75 @@
     list.hidden = false;
   }
   function hide() { if (list) list.hidden = true; }
+
+  // ---------- Password generator: on sign-up and "new password" boxes, offer a strong password.
+  const CHARS = { lower: 'abcdefghijkmnopqrstuvwxyz', upper: 'ABCDEFGHJKLMNPQRSTUVWXYZ', digit: '23456789', sym: '!@#$%^&*-_=+?' };
+  function makePassword() {
+    const all = CHARS.lower + CHARS.upper + CHARS.digit + CHARS.sym;
+    const rand = n => { const a = new Uint32Array(1); crypto.getRandomValues(a); return a[0] % n; };
+    const pick = set => set[rand(set.length)];
+    const out = [pick(CHARS.lower), pick(CHARS.upper), pick(CHARS.digit), pick(CHARS.sym)];
+    while (out.length < 18) out.push(pick(all));
+    for (let i = out.length - 1; i > 0; i--) { const j = rand(i + 1); [out[i], out[j]] = [out[j], out[i]]; }
+    return out.join('');
+  }
+  function isNewPassword(pw) {
+    const ac = (pw.getAttribute('autocomplete') || '').toLowerCase();
+    if (ac.includes('new-password')) return true;
+    if (ac.includes('current-password')) return false;
+    const scope = pw.form || document;
+    const attrs = [pw.name, pw.id, pw.getAttribute('placeholder'), pw.getAttribute('aria-label')].filter(Boolean).join(' ').toLowerCase();
+    if (/new|confirm|repeat|retype|create|choose|regist|sign.?up/.test(attrs)) return true;
+    if (passwordFields(scope).length >= 2) return true;
+    const formText = ((pw.form && (pw.form.getAttribute('action') || '') + ' ' + pw.form.textContent) || '').toLowerCase().slice(0, 3000);
+    return /sign.?up|register|create (an |your )?account|join now|get started/.test(formText);
+  }
+  let generated = '', genField = null;
+  function showGenerator(field) {
+    if (!pageReady) return;
+    ensurePicker();
+    genField = field;
+    generated = generated || makePassword();
+    const r = field.getBoundingClientRect();
+    list.style.left = Math.max(4, r.left) + 'px';
+    list.style.top = (r.bottom + 4) + 'px';
+    list.querySelector('.head').textContent = 'Oxide password generator';
+    const items = list.querySelector('.list');
+    items.textContent = '';
+    const div = document.createElement('div');
+    div.className = 'item gen';
+    div.dataset.gen = '';
+    div.innerHTML = '<span>🔐 Use a strong password</span><span class="pw"></span><span class="note">Oxide saves it for this site, encrypted with your Windows account.</span>';
+    div.querySelector('.pw').textContent = generated;
+    items.appendChild(div);
+    list.hidden = false;
+  }
+  function useGenerated() {
+    if (!genField || !generated) return;
+    const scope = genField.form || document;
+    const all = passwordFields(scope);
+    // Fill the new password and its "confirm" box; leave a "current password" box alone.
+    const targets = all.filter(p => !/current-password/i.test(p.getAttribute('autocomplete') || '') && !/current|old/i.test((p.name || '') + ' ' + (p.id || '')));
+    const set = (el, value) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    (targets.length ? targets : [genField]).forEach(p => set(p, generated));
+    const user = usernameFieldFor(genField);
+    lastSent = (user ? user.value.trim() : '') + '\u0000' + generated; // already saved: no "save password?" bar for it
+    send({ t: 'pw_generated', username: user ? user.value.trim() : '', password: generated });
+    hide();
+  }
+  document.addEventListener('focusin', e => {
+    const el = e.target;
+    if (!el || el.tagName !== 'INPUT' || el.type !== 'password' || el.value) return;
+    if (isNewPassword(el)) setTimeout(() => { if (document.activeElement === el && !el.value) showGenerator(el); }, 60);
+  }, true);
+  document.addEventListener('focusout', e => {
+    if (e.target !== genField) return;
+    setTimeout(() => { if (document.activeElement !== genField && list && list.querySelector('.gen')) hide(); }, 150);
+  }, true);
 
   const attached = new WeakSet();
   function attach() {

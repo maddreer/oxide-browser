@@ -1,6 +1,7 @@
 // Release builds don't open a console window next to the browser.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod apps;
 mod autofill;
 mod filters;
 mod memory;
@@ -47,6 +48,10 @@ use storage::Store;
 
 const APP_NAME: &str = "Oxide Browser";
 const TOOLBAR_HEIGHT: f64 = 79.0;
+/// An installed site app's window has a slim title bar instead of tabs and an address bar.
+const APP_BAR_HEIGHT: f64 = 38.0;
+/// The gap between the two pages of a split screen (the divider you drag).
+const SPLIT_GAP: f64 = 6.0;
 const TOOLBAR_HTML: &str = include_str!("toolbar.html");
 const CONTENT_JS: &str = include_str!("content.js");
 const YOUTUBE_JS: &str = include_str!("youtube.js");
@@ -142,6 +147,18 @@ enum UserEvent {
     UpdateDownloaded(Result<PathBuf, String>),
     /// A screenshot of a page was taken (PNG bytes) or failed. `title` names the file.
     Screenshot { title: String, result: Result<Vec<u8>, String> },
+    /// A tab started or stopped playing sound, or was muted / unmuted.
+    Audio { tab: u32, playing: bool, muted: bool },
+    /// A tab's zoom changed.
+    Zoom { tab: u32, factor: f64 },
+    /// The user clicked into a tab's page (used by split screen to know which side is in use).
+    TabFocused(u32),
+    /// Site permissions, read for a tab's site info or the permissions page (`tab`: who asked).
+    Permissions { tab: u32, list: Vec<(i32, String, i32)> },
+    /// A small picture of a tab, for its hover preview.
+    Thumb { tab: u32, data: String },
+    /// A site app's icon was fetched (or not): finish installing it.
+    AppIcon { app: apps::SiteApp, png: Option<Vec<u8>>, tab: Option<u32> },
 }
 
 /// State that the built-in pages need. Shared with the custom-protocol handler, so it must be thread-safe.
@@ -213,6 +230,15 @@ struct Tab {
     group: Option<u32>,
     /// Token given to this page's address/card picker; required to fill a card.
     af_token: Option<String>,
+    /// Pinned: a small icon-only tab kept at the left of the strip.
+    pinned: bool,
+    /// Playing sound right now, and muted.
+    audio: bool,
+    muted: bool,
+    /// The page's zoom (1.0 = 100%).
+    zoom: f64,
+    /// A small picture of the page for the tab hover preview (data: URL).
+    thumb: Option<String>,
 }
 
 /// A colored, named group of tabs that can be folded up.
@@ -279,6 +305,18 @@ struct App {
     popup: Option<WebView>,
     popup_shown: bool,
     popup_rect: (f64, f64, f64, f64),
+    /// Split screen: the two tabs shown side by side (left, right) and where the divider is (0..1).
+    split: Option<(u32, u32)>,
+    split_ratio: f64,
+    /// An installed site app's window (its app id): slim title bar, no tabs.
+    app_mode: Option<String>,
+    /// Which pop-up menu is showing (e.g. "siteinfo", "preview").
+    popup_kind: String,
+    /// The mouse in the window (logical pixels), and a split-screen divider being dragged.
+    cursor: (f64, f64),
+    split_drag: bool,
+    /// Oxide was started for a site app only: the last session's tabs come back in the first normal window.
+    restore_pending: bool,
 }
 
 /// A tab dragged off its tab strip. While the mouse button is down it's either in its own window that follows
@@ -317,6 +355,9 @@ struct WinState {
     popup: Option<WebView>,
     popup_shown: bool,
     popup_rect: (f64, f64, f64, f64),
+    split: Option<(u32, u32)>,
+    split_ratio: f64,
+    app_mode: Option<String>,
 }
 
 struct PendingWindow {
@@ -326,6 +367,10 @@ struct PendingWindow {
     at: Option<(i32, i32)>,
     /// The mouse button is still down: the new window follows the mouse until it's let go.
     drag: bool,
+    /// Open it as an installed site app's window (app id).
+    app: Option<String>,
+    /// Open it with this page instead of the New Tab page.
+    url: Option<String>,
 }
 
 /// Is the left mouse button held down right now?
@@ -388,13 +433,14 @@ fn build_toolbar(
     window: &Window,
     shared: &Arc<Shared>,
     proxy: &EventLoopProxy<UserEvent>,
+    app: bool,
 ) -> wry::Result<WebView> {
     let p = proxy.clone();
     let wid = window.id();
     let size = window.inner_size().to_logical::<f64>(window.scale_factor());
     let skip_protocol = cfg!(target_os = "linux") && context.is_custom_protocol_registered("oxide");
     let builder = WebViewBuilder::new_with_web_context(context)
-        .with_url(format!("{INTERNAL_PREFIX}toolbar"))
+        .with_url(format!("{INTERNAL_PREFIX}toolbar{}", if app { "?app" } else { "" }))
         .with_bounds(Rect {
             position: LogicalPosition::new(0.0, 0.0).into(),
             size: LogicalSize::new(size.width, TOOLBAR_HEIGHT).into(),
@@ -519,6 +565,15 @@ fn serve_internal(shared: &Shared, request: Request<Vec<u8>>) -> Response<Cow<'s
             .body(Cow::Owned(serde_json::to_vec(&body).unwrap_or_default()))
             .unwrap();
     }
+    // An installed site app's icon (for its title bar).
+    if let Some(id) = path.strip_prefix("/app-icon/") {
+        let id: String = url::form_urlencoded::parse(id.as_bytes()).map(|(k, _)| k.into_owned()).next().unwrap_or_default();
+        let safe = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        return match safe.then(|| fs::read(apps::icon_png_path(&shared.data_dir, &id)).ok()).flatten() {
+            Some(png) => Response::builder().header("Content-Type", "image/png").body(Cow::Owned(png)).unwrap(),
+            None => Response::builder().header("Content-Type", "image/png").body(Cow::Borrowed(LOGO_PNG)).unwrap(),
+        };
+    }
     // Oxide's pop-up menus (tab and group menus, tab search, screenshot, profiles).
     if path == "/popup" {
         return Response::builder()
@@ -584,6 +639,7 @@ fn serve_internal(shared: &Shared, request: Request<Vec<u8>>) -> Response<Cow<'s
         let downloads = shared.downloads.lock().unwrap();
         let update_status = shared.update.lock().unwrap().clone();
         let autofill = shared.autofill.lock().unwrap();
+        let app_list = apps::load(&shared.data_dir);
         let ctx = pages::PageContext {
             store: &store,
             extensions: &extensions,
@@ -599,6 +655,7 @@ fn serve_internal(shared: &Shared, request: Request<Vec<u8>>) -> Response<Cow<'s
             restart_needed: network::browser_args(&store.settings) != shared.started_args,
             update: &update_status,
             autofill: &autofill,
+            apps: &app_list,
         };
         pages::render(&path, &ctx)
     };
@@ -643,6 +700,9 @@ impl App {
     fn toolbar_height(&self) -> f64 {
         if self.is_fullscreen() {
             return 0.0;
+        }
+        if self.app_mode.is_some() {
+            return APP_BAR_HEIGHT + if self.find_open { FIND_BAR_HEIGHT } else { 0.0 };
         }
         let mut h = TOOLBAR_HEIGHT;
         if self.shared.store.lock().unwrap().settings.show_bookmarks_bar {
@@ -892,7 +952,61 @@ impl App {
     }
 
     fn sidebar_shown(&self) -> bool {
-        !self.is_fullscreen() && self.shared.store.lock().unwrap().settings.show_sidebar
+        !self.is_fullscreen() && self.app_mode.is_none() && self.shared.store.lock().unwrap().settings.show_sidebar
+    }
+
+    /// Split screen is showing: the tab on screen is one of the split pair, and both are in this window.
+    fn split_visible(&self) -> bool {
+        match (self.split, self.tabs.get(self.active)) {
+            (Some((a, b)), Some(t)) => (t.id == a || t.id == b) && self.tab_index(a).is_some() && self.tab_index(b).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Where a tab's page goes: the whole page area, or its half of a split screen.
+    fn rect_for_tab(&self, id: u32) -> Rect {
+        let full = self.content_rect();
+        let Some((a, b)) = self.split.filter(|_| self.split_visible()) else { return full };
+        if id != a && id != b {
+            return full;
+        }
+        let (x, y) = { let p = full.position.to_logical::<f64>(self.window.scale_factor()); (p.x, p.y) };
+        let (w, h) = { let z = full.size.to_logical::<f64>(self.window.scale_factor()); (z.width, z.height) };
+        let left_w = ((w - SPLIT_GAP) * self.split_ratio).round().max(120.0);
+        let right_w = (w - SPLIT_GAP - left_w).max(120.0);
+        if id == a {
+            Rect { position: LogicalPosition::new(x, y).into(), size: LogicalSize::new(left_w, h).into() }
+        } else {
+            Rect { position: LogicalPosition::new(x + left_w + SPLIT_GAP, y).into(), size: LogicalSize::new(right_w, h).into() }
+        }
+    }
+
+    /// The split-screen divider, if the mouse (logical pixels) is on it.
+    fn on_split_divider(&self, x: f64, y: f64) -> bool {
+        if !self.split_visible() {
+            return false;
+        }
+        let full = self.content_rect();
+        let sf = self.window.scale_factor();
+        let p = full.position.to_logical::<f64>(sf);
+        let z = full.size.to_logical::<f64>(sf);
+        let left_w = ((z.width - SPLIT_GAP) * self.split_ratio).round().max(120.0);
+        let dx = p.x + left_w;
+        x >= dx - 2.0 && x <= dx + SPLIT_GAP + 2.0 && y >= p.y && y <= p.y + z.height
+    }
+
+    /// Shows the tab (or the split pair) that's on screen, at the right place, and hides the rest.
+    fn show_tabs(&self) {
+        let pair = self.split.filter(|_| self.split_visible());
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let on = i == self.active || pair.map_or(false, |(a, b)| tab.id == a || tab.id == b);
+            if on {
+                let _ = tab.webview.set_bounds(self.rect_for_tab(tab.id));
+                let _ = tab.webview.set_visible(true);
+            } else {
+                let _ = tab.webview.set_visible(false);
+            }
+        }
     }
 
     /// The side bar: the icon rail down the left, widened over the page while its drawer is open.
@@ -979,9 +1093,7 @@ impl App {
                 let _ = sidebar.set_bounds(self.sidebar_rect());
             }
         }
-        if let Some(tab) = self.tabs.get(self.active) {
-            let _ = tab.webview.set_bounds(self.content_rect());
-        }
+        self.show_tabs();
     }
 
     // ---- Windows -------------------------------------------------------------------------------
@@ -1004,6 +1116,9 @@ impl App {
         std::mem::swap(&mut self.popup, &mut w.popup);
         std::mem::swap(&mut self.popup_shown, &mut w.popup_shown);
         std::mem::swap(&mut self.popup_rect, &mut w.popup_rect);
+        std::mem::swap(&mut self.split, &mut w.split);
+        std::mem::swap(&mut self.split_ratio, &mut w.split_ratio);
+        std::mem::swap(&mut self.app_mode, &mut w.app_mode);
     }
 
     /// Makes the window with this id current. False if there is no such window.
@@ -1058,6 +1173,9 @@ impl App {
     /// Takes a tab out of the current window (its page keeps running) and shows the next tab there.
     fn detach_tab(&mut self, id: u32) -> Option<Tab> {
         let index = self.tab_index(id)?;
+        if self.split.map_or(false, |(a, b)| a == id || b == id) {
+            self.split = None;
+        }
         let tab = self.tabs.remove(index);
         let _ = tab.webview.set_visible(false);
         if !self.tabs.is_empty() {
@@ -1119,6 +1237,8 @@ impl App {
             tab: Some(id),
             at: Some((x - (120.0 * scale) as i32, y - (18.0 * scale) as i32)),
             drag: false,
+            app: None,
+            url: None,
         });
     }
 
@@ -1138,7 +1258,7 @@ impl App {
         // Same size as the window it came from.
         let size = Some(self.window.inner_size()).filter(|_| !self.window.is_maximized());
         let window = build_window(target, pending.at, size, !pending.drag);
-        let toolbar = match build_toolbar(&mut self.context, &window, &self.shared, &self.proxy) {
+        let toolbar = match build_toolbar(&mut self.context, &window, &self.shared, &self.proxy, pending.app.is_some()) {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("could not open a window: {e}");
@@ -1163,15 +1283,31 @@ impl App {
             popup: None,
             popup_shown: false,
             popup_rect: (0.0, 0.0, 0.0, 0.0),
+            split: None,
+            split_ratio: 0.5,
+            app_mode: None,
             sidebar: None,
             drawer_open: false,
         });
         let k = self.others.len() - 1;
         self.swap_with(k);
+        if let Some(app_id) = &pending.app {
+            self.setup_app_window(app_id);
+        }
         self.ensure_sidebar();
-        match moved {
-            Some(tab) => self.attach_tab(tab),
-            None => self.new_tab(HOME),
+        match (moved, &pending.url) {
+            (Some(tab), _) => self.attach_tab(tab),
+            (None, Some(url)) => self.new_tab(url),
+            (None, None) if self.restore_pending && pending.app.is_none() => {
+                // Oxide was started for a site app: the first normal window brings back the last session.
+                self.restore_pending = false;
+                let session = self.shared.store.lock().unwrap().load_session();
+                self.restore_session_tabs(&session);
+                if self.tabs.is_empty() {
+                    self.new_tab(HOME);
+                }
+            }
+            (None, None) => self.new_tab(HOME),
         }
         self.layout();
         if pending.drag {
@@ -1209,7 +1345,7 @@ impl App {
         let size = Some(self.window.inner_size()).filter(|_| !self.window.is_maximized());
         let window = build_window(target, Some((-32000, -32000)), size, false);
         window.set_visible(false);
-        match build_toolbar(&mut self.context, &window, &self.shared, &self.proxy) {
+        match build_toolbar(&mut self.context, &window, &self.shared, &self.proxy, false) {
             Ok(toolbar) => {
                 self.spare = Some(WinState {
                     window,
@@ -1225,6 +1361,9 @@ impl App {
                     popup: None,
                     popup_shown: false,
                     popup_rect: (0.0, 0.0, 0.0, 0.0),
+                    split: None,
+                    split_ratio: 0.5,
+                    app_mode: None,
                     sidebar: None,
                     drawer_open: false,
                 })
@@ -1434,7 +1573,7 @@ impl App {
             t.docked = None;
         }
         self.tear_log("no ready window: making one");
-        self.pending_window = Some(PendingWindow { tab: Some(id), at: Some((x - grab.0, y - grab.1)), drag: true });
+        self.pending_window = Some(PendingWindow { tab: Some(id), at: Some((x - grab.0, y - grab.1)), drag: true, app: None, url: None });
     }
 
     fn tear_end(&mut self, x: i32, y: i32) {
@@ -1510,6 +1649,11 @@ impl App {
             discarded: false,
             group: None,
             af_token: None,
+            pinned: false,
+            audio: false,
+            muted: false,
+            zoom: 1.0,
+            thumb: None,
         });
         self.activate(self.tabs.len() - 1);
     }
@@ -1622,6 +1766,18 @@ impl App {
             win::on_fullscreen_change(&webview, move |on| {
                 let _ = p_full.send_event(UserEvent::Fullscreen(id, on));
             });
+            let p_audio = self.proxy.clone();
+            let _ = win::watch_audio(&webview, move |playing, muted| {
+                let _ = p_audio.send_event(UserEvent::Audio { tab: id, playing, muted });
+            });
+            let p_zoom = self.proxy.clone();
+            win::watch_zoom(&webview, move |factor| {
+                let _ = p_zoom.send_event(UserEvent::Zoom { tab: id, factor });
+            });
+            let p_focus = self.proxy.clone();
+            win::on_got_focus(&webview, move || {
+                let _ = p_focus.send_event(UserEvent::TabFocused(id));
+            });
             let p_dl = self.proxy.clone();
             if let Err(e) = win::watch_downloads(&webview, move |e| {
                 let _ = p_dl.send_event(UserEvent::Download(e));
@@ -1701,10 +1857,8 @@ impl App {
         let _ = saver_on;
         self.active = index;
         let _ = self.toolbar.set_bounds(self.toolbar_rect());
-        let rect = self.content_rect();
+        self.show_tabs();
         let tab = &self.tabs[index];
-        let _ = tab.webview.set_bounds(rect);
-        let _ = tab.webview.set_visible(true);
         let _ = tab.webview.focus();
         self.sync_toolbar();
         self.save_session();
@@ -1851,7 +2005,14 @@ impl App {
 
     /// Remembers the open tabs (not private ones) so they come back next time.
     fn save_session(&self) {
-        // All windows' tabs; they come back together in one window. The focused window's active tab stays active.
+        // All normal windows' tabs (not site app windows); they come back together in one window. The focused
+        // window's active tab stays active. With only site app windows open, the saved session is kept as it is.
+        if self.app_mode.is_some() && self.others.iter().all(|w| w.app_mode.is_some()) {
+            return;
+        }
+        if self.restore_pending {
+            return; // started for a site app; the last session hasn't been reopened yet
+        }
         let mut session = storage::Session::default();
         let focused_is_current = self.window.id() == self.focused;
         let mut add = |tabs: &[Tab], active: usize, is_focused: bool| {
@@ -1864,10 +2025,13 @@ impl App {
                 }
                 session.tabs.push(tab.url.clone());
                 session.tab_groups.push(tab.group);
+                session.pinned.push(tab.pinned);
             }
         };
-        add(&self.tabs, self.active, focused_is_current);
-        for w in &self.others {
+        if self.app_mode.is_none() {
+            add(&self.tabs, self.active, focused_is_current);
+        }
+        for w in self.others.iter().filter(|w| w.app_mode.is_none()) {
             add(&w.tabs, w.active, w.window.id() == self.focused);
         }
         session.groups = self.groups.iter().filter_map(|g| serde_json::to_value(g).ok()).collect();
@@ -1876,6 +2040,9 @@ impl App {
 
     fn close_tab(&mut self, id: u32) {
         let Some(index) = self.tab_index(id) else { return };
+        if self.split.map_or(false, |(a, b)| a == id || b == id) {
+            self.split = None;
+        }
         let closed = self.tabs.remove(index); // dropping the WebView destroys it
         if !closed.private && closed.url != HOME {
             self.closed_tabs.push(closed.url.clone());
@@ -2114,6 +2281,10 @@ impl App {
                     "sleeping": t.sleeping || t.discarded,
                     "held": self.tear.as_ref().map_or(false, |d| d.tab == t.id && d.docked.is_some()),
                     "group": t.group,
+                    "pinned": t.pinned,
+                    "audio": t.audio,
+                    "muted": t.muted,
+                    "split": self.split.map_or(false, |(a, b)| a == t.id || b == t.id),
                 })
             })
             .collect();
@@ -2167,6 +2338,14 @@ impl App {
             },
             "translated": url::Url::parse(&active.url).ok().and_then(|u| u.host_str().map(|h| h.ends_with(".translate.goog"))).unwrap_or(false),
             "webPage": is_web_page(&active.url),
+            "secure": if active.url.starts_with(INTERNAL_PREFIX) { "internal" } else if active.url.starts_with("https://") { "secure" }
+                      else if active.url.starts_with("http://") { "insecure" } else { "other" },
+            "zoom": active.zoom,
+            "splitOn": self.split_visible(),
+            "app": self.app_mode.as_ref().map(|id| {
+                let a = apps::find(&self.shared.data_dir, id);
+                json!({"id": id, "name": a.as_ref().map(|a| a.name.clone()).unwrap_or_default(), "title": active.title})
+            }),
         });
         let _ = self
             .toolbar
@@ -2186,8 +2365,9 @@ impl App {
             "tabsearch" => {
                 let _ = self.toolbar.evaluate_script("window.rbOpenTabSearch && rbOpenTabSearch()");
             }
+            "newtab" if self.app_mode.is_some() => self.open_in_normal_window(HOME),
             "newtab" => self.new_tab(HOME),
-            "newwindow" => self.pending_window = Some(PendingWindow { tab: None, at: None, drag: false }),
+            "newwindow" => self.pending_window = Some(PendingWindow { tab: None, at: None, drag: false, app: None, url: None }),
             "close" => {
                 if let Some(id) = self.active_tab().map(|t| t.id) {
                     self.close_tab(id);
@@ -2261,6 +2441,216 @@ impl App {
         self.sync_toolbar();
     }
 
+    /// Opens the tabs of a saved session in the current window (with their groups and pins).
+    fn restore_session_tabs(&mut self, session: &storage::Session) {
+        let first = self.tabs.len();
+        let groups: Vec<TabGroup> = session.groups.iter().filter_map(|g| serde_json::from_value::<TabGroup>(g.clone()).ok()).collect();
+        for g in groups {
+            if !self.groups.iter().any(|x| x.id == g.id) {
+                self.groups.push(g);
+            }
+        }
+        self.next_group = self.groups.iter().map(|g| g.id).max().unwrap_or(0) + 1;
+        for (i, url) in session.tabs.iter().enumerate() {
+            self.new_tab(url);
+            let group = session.tab_groups.get(i).copied().flatten().filter(|g| self.groups.iter().any(|x| x.id == *g));
+            let pinned = session.pinned.get(i).copied().unwrap_or(false);
+            if let Some(tab) = self.tabs.last_mut() {
+                tab.group = if pinned { None } else { group };
+                tab.pinned = pinned;
+            }
+        }
+        self.normalize_groups();
+        if self.tabs.len() > first {
+            let active = (first + session.active).min(self.tabs.len() - 1);
+            self.activate(active);
+        }
+    }
+
+    /// Turns the current window into an installed site app's window: its name, icon and own taskbar button.
+    fn setup_app_window(&mut self, app_id: &str) {
+        self.app_mode = Some(app_id.to_string());
+        let app = apps::find(&self.shared.data_dir, app_id);
+        if let Some(app) = &app {
+            self.window.set_title(&app.name);
+        }
+        if let Ok(png) = fs::read(apps::icon_png_path(&self.shared.data_dir, app_id)) {
+            if let Some((rgba, w, h)) = apps::png_to_rgba(&png) {
+                if let Ok(icon) = tao::window::Icon::from_rgba(rgba, w, h) {
+                    self.window.set_window_icon(Some(icon));
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            use tao::platform::windows::WindowExtWindows;
+            win::set_app_user_model_id(self.window.hwnd() as isize, &format!("OxideBrowser.App.{app_id}"));
+        }
+        if let Some(sidebar) = &self.sidebar {
+            let _ = sidebar.set_visible(false);
+        }
+    }
+
+    // ---- Windows for site apps ------------------------------------------------------------------
+
+    /// Opens a page in a normal browser window (from a site app's window, or a link from another app).
+    fn open_in_normal_window(&mut self, url: &str) {
+        if self.app_mode.is_none() {
+            self.new_tab(url);
+            return;
+        }
+        if let Some(k) = self.others.iter().position(|w| w.app_mode.is_none()) {
+            self.swap_with(k);
+            self.new_tab(url);
+            self.window.set_minimized(false);
+            self.window.set_focus();
+            self.focused = self.window.id();
+        } else {
+            self.pending_window = Some(PendingWindow { tab: None, at: None, drag: false, app: None, url: Some(url.to_string()) });
+        }
+    }
+
+    /// Opens (or brings forward) an installed site app's window. With `tab`, that tab moves into it.
+    fn open_app(&mut self, id: &str, tab: Option<u32>) {
+        let Some(app) = apps::find(&self.shared.data_dir, id) else { return };
+        if self.app_mode.as_deref() == Some(id) {
+            self.window.set_minimized(false);
+            self.window.set_focus();
+            return;
+        }
+        if let Some(k) = self.others.iter().position(|w| w.app_mode.as_deref() == Some(id)) {
+            self.swap_with(k);
+            self.window.set_minimized(false);
+            self.window.set_focus();
+            self.focused = self.window.id();
+            return;
+        }
+        self.pending_window = Some(PendingWindow {
+            tab,
+            at: None,
+            drag: false,
+            app: Some(app.id.clone()),
+            url: if tab.is_none() { Some(app.url.clone()) } else { None },
+        });
+    }
+
+    /// "Install this site as an app": fetches its icon in the background, then `finish_app_install`.
+    fn start_app_install(&mut self) {
+        let Some(tab) = self.active_tab() else { return };
+        if !is_web_page(&tab.url) {
+            return;
+        }
+        let Some(id) = apps::id_for(&tab.url) else { return };
+        let app = apps::SiteApp { id, name: apps::name_for(&tab.title, &tab.url), url: tab.url.clone() };
+        let tab_id = tab.id;
+        let p = self.proxy.clone();
+        std::thread::spawn(move || {
+            let png = apps::fetch_icon(&app.url);
+            let _ = p.send_event(UserEvent::AppIcon { app, png, tab: Some(tab_id) });
+        });
+    }
+
+    fn finish_app_install(&mut self, app: apps::SiteApp, png: Option<Vec<u8>>, tab: Option<u32>) {
+        let dir = self.shared.data_dir.clone();
+        let _ = fs::create_dir_all(dir.join("apps"));
+        let png = png.unwrap_or_else(|| LOGO_PNG.to_vec());
+        let _ = fs::write(apps::icon_png_path(&dir, &app.id), &png);
+        let ico = apps::icon_ico_path(&dir, &app.id);
+        let _ = fs::write(&ico, apps::ico_from_png(&png, 128));
+        let mut list = apps::load(&dir);
+        list.retain(|a| a.id != app.id);
+        list.push(app.clone());
+        apps::save(&dir, &list);
+        // The Start menu shortcut (it can then be pinned to the taskbar).
+        #[cfg(windows)]
+        if let (Some(lnk), Ok(exe)) = (apps::shortcut_path(&app.name), std::env::current_exe()) {
+            let mut args = format!("--app={}", app.id);
+            for a in profiles::relaunch_args() {
+                args.push(' ');
+                args.push_str(&a);
+            }
+            if let Err(e) = win::create_shortcut(&lnk, &exe, &args, &ico, &format!("OxideBrowser.App.{}", app.id), &app.name) {
+                eprintln!("couldn't make the app's shortcut: {e}");
+            }
+        }
+        let _ = ico;
+        self.reload_internal_pages("apps");
+        // Like Chrome: the tab moves into the new app window.
+        if let Some(t) = tab {
+            if self.make_current_for_tab(t) {
+                self.open_app(&app.id, Some(t));
+                return;
+            }
+        }
+        self.open_app(&app.id, None);
+    }
+
+    fn uninstall_app(&mut self, id: &str) {
+        let dir = self.shared.data_dir.clone();
+        let mut list = apps::load(&dir);
+        if let Some(app) = list.iter().find(|a| a.id == id) {
+            if let Some(lnk) = apps::shortcut_path(&app.name) {
+                let _ = fs::remove_file(lnk);
+            }
+        }
+        list.retain(|a| a.id != id);
+        apps::save(&dir, &list);
+        let _ = fs::remove_file(apps::icon_png_path(&dir, id));
+        let _ = fs::remove_file(apps::icon_ico_path(&dir, id));
+        self.reload_internal_pages("apps");
+    }
+
+    // ---- Tab previews, permissions ------------------------------------------------------------------
+
+    fn capture_active_thumb(&self) {
+        let Some(tab) = self.active_tab() else { return };
+        if tab.sleeping || tab.discarded || !is_web_page(&tab.url) {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let sf = self.window.scale_factor();
+            let size = self.rect_for_tab(tab.id).size.to_logical::<f64>(sf);
+            let (id, p) = (tab.id, self.proxy.clone());
+            win::capture_thumbnail(&tab.webview, size.width, size.height, move |shot| {
+                if let Some(data) = shot {
+                    let _ = p.send_event(UserEvent::Thumb { tab: id, data });
+                }
+            });
+        }
+    }
+
+    /// Asks WebView2 for the site permissions, for the site info menu or the permissions page (tab `id`).
+    fn request_permissions(&self, id: u32) {
+        let Some(i) = self.tab_index(id) else { return };
+        #[cfg(windows)]
+        {
+            let p = self.proxy.clone();
+            win::get_permissions(&self.tabs[i].webview, move |list| {
+                let _ = p.send_event(UserEvent::Permissions { tab: id, list });
+            });
+        }
+        #[cfg(not(windows))]
+        let _ = i;
+    }
+
+    fn show_permissions(&self, tab: u32, list: Vec<(i32, String, i32)>) {
+        let Some(i) = self.tab_index(tab) else { return };
+        let all: Vec<Value> = list.iter().map(|(k, o, st)| json!({"kind": k, "origin": o, "state": st})).collect();
+        let url = self.tabs[i].url.clone();
+        if url.starts_with(&format!("{INTERNAL_PREFIX}permissions")) {
+            self.eval_in_tab(tab, &format!("window.__perms && __perms({})", Value::Array(all)));
+            return;
+        }
+        if self.popup_shown && self.popup_kind == "siteinfo" {
+            let origin = passwords::origin_of(&url).unwrap_or_default();
+            let mine: Vec<Value> = all.into_iter().filter(|p| p["origin"].as_str().map_or(false, |o| o.trim_end_matches('/') == origin)).collect();
+            if let Some(view) = &self.popup {
+                let _ = view.evaluate_script(&format!("window.rbPopupPerms && rbPopupPerms({})", Value::Array(mine)));
+            }
+        }
+    }
+
     // ---- Pop-up menus ---------------------------------------------------------------------------
 
     fn popup_bounds(&self) -> Rect {
@@ -2307,12 +2697,16 @@ impl App {
         self.popup_rect = (x, y, w, h);
         let payload = json!({"kind": kind, "data": data});
         *self.shared.popup_payload.lock().unwrap() = payload.to_string();
+        self.popup_kind = kind.to_string();
         if let Some(view) = &self.popup {
             let _ = view.set_bounds(self.popup_bounds());
             let _ = view.set_visible(true);
             #[cfg(windows)]
             win::bring_to_front(view);
-            let _ = view.focus();
+            // A tab's hover preview only shows; it doesn't take the keyboard.
+            if kind != "preview" {
+                let _ = view.focus();
+            }
             let _ = view.evaluate_script(&format!("window.rbPopup && window.rbPopup({payload})"));
         }
         self.popup_shown = true;
@@ -2347,7 +2741,42 @@ impl App {
         match kind {
             "tabmenu" => {
                 let tab = id.and_then(|id| self.tabs.iter().find(|t| t.id == id));
-                json!({"id": id, "group": tab.and_then(|t| t.group), "groups": groups, "count": self.tabs.len()})
+                let in_split = self.split.map_or(false, |(a, b)| Some(a) == id || Some(b) == id);
+                json!({"id": id, "group": tab.and_then(|t| t.group), "groups": groups, "count": self.tabs.len(),
+                       "pinned": tab.map_or(false, |t| t.pinned), "muted": tab.map_or(false, |t| t.muted),
+                       "audio": tab.map_or(false, |t| t.audio), "inSplit": in_split})
+            }
+            "siteinfo" => {
+                let tab = self.active_tab();
+                let url = tab.map(|t| t.url.clone()).unwrap_or_default();
+                let app_id = apps::id_for(&url);
+                json!({
+                    "url": url,
+                    "host": storage::host_of(&url),
+                    "origin": passwords::origin_of(&url),
+                    "secure": url.starts_with("https://"),
+                    "internal": url.starts_with(INTERNAL_PREFIX),
+                    "file": url.starts_with("file:"),
+                    "zoom": tab.map_or(1.0, |t| t.zoom),
+                    "appInstalled": app_id.map_or(false, |id| apps::find(&self.shared.data_dir, &id).is_some()),
+                    "inApp": self.app_mode.is_some(),
+                })
+            }
+            "zoom" => json!({"zoom": self.active_tab().map_or(1.0, |t| t.zoom)}),
+            "share" => {
+                let tab = self.active_tab();
+                json!({"url": tab.map(|t| t.url.clone()).unwrap_or_default(),
+                       "title": tab.map(|t| t.title.clone()).unwrap_or_default(),
+                       "canInstall": tab.map_or(false, |t| is_web_page(&t.url)) && self.app_mode.is_none()})
+            }
+            "preview" => {
+                let tab = id.and_then(|id| self.tabs.iter().find(|t| t.id == id));
+                match tab {
+                    Some(t) => json!({"title": if t.title.is_empty() { pages::display_url(&t.url) } else { t.title.clone() },
+                                      "url": pages::display_url(&t.url), "thumb": t.thumb, "sleeping": t.sleeping || t.discarded,
+                                      "audio": t.audio, "muted": t.muted, "fav": favicon_for(&t.url)}),
+                    None => json!({}),
+                }
             }
             "groupmenu" => {
                 let g = self.groups.iter().find(|g| Some(g.id) == gid);
@@ -2416,7 +2845,20 @@ impl App {
                 _ => out.push(t),
             }
         }
-        self.tabs = out;
+        // Pinned tabs always come first.
+        let (mut pinned, rest): (Vec<Tab>, Vec<Tab>) = out.into_iter().partition(|t| t.pinned);
+        pinned.extend(rest);
+        self.tabs = pinned;
+        // The two tabs of a split screen sit side by side.
+        if let Some((a, b)) = self.split {
+            if let (Some(ia), Some(ib)) = (self.tab_index(a), self.tab_index(b)) {
+                if ib != ia + 1 {
+                    let tab = self.tabs.remove(ib);
+                    let ia = self.tab_index(a).unwrap_or(0);
+                    self.tabs.insert(ia + 1, tab);
+                }
+            }
+        }
         if let Some(aid) = active_id {
             self.active = self.tab_index(aid).unwrap_or(0);
         }
@@ -2626,8 +3068,36 @@ impl App {
                 let x = msg.get("x").and_then(Value::as_f64).unwrap_or(0.0);
                 let y = msg.get("y").and_then(Value::as_f64).unwrap_or(TOOLBAR_HEIGHT);
                 let w = msg.get("w").and_then(Value::as_f64).unwrap_or(260.0);
+                // A hover preview never replaces a menu that's open.
+                if kind == "preview" && self.popup_shown && self.popup_kind != "preview" {
+                    return;
+                }
                 let data = self.popup_data(&kind, &msg);
                 self.show_popup(&kind, x, y, w, data);
+                if kind == "siteinfo" {
+                    if let Some(id) = self.active_tab().map(|t| t.id) {
+                        self.request_permissions(id);
+                    }
+                }
+            }
+            "preview_hide" => {
+                if self.popup_shown && self.popup_kind == "preview" {
+                    self.hide_popup();
+                }
+            }
+            "mute" => {
+                if let Some(i) = id.and_then(|id| self.tab_index(id)) {
+                    let muted = !self.tabs[i].muted;
+                    #[cfg(windows)]
+                    win::set_muted(&self.tabs[i].webview, muted);
+                    self.tabs[i].muted = muted;
+                    self.sync_toolbar();
+                }
+            }
+            "split_end" => {
+                self.split = None;
+                self.layout();
+                self.sync_toolbar();
             }
             "popup_ready" => {
                 if self.popup_shown {
@@ -2660,7 +3130,7 @@ impl App {
                 let gid = msg.get("group").and_then(Value::as_u64).map(|v| v as u32);
                 let a = s("a");
                 // Most choices close the menu; editing a group's name or color keeps it open.
-                if !matches!(a.as_str(), "group_set" | "profile_add" | "profile_remove" | "ts_close") {
+                if !matches!(a.as_str(), "group_set" | "profile_add" | "profile_remove" | "ts_close" | "zoom_in" | "zoom_out" | "zoom_reset" | "perm_set") {
                     self.hide_popup();
                 }
                 match a.as_str() {
@@ -2794,6 +3264,110 @@ impl App {
                     "shot" => {
                         let full = s("mode") == "full";
                         self.screenshot_active(full);
+                    }
+                    "tab_pin" | "tab_unpin" => {
+                        if let Some(i) = id.and_then(|id| self.tab_index(id)) {
+                            self.tabs[i].pinned = a == "tab_pin";
+                            if self.tabs[i].pinned {
+                                self.tabs[i].group = None;
+                                if self.split.map_or(false, |(x, y)| Some(x) == id || Some(y) == id) {
+                                    self.split = None;
+                                }
+                            }
+                            self.normalize_groups();
+                            self.layout();
+                        }
+                    }
+                    "tab_mute" => {
+                        if let Some(i) = id.and_then(|id| self.tab_index(id)) {
+                            let muted = !self.tabs[i].muted;
+                            #[cfg(windows)]
+                            win::set_muted(&self.tabs[i].webview, muted);
+                            self.tabs[i].muted = muted;
+                        }
+                    }
+                    // Split screen: the tab on screen and the chosen one side by side (or a new tab beside it).
+                    "tab_split" => {
+                        if let Some(target) = id {
+                            let active = self.tabs.get(self.active).map(|t| t.id);
+                            let (left, right) = match active {
+                                Some(act) if act != target => (act, target),
+                                _ => {
+                                    self.new_tab(HOME);
+                                    (target, self.tabs.last().map(|t| t.id).unwrap_or(target))
+                                }
+                            };
+                            if left != right {
+                                for t in self.tabs.iter_mut().filter(|t| t.id == left || t.id == right) {
+                                    t.pinned = false;
+                                }
+                                self.split = Some((left, right));
+                                self.split_ratio = 0.5;
+                                self.normalize_groups();
+                                if let Some(i) = self.tab_index(right) {
+                                    self.activate(i);
+                                }
+                                self.layout();
+                            }
+                        }
+                    }
+                    "split_end" => {
+                        self.split = None;
+                        self.layout();
+                    }
+                    "zoom_in" | "zoom_out" | "zoom_reset" => {
+                        if let Some(tab) = self.active_tab() {
+                            const STEPS: [f64; 13] = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+                            let z = tab.zoom;
+                            let next = match a.as_str() {
+                                "zoom_in" => STEPS.iter().copied().find(|&v| v > z + 0.001).unwrap_or(3.0),
+                                "zoom_out" => STEPS.iter().rev().copied().find(|&v| v < z - 0.001).unwrap_or(0.25),
+                                _ => 1.0,
+                            };
+                            #[cfg(windows)]
+                            win::set_zoom(&tab.webview, next);
+                            #[cfg(not(windows))]
+                            let _ = next;
+                        }
+                    }
+                    // Site info: change a permission for the site, or clear its cookies and data.
+                    "perm_set" => {
+                        if let Some(tab) = self.active_tab() {
+                            let origin = passwords::origin_of(&tab.url).unwrap_or_default();
+                            let kind = msg.get("kind").and_then(Value::as_i64).unwrap_or(-1) as i32;
+                            let state = msg.get("state").and_then(Value::as_i64).unwrap_or(0) as i32;
+                            if !origin.is_empty() && (0..=12).contains(&kind) && (0..=2).contains(&state) {
+                                // The menu shows the new setting by itself.
+                                #[cfg(windows)]
+                                win::set_permission(&tab.webview, kind, &origin, state, || {});
+                            }
+                        }
+                    }
+                    "site_clear" => {
+                        if let Some(tab) = self.active_tab() {
+                            if let Some(origin) = passwords::origin_of(&tab.url) {
+                                #[cfg(windows)]
+                                win::clear_site_data(&tab.webview, &origin);
+                                let id = tab.id;
+                                let _ = origin;
+                                self.reload_tab(id);
+                            }
+                        }
+                    }
+                    "site_settings" => self.open_in_normal_window(&format!("{INTERNAL_PREFIX}permissions")),
+                    "app_install" => self.start_app_install(),
+                    "app_open_browser" => {
+                        // From a site app's window: open this page in a normal browser window.
+                        if let Some(url) = self.active_tab().map(|t| t.url.clone()) {
+                            self.open_in_normal_window(&url);
+                        }
+                    }
+                    "share_email" => {
+                        if let Some(tab) = self.active_tab() {
+                            let enc = |v: &str| url::form_urlencoded::byte_serialize(v.as_bytes()).collect::<String>().replace('+', "%20");
+                            let mailto = format!("mailto:?subject={}&body={}", enc(&tab.title), enc(&tab.url));
+                            let _ = std::process::Command::new("explorer").arg(mailto).spawn();
+                        }
                     }
                     "profile_open" => {
                         let target = profiles::clean_name(&s("profile"));
@@ -3194,6 +3768,16 @@ impl App {
                 }
             }
             // The login form went away (the site signed in without loading a new page): offer to save now.
+            // The password generator filled in a new password: save it right away, so it's never lost.
+            "pw_generated" => {
+                let Some(origin) = passwords::origin_of(source) else { return };
+                let password = s("password");
+                if password.len() < 8 || password.len() > 200 {
+                    return;
+                }
+                self.shared.vault.lock().unwrap().store(&origin, &s("username"), &password);
+                self.send_password_accounts(tab_id, source);
+            }
             "pw_settled" => {
                 if let Some(index) = self.tab_index(tab_id) {
                     self.show_save_password_bar(index);
@@ -3471,6 +4055,41 @@ impl App {
                 let mut st = store.lock().unwrap();
                 st.settings.restore_session = msg.get("on").and_then(Value::as_bool).unwrap_or(true);
                 st.save_settings();
+            }
+            "perm_list" => self.request_permissions(tab_id),
+            "perm_set" => {
+                let origin = s("origin");
+                let kind = msg.get("kind").and_then(Value::as_i64).unwrap_or(-1) as i32;
+                let state = msg.get("state").and_then(Value::as_i64).unwrap_or(0) as i32;
+                if (origin.starts_with("https://") || origin.starts_with("http://")) && (0..=12).contains(&kind) && (0..=2).contains(&state) {
+                    #[cfg(windows)]
+                    if let Some(i) = self.tab_index(tab_id) {
+                        let p = self.proxy.clone();
+                        win::set_permission(&self.tabs[i].webview, kind, &origin, state, move || {
+                            let _ = p.send_event(UserEvent::Page {
+                                tab: tab_id,
+                                source: format!("{INTERNAL_PREFIX}permissions"),
+                                body: json!({"t": "rb", "a": "perm_list"}).to_string(),
+                            });
+                        });
+                    }
+                }
+            }
+            "set_autoplay" => {
+                {
+                    let mut st = store.lock().unwrap();
+                    st.settings.block_autoplay = msg.get("on").and_then(Value::as_bool).unwrap_or(true);
+                    st.save_settings();
+                }
+                self.reload_internal_pages("settings");
+            }
+            "app_open" => {
+                let id = s("id");
+                self.open_app(&id, None);
+            }
+            "app_remove" => {
+                let id = s("id");
+                self.uninstall_app(&id);
             }
             "set_sidebar" => {
                 {
@@ -3864,6 +4483,17 @@ impl App {
                 if !started && !self.tabs[index].private {
                     self.save_session();
                 }
+                // The site's remembered zoom (or 100% for sites without one).
+                if !started && is_web_page(&url) {
+                    let want = self.shared.store.lock().unwrap().settings.site_zoom.get(&storage::host_of(&url)).copied().unwrap_or(1.0);
+                    if (self.tabs[index].zoom - want).abs() > 0.001 {
+                        #[cfg(windows)]
+                        win::set_zoom(&self.tabs[index].webview, want);
+                    }
+                }
+                if !started && index == self.active {
+                    self.capture_active_thumb();
+                }
                 // A login was sent and the next page has loaded: now offer to save it.
                 if !started {
                     self.show_save_password_bar(index);
@@ -3900,6 +4530,11 @@ impl App {
                     self.focused = self.window.id();
                     return;
                 }
+                // Links from a site app's window open in a normal window.
+                if self.app_mode.is_some() {
+                    self.open_in_normal_window(&url);
+                    return;
+                }
                 // A link opened from a private tab stays private.
                 let private = self.active_tab().map(|t| t.private).unwrap_or(false);
                 self.open_tab(&url, private);
@@ -3911,11 +4546,19 @@ impl App {
                 }
             }
             UserEvent::External(urls) => {
+                let mut opened_app = false;
                 for url in urls {
-                    self.new_tab(&url);
+                    if let Some(id) = url.strip_prefix("oxide-app:") {
+                        self.open_app(id, None);
+                        opened_app = true;
+                    } else {
+                        self.open_in_normal_window(&url);
+                    }
                 }
-                self.window.set_minimized(false);
-                self.window.set_focus();
+                if !opened_app {
+                    self.window.set_minimized(false);
+                    self.window.set_focus();
+                }
             }
             UserEvent::Download(event) => self.on_download(event),
             UserEvent::UpdateChecked { result, manual } => {
@@ -3999,8 +4642,63 @@ impl App {
                     if n % 6 == 0 {
                         app.sleep_idle_tabs();
                     }
+                    // A fresh picture of the tab on screen every 20 seconds, for tab hover previews.
+                    if n % 4 == 1 {
+                        app.capture_active_thumb();
+                    }
                 });
             }
+            UserEvent::Audio { tab, playing, muted } => {
+                if let Some(i) = self.tab_index(tab) {
+                    self.tabs[i].audio = playing;
+                    self.tabs[i].muted = muted;
+                    self.sync_toolbar();
+                }
+            }
+            UserEvent::Zoom { tab, factor } => {
+                if let Some(i) = self.tab_index(tab) {
+                    self.tabs[i].zoom = factor;
+                    // Remember it for the site (Chrome does too).
+                    let host = storage::host_of(&self.tabs[i].url);
+                    if !host.is_empty() && is_web_page(&self.tabs[i].url) {
+                        let mut st = self.shared.store.lock().unwrap();
+                        let changed = if (factor - 1.0).abs() < 0.001 {
+                            st.settings.site_zoom.remove(&host).is_some()
+                        } else {
+                            st.settings.site_zoom.insert(host, factor) != Some(factor)
+                        };
+                        if changed {
+                            st.save_settings();
+                        }
+                    }
+                    if i == self.active {
+                        self.sync_toolbar();
+                        if self.popup_shown && self.popup_kind == "zoom" {
+                            if let Some(view) = &self.popup {
+                                let _ = view.evaluate_script(&format!("window.rbPopupData && rbPopupData({})", json!({"zoom": factor})));
+                            }
+                        }
+                    }
+                }
+            }
+            UserEvent::TabFocused(tab) => {
+                // Split screen: the page clicked into becomes the one the address bar shows.
+                if self.split.map_or(false, |(a, b)| a == tab || b == tab) && self.split_visible() {
+                    if let Some(i) = self.tab_index(tab) {
+                        if i != self.active {
+                            self.active = i;
+                            self.sync_toolbar();
+                        }
+                    }
+                }
+            }
+            UserEvent::Permissions { tab, list } => self.show_permissions(tab, list),
+            UserEvent::Thumb { tab, data } => {
+                if let Some(i) = self.tab_index(tab) {
+                    self.tabs[i].thumb = Some(data);
+                }
+            }
+            UserEvent::AppIcon { app, png, tab } => self.finish_app_install(app, png, tab),
             UserEvent::FindCount(q, n) => {
                 let _ = self.toolbar.evaluate_script(&format!("window.rbFindCount({}, {n})", json!(q)));
             }
@@ -4098,11 +4796,19 @@ fn main() -> wry::Result<()> {
     let _ = fs::create_dir_all(&data_dir);
     // Links from other apps arrive as command-line arguments. If Oxide is already open, hand them over.
     let start_urls = instance::urls_from_args();
+    // Started from an installed site app's shortcut (`--app=<id>`).
+    let start_app: Option<apps::SiteApp> = std::env::args()
+        .find_map(|a| a.strip_prefix("--app=").map(str::to_string))
+        .and_then(|id| apps::find(&data_dir, &id));
+    let forward: Vec<String> = match &start_app {
+        Some(app) => vec![format!("oxide-app:{}", app.id)],
+        None => start_urls.clone(),
+    };
     // Restarted from Settings: wait for the old Oxide to close, then reopen its tabs.
     let restarted = wait_for_previous_instance();
     if !restarted
         && !std::env::args().any(|a| a.starts_with("--crash-restart"))
-        && instance::forward_to_running(&data_dir, &start_urls)
+        && instance::forward_to_running(&data_dir, &forward)
     {
         return Ok(());
     }
@@ -4166,7 +4872,7 @@ fn main() -> wry::Result<()> {
 
     // All web views share one data folder, so cookies and logins are shared between tabs and windows.
     let mut context = WebContext::new(Some(data_dir.join("webview")));
-    let toolbar = build_toolbar(&mut context, &window, &shared, &proxy)?;
+    let toolbar = build_toolbar(&mut context, &window, &shared, &proxy, start_app.is_some())?;
 
     #[cfg(windows)]
     {
@@ -4218,6 +4924,9 @@ fn main() -> wry::Result<()> {
         popup: None,
         popup_shown: false,
         popup_rect: (0.0, 0.0, 0.0, 0.0),
+        split: None,
+        split_ratio: 0.5,
+        app_mode: None,
         sidebar: None,
         drawer_open: false,
         dl_panel_closed: None,
@@ -4232,6 +4941,10 @@ fn main() -> wry::Result<()> {
         update_bar_hidden: false,
         groups: Vec::new(),
         next_group: 1,
+        popup_kind: String::new(),
+        cursor: (0.0, 0.0),
+        split_drag: false,
+        restore_pending: false,
     };
     {
         // Memory figure every 5 seconds; memory saver checks the background tabs twice a minute.
@@ -4265,29 +4978,25 @@ fn main() -> wry::Result<()> {
         let store = app.shared.store.lock().unwrap();
         if store.settings.restore_session || restarted { store.load_session() } else { storage::Session::default() }
     };
-    if first_run && !importer::detect().is_empty() {
+    if let Some(site) = &start_app {
+        // Only the app's window; the last session comes back when a normal window is opened.
+        app.setup_app_window(&site.id);
+        app.restore_pending = true;
+        app.new_tab(&site.url);
+    } else if first_run && !importer::detect().is_empty() {
         app.new_tab(&format!("{INTERNAL_PREFIX}import"));
     } else if !session.tabs.is_empty() {
         // Continue where you left off.
-        app.groups = session.groups.iter().filter_map(|g| serde_json::from_value::<TabGroup>(g.clone()).ok()).collect();
-        app.next_group = app.groups.iter().map(|g| g.id).max().unwrap_or(0) + 1;
-        for (i, url) in session.tabs.iter().enumerate() {
-            app.new_tab(url);
-            let group = session.tab_groups.get(i).copied().flatten().filter(|g| app.groups.iter().any(|x| x.id == *g));
-            if let Some(tab) = app.tabs.last_mut() {
-                tab.group = group;
-            }
-        }
-        app.prune_groups();
-        let active = session.active.min(app.tabs.len().saturating_sub(1));
-        app.activate(active);
+        app.restore_session_tabs(&session);
     } else if start_urls.is_empty() {
         app.new_tab(HOME);
     }
     app.ensure_sidebar();
     app.layout();
-    for url in &start_urls {
-        app.new_tab(url);
+    if start_app.is_none() {
+        for url in &start_urls {
+            app.new_tab(url);
+        }
     }
 
     event_loop.run(move |event, target, control_flow| {
@@ -4304,6 +5013,34 @@ fn main() -> wry::Result<()> {
                         app.layout();
                         app.sync_toolbar(); // maximize / restore icon
                     }
+                    // Split screen: drag the gap between the two pages to resize them.
+                    WindowEvent::CursorMoved { position, .. } => {
+                        let p = position.to_logical::<f64>(app.window.scale_factor());
+                        app.cursor = (p.x, p.y);
+                        if app.split_drag {
+                            let full = app.content_rect();
+                            let sf = app.window.scale_factor();
+                            let fp = full.position.to_logical::<f64>(sf);
+                            let fz = full.size.to_logical::<f64>(sf);
+                            app.split_ratio = ((p.x - fp.x - SPLIT_GAP / 2.0) / (fz.width - SPLIT_GAP)).clamp(0.15, 0.85);
+                            app.show_tabs();
+                        } else {
+                            let on = app.on_split_divider(p.x, p.y);
+                            app.window.set_cursor_icon(if on { tao::window::CursorIcon::ColResize } else { tao::window::CursorIcon::Default });
+                        }
+                    }
+                    WindowEvent::MouseInput { state, button: tao::event::MouseButton::Left, .. } => {
+                        if state == tao::event::ElementState::Pressed && app.on_split_divider(app.cursor.0, app.cursor.1) {
+                            app.split_drag = true;
+                        } else if state == tao::event::ElementState::Released && app.split_drag {
+                            app.split_drag = false;
+                        }
+                    }
+                    WindowEvent::CursorLeft { .. } => {
+                        if !left_button_down() {
+                            app.split_drag = false;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -4319,6 +5056,11 @@ fn main() -> wry::Result<()> {
                     | UserEvent::Title(tab, _)
                     | UserEvent::Load { tab, .. }
                     | UserEvent::Blocked(tab)
+                    | UserEvent::Audio { tab, .. }
+                    | UserEvent::Zoom { tab, .. }
+                    | UserEvent::TabFocused(tab)
+                    | UserEvent::Permissions { tab, .. }
+                    | UserEvent::Thumb { tab, .. }
                     | UserEvent::Fullscreen(tab, _) => {
                         if !app.make_current_for_tab(*tab) {
                             return;

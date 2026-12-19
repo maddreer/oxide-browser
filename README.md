@@ -26,6 +26,17 @@ unknown publisher because the installer isn't code-signed.
 - **Download indicator** like Chrome: the download button bounces when a download starts, shows a progress ring
   while files download, and flashes green (or red) when they finish. A panel drops down under it with recent
   downloads, live progress and speed; click a finished one to open it, or the folder icon to show it in its folder.
+- **Padlock and site info**: the address bar shows whether a site is secure. Click the padlock to see and change what the
+  site may use (camera, microphone, location, notifications…), clear its cookies, or install it as an app.
+- **Site permissions** (Settings → Site permissions): everything you've allowed or blocked, for every site.
+- **Pinned tabs and tab muting**: right-click a tab to pin it or open it in split screen; click the speaker on a tab to mute it.
+- **Split screen**: two tabs side by side; drag the gap between them to resize.
+- **Tab previews**: hover a tab to see a picture of its page.
+- **Zoom badge**: shows the zoom level when a page isn't at 100%; Oxide remembers it for each site.
+- **Password generator**: suggests a strong password on sign-up forms and saves it right away.
+- **Install a site as an app**: opens in its own window with its own taskbar button and a Start menu shortcut.
+- **Autoplay blocking**: videos don't start playing with sound until you click on the page (Settings).
+- **Share**: copy the link, email it, or scan a QR code to open the page on your phone.
 - **Tab groups**: right-click a tab → *Add tab to new group*. Name and color it, click its chip to fold it up, drag tabs in and out.
 - **Tab search**: the ⌄ button at the right of the tab strip (or Ctrl+Shift+A) lists every open tab in every window, with a search box.
 - **Reader mode**: the book icon in the address bar shows just the article, in dark, sepia or light, with adjustable text size.

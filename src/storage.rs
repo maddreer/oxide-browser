@@ -61,6 +61,10 @@ pub struct Settings {
     pub skipped_version: String,
     /// The Opera GX-style side bar on the left (Proxy & VPN, Performance, Themes, Updates).
     pub show_sidebar: bool,
+    /// Videos and sounds don't start playing with sound until you click or type on the page.
+    pub block_autoplay: bool,
+    /// Zoom remembered per site (host → factor), for sites not at 100%.
+    pub site_zoom: std::collections::HashMap<String, f64>,
 }
 
 impl Default for Settings {
@@ -93,6 +97,8 @@ impl Default for Settings {
             auto_update: true,
             skipped_version: String::new(),
             show_sidebar: true,
+            block_autoplay: true,
+            site_zoom: Default::default(),
         }
     }
 }
@@ -154,6 +160,8 @@ pub struct Session {
     /// The tab group of each tab (same order as `tabs`), and the groups.
     pub tab_groups: Vec<Option<u32>>,
     pub groups: Vec<serde_json::Value>,
+    /// Which tabs are pinned (same order as `tabs`).
+    pub pinned: Vec<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

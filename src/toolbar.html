@@ -16,7 +16,7 @@
   .cap { width: 46px; height: 36px; border: none; background: none; color: #d2d4dc; align-self: flex-start;
     display: flex; align-items: center; justify-content: center; flex: none; padding: 0; }
   .cap:hover { background: #2b2e37; }
-  .cap#wclose:hover { background: #c42b1c; color: #fff; }
+  .cap#wclose:hover, .cap#aclose:hover { background: #c42b1c; color: #fff; }
   .cap svg { width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1; }
   #pwbar { display: none; height: 44px; align-items: center; gap: 10px; padding: 0 14px; background: #1f2330;
     border-bottom: 1px solid #2b2d35; font-size: 13px; }
@@ -187,16 +187,49 @@
   #tabsearch:hover { background: #2b2e37; color: #fff; }
   #tabsearch:active { transform: scale(.88); }
   #tabsearch svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
-  /* Reader and translate, inside the address bar. */
+  /* Inside the address bar: the padlock on the left; zoom, share, reader and translate on the right. */
   #addrwrap { flex: 1; position: relative; display: flex; align-items: center; min-width: 80px; }
-  #addrwrap #addr { flex: 1; padding-right: 64px; }
-  .ab { position: absolute; top: 4px; width: 26px; height: 24px; border: none; border-radius: 6px; background: none; color: #8b8d96; display: grid;
-    place-items: center; padding: 0; cursor: pointer; transition: background-color .15s, color .15s, transform .18s cubic-bezier(.3,1.6,.5,1); }
+  #addrwrap #addr { flex: 1; padding-left: 38px; padding-right: 120px; }
+  .ab { width: 26px; height: 24px; border: none; border-radius: 6px; background: none; color: #8b8d96; display: grid;
+    place-items: center; padding: 0; cursor: pointer; flex: none; transition: background-color .15s, color .15s, transform .18s cubic-bezier(.3,1.6,.5,1); }
   .ab:hover { background: #2b2e37; color: #e7e8ec; }
   .ab:active { transform: scale(.85); }
   .ab.on { color: #8ab4f8; }
   .ab[hidden] { display: none; }
-  #reader { right: 32px; } #translate { right: 4px; }
+  #abtns { position: absolute; right: 4px; top: 4px; display: flex; gap: 2px; align-items: center; }
+  #lock { position: absolute; left: 6px; top: 4px; width: auto; min-width: 26px; padding: 0 5px; display: flex; gap: 5px; z-index: 1; }
+  #lock .nt { display: none; font: 600 11.5px "Segoe UI", system-ui, sans-serif; }
+  #lock.insecure { color: #ff8a80; }
+  #lock.insecure .nt { display: inline; }
+  #lock.internal svg { opacity: .7; }
+  #zoombadge { height: 22px; padding: 0 8px; border: 1px solid #3a3d48; border-radius: 11px; background: #1f2128; color: #c9cbd3;
+    font: 600 11px "Segoe UI", system-ui, sans-serif; cursor: pointer; transition: background-color .15s, transform .2s cubic-bezier(.3,1.6,.5,1);
+    animation: chip-in .3s cubic-bezier(.3,1.5,.5,1); }
+  #zoombadge:hover { background: #2b2e37; } #zoombadge[hidden] { display: none; }
+  /* Pinned tabs: just the icon, at the left. */
+  .tab.pinned { flex: 0 0 42px; min-width: 42px; max-width: 42px; padding: 0; justify-content: center; gap: 0; }
+  .tab.pinned .t, .tab.pinned .c { display: none; }
+  .tab.pinned .snd { position: absolute; right: 2px; bottom: 2px; width: 16px; height: 16px; }
+  .tab.pinned .snd svg { width: 11px; height: 11px; }
+  /* Sound: a speaker on tabs that play sound; click it to mute. */
+  .tab .snd { flex: none; width: 20px; height: 20px; border: none; border-radius: 5px; background: none; color: inherit; padding: 0;
+    display: grid; place-items: center; cursor: pointer; opacity: .85; transition: background-color .15s, transform .18s cubic-bezier(.3,1.6,.5,1); }
+  .tab .snd:hover { background: #3a3d48; opacity: 1; }
+  .tab .snd:active { transform: scale(.82); }
+  .tab .snd svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .tab .snd.playing svg .w { animation: wave 1.2s ease-in-out infinite; transform-origin: 8px 12px; }
+  @keyframes wave { 50% { opacity: .35; } }
+  /* Split screen: the two tabs shown side by side are joined. */
+  .tab.split .t::before { content: "◫ "; color: #8ab4f8; }
+  /* A site app's window: a slim title bar instead of tabs and the address bar. */
+  #appbar { display: none; height: 38px; align-items: center; gap: 4px; padding-left: 10px; background: #121317; border-bottom: 1px solid #2b2d35; }
+  body.app #appbar { display: flex; }
+  body.app #tabs, body.app #nav, body.app #bbar, body.app #updbar { display: none !important; }
+  #appicon { width: 18px; height: 18px; border-radius: 4px; }
+  #apptitle { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40%; margin: 0 6px; }
+  #appdrag { flex: 1; align-self: stretch; }
+  #appbar .b.sm { height: 28px; min-width: 28px; }
+  #appbar .cap { height: 38px; }
   .ab svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
   /* The profile button. */
   #profile { width: 32px; height: 32px; border: none; background: none; border-radius: 50%; display: grid; place-items: center; padding: 0; cursor: pointer;
@@ -234,6 +267,17 @@
 </style>
 </head>
 <body>
+<div id="appbar">
+  <img id="appicon" alt="">
+  <span id="apptitle"></span>
+  <button class="b sm" id="appback" title="Back"><svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg></button>
+  <button class="b sm" id="appreload" title="Reload"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg></button>
+  <div id="appdrag"></div>
+  <button class="b sm" id="appmenu" title="App info"><svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="12" cy="19" r="1.3"/></svg></button>
+  <button class="cap" id="amin" title="Minimize"><svg viewBox="0 0 10 10"><path d="M0 5.5h10"/></svg></button>
+  <button class="cap" id="amax" title="Maximize"><svg viewBox="0 0 10 10"><path d="M0 0h10v10H0z"/></svg></button>
+  <button class="cap" id="aclose" title="Close"><svg viewBox="0 0 10 10"><path d="M0 0l10 10M10 0L0 10"/></svg></button>
+</div>
 <div id="tabs">
   <div id="topedge"></div>
   <button id="newtab" title="New tab (Ctrl+T)">+</button>
@@ -250,9 +294,14 @@
   <button class="b" id="reload" title="Reload (F5)"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg></button>
   <button class="b" id="home" title="Home"><svg viewBox="0 0 24 24"><path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/></svg></button>
   <div id="addrwrap">
+    <button class="ab" id="lock" title="View site information"><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><span class="nt">Not secure</span></button>
     <input id="addr" spellcheck="false" placeholder="Search or type a web address">
-    <button class="ab" id="reader" title="Reader mode"><svg viewBox="0 0 24 24"><path d="M4 5h6a3 3 0 0 1 2 1 3 3 0 0 1 2-1h6v13h-6a2 2 0 0 0-2 2 2 2 0 0 0-2-2H4z"/><path d="M12 6v14"/></svg></button>
-    <button class="ab" id="translate" title="Translate this page"><svg viewBox="0 0 24 24"><path d="M4 5h9M8.5 3v2M6 5c.5 3 2.5 5.5 5 7M11 5c-.7 3.5-3 6.5-6 8"/><path d="M13 21l4-9 4 9M14.5 18h5"/></svg></button>
+    <div id="abtns">
+      <button id="zoombadge" title="Zoom: click to change or reset" hidden>100%</button>
+      <button class="ab" id="share" title="Share this page"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 8l5-5 5 5"/><path d="M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/></svg></button>
+      <button class="ab" id="reader" title="Reader mode"><svg viewBox="0 0 24 24"><path d="M4 5h6a3 3 0 0 1 2 1 3 3 0 0 1 2-1h6v13h-6a2 2 0 0 0-2 2 2 2 0 0 0-2-2H4z"/><path d="M12 6v14"/></svg></button>
+      <button class="ab" id="translate" title="Translate this page"><svg viewBox="0 0 24 24"><path d="M4 5h9M8.5 3v2M6 5c.5 3 2.5 5.5 5 7M11 5c-.7 3.5-3 6.5-6 8"/><path d="M13 21l4-9 4 9M14.5 18h5"/></svg></button>
+    </div>
   </div>
   <button id="store" hidden title="Install this extension">Add to Oxide Browser</button>
   <button class="b" id="star" title="Bookmark this page">☆</button>
@@ -308,6 +357,8 @@ window.rbUpdate = s => {
 };
 // Draws the tab strip. While a tab is being dragged, the strip is left alone and redrawn when the drag ends.
 var lastStarUrl = null;
+const SND_ON = '<svg viewBox="0 0 24 24"><path d="M4 9h4l5-4v14l-5-4H4z"/><path class="w" d="M16.5 8.5a5 5 0 0 1 0 7"/><path class="w" d="M19 6a8.5 8.5 0 0 1 0 12"/></svg>';
+const SND_OFF = '<svg viewBox="0 0 24 24"><path d="M4 9h4l5-4v14l-5-4H4z"/><path d="M17 9l5 6M22 9l-5 6"/></svg>';
 var recentlyDragged = { id: null, at: 0 }; // a tab torn off to another window doesn't get a fade-away ghost
 function renderTabs() {
   const s = state;
@@ -355,14 +406,16 @@ function renderTabs() {
     lastGroup = g ? t.group : null;
     const el = document.createElement('div');
     el.className = 'tab' + (t.active ? ' active' : '') + (t.private ? ' private' : '') + (t.sleeping ? ' sleeping' : '') + (t.held ? ' held' : '')
-      + (g ? ' grouped' : '') + (g && g.collapsed ? ' gcollapsed' : '');
+      + (g ? ' grouped' : '') + (g && g.collapsed ? ' gcollapsed' : '') + (t.pinned ? ' pinned' : '') + (t.split ? ' split' : '');
     if (g) el.style.setProperty('--gc', `var(--g-${g.color})`);
     el.dataset.id = t.id;
     el.title = t.sleeping ? (t.title || t.url) + '\nSleeping to save memory. Click to wake it.' : (t.title || t.url);
     const icon = t.loading
       ? '<span class="spin"></span>'
       : (t.fav ? `<img src="${esc(t.fav)}" onerror="this.style.visibility='hidden'">` : '<img style="visibility:hidden">');
-    el.innerHTML = `${icon}<span class="t">${esc(t.title || t.url || 'New Tab')}</span><button class="c" title="Close (Ctrl+W)">✕</button>`;
+    const snd = (t.audio || t.muted)
+      ? `<button class="snd${t.audio && !t.muted ? ' playing' : ''}" title="${t.muted ? 'Unmute this tab' : 'Mute this tab'}">${t.muted ? SND_OFF : SND_ON}</button>` : '';
+    el.innerHTML = `${icon}<span class="t">${esc(t.title || t.url || 'New Tab')}</span>${snd}<button class="c" title="Close (Ctrl+W)">✕</button>`;
     tabs.insertBefore(el, $('newtab'));
   }
   // Put the ghosts back where their tabs were.
@@ -410,6 +463,31 @@ function updateBars(s) {
   $('star').className = 'b' + (s.bookmarked ? ' on' : '');
   $('star').disabled = !s.canBookmark;
   $('tabs').classList.toggle('maximized', !!s.maximized);
+  const lock = $('lock');
+  lock.className = 'ab ' + (s.secure || '');
+  lock.title = s.secure === 'secure' ? 'Connection is secure. Click for site information'
+    : s.secure === 'insecure' ? 'Not secure: this site doesn\'t encrypt the connection'
+    : s.secure === 'internal' ? 'Oxide page' : 'Site information';
+  lock.querySelector('svg').innerHTML = s.secure === 'insecure'
+    ? '<path d="M12 3l9 16H3z"/><path d="M12 10v4M12 17v.5"/>'
+    : s.secure === 'internal' ? '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>'
+    : '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>';
+  addr.style.paddingLeft = s.secure === 'insecure' ? '112px' : '38px';
+  const z = Math.round((s.zoom || 1) * 100);
+  const zb = $('zoombadge');
+  zb.hidden = z === 100;
+  zb.textContent = z + '%';
+  $('share').hidden = !s.webPage;
+  requestAnimationFrame(() => { addr.style.paddingRight = ($('abtns').getBoundingClientRect().width + 10) + 'px'; });
+  if (s.app) {
+    document.body.classList.add('app');
+    $('apptitle').textContent = s.app.title || s.app.name;
+    $('appicon').src = 'http://oxide.localhost/app-icon/' + encodeURIComponent(s.app.id);
+    $('appback').disabled = !s.canBack;
+    $('amax').innerHTML = s.maximized
+      ? '<svg viewBox="0 0 10 10"><path d="M2 2V0h8v8H8M0 2h8v8H0z"/></svg>'
+      : '<svg viewBox="0 0 10 10"><path d="M0 0h10v10H0z"/></svg>';
+  }
   $('reader').hidden = !s.webPage;
   $('translate').hidden = !s.webPage;
   $('translate').classList.toggle('on', !!s.translated);
@@ -490,6 +568,8 @@ $('tabs').addEventListener('mousedown', e => {
   if (!tab) return;
   const id = Number(tab.dataset.id);
   if (e.button === 2) return; // right-click: the tab menu (contextmenu below)
+  if (e.button === 0 && e.target.closest('.snd')) { e.preventDefault(); send('mute', { id }); return; }
+  hidePreview();
   if (e.button === 1 || e.target.classList.contains('c')) { e.preventDefault(); send('close', { id }); }
   else if (e.button === 0) {
     e.preventDefault(); // no image dragging or text selection
@@ -675,6 +755,42 @@ window.rbEditGroup = gid => {
   }, 60);
 };
 window.rbOpenTabSearch = () => popupAt('tabsearch', $('tabsearch'), 380, {}, true);
+// Hovering a tab for a moment shows a preview of its page.
+let previewTimer = null, previewFor = null, previewShown = false;
+function hidePreview() {
+  clearTimeout(previewTimer); previewTimer = null; previewFor = null;
+  if (previewShown) { previewShown = false; send('preview_hide'); }
+}
+$('tabs').addEventListener('mouseover', e => {
+  const tab = e.target.closest('.tab');
+  if (!tab || tab.classList.contains('ghost') || tabDrag) { if (!tab) hidePreview(); return; }
+  if (previewFor === tab.dataset.id) return;
+  clearTimeout(previewTimer);
+  previewFor = tab.dataset.id;
+  previewTimer = setTimeout(() => {
+    const r = tab.getBoundingClientRect();
+    previewShown = true;
+    send('popup', { kind: 'preview', x: r.left, y: r.bottom + 6, w: 280, id: Number(tab.dataset.id) });
+  }, previewShown ? 120 : 650);
+});
+$('tabs').addEventListener('mouseleave', hidePreview);
+$('lock').onclick = () => popupAt('siteinfo', $('lock'), 330);
+$('zoombadge').onclick = () => popupAt('zoom', $('zoombadge'), 250, {}, true);
+$('share').onclick = () => popupAt('share', $('share'), 300, {}, true);
+// A site app's title bar.
+$('appback').onclick = () => send('back');
+$('appreload').onclick = () => send('reload');
+$('appmenu').onclick = () => popupAt('siteinfo', $('appmenu'), 330, {}, true);
+$('amin').onclick = () => send('win', { a: 'min' });
+$('amax').onclick = () => send('win', { a: 'max' });
+$('aclose').onclick = () => send('win', { a: 'close' });
+for (const el of [$('appbar'), $('appdrag'), $('apptitle'), $('appicon')]) {
+  el.addEventListener('mousedown', e => {
+    if (e.button !== 0 || (e.target !== el)) return;
+    if (e.detail === 2) send('win', { a: 'max' }); else send('win', { a: 'drag' });
+  });
+}
+if (location.search.includes('app')) document.body.classList.add('app');
 $('tabsearch').onclick = () => window.rbOpenTabSearch();
 $('shot').onclick = () => popupAt('shot', $('shot'), 340, {}, true);
 $('profile').onclick = () => popupAt('profiles', $('profile'), 280, {}, true);

@@ -58,6 +58,10 @@ pub fn browser_args(s: &Settings) -> String {
         }
         _ => {} // "system": Chromium follows Windows' proxy settings (and any VPN app) on its own.
     }
+    // Media doesn't play with sound until the user has clicked or typed on the page.
+    if s.block_autoplay {
+        args.push_str(" --autoplay-policy=document-user-activation-required");
+    }
     if s.webrtc_protect && proxy_active(s) {
         // Stops video-call features (WebRTC) from going around the proxy and showing your real IP.
         args.push_str(" --force-webrtc-ip-handling-policy=disable_non_proxied_udp");

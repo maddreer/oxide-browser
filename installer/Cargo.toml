@@ -1,6 +1,6 @@
 [package]
 name = "oxide-setup"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
 description = "Installer for Oxide Browser"
 build = "build.rs"

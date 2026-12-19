@@ -92,6 +92,7 @@ pub struct PageContext<'a> {
     pub restart_needed: bool,
     pub update: &'a crate::updater::Status,
     pub autofill: &'a crate::autofill::Autofill,
+    pub apps: &'a [crate::apps::SiteApp],
 }
 
 /// Returns (status, html) for a path like "/history".
@@ -107,6 +108,8 @@ pub fn render(path: &str, ctx: &PageContext) -> (u16, String) {
         "import" => (200, import(ctx)),
         "passwords" => (200, passwords(ctx)),
         "autofill" => (200, autofill(ctx)),
+        "permissions" => (200, permissions()),
+        "apps" => (200, apps_page(ctx)),
         "taskmgr" => (200, taskmgr()),
         _ => (404, page("Not found", "<h1>Page not found</h1><p><a href=\"/newtab\">Back to the new tab page</a></p>", "")),
     }
@@ -599,6 +602,20 @@ fn settings(ctx: &PageContext) -> String {
      Passwords are encrypted with your Windows account.</p>
   <button onclick="location.href='/passwords'">Manage passwords</button>
 </div>
+<h2>Site permissions</h2>
+<div class="card">
+  <p>Camera, microphone, location, notifications and more: see what you've allowed or blocked for each site, and change it.</p>
+  <button onclick="location.href='/permissions'">Site permissions</button>
+  <p style="margin-top:14px"><label><input type="checkbox" id="autoplay" {autoplay}> Don't let videos and sounds play by themselves
+     until I click on the page</label></p>
+  <p class="muted">Takes effect after restarting Oxide.</p>
+</div>
+<h2>Apps</h2>
+<div class="card">
+  <p>Sites you've installed as apps open in their own window, with their own taskbar button and Start menu shortcut.
+     To install one, click the padlock in the address bar (or the share button) and choose <b>Install as app</b>.</p>
+  <button onclick="location.href='/apps'">Manage apps</button>
+</div>
 <h2>Addresses and payment cards</h2>
 <div class="card">
   <p>Save your addresses and cards, and Oxide offers to fill them in when you click an address or checkout box.
@@ -689,9 +706,11 @@ fn settings(ctx: &PageContext) -> String {
             "<p class=\"muted\">Install Oxide with OxideBrowserSetup.exe to make it your default browser.</p>"
         },
         yt_state = if ctx.store.youtube_blocking_off() { "<b>off</b>" } else { "<span class=\"ok\">on</span>" },
+        autoplay = if s.block_autoplay { "checked" } else { "" },
     );
     let script = r#"
 document.getElementById('ab').addEventListener('change', e => act('set_adblock', {on: e.target.checked}));
+document.getElementById('autoplay').addEventListener('change', e => act('set_autoplay', {on: e.target.checked}));
 document.querySelectorAll('input[name=startup]').forEach(r => r.addEventListener('change', e => act('set_restore', {on: e.target.value === 'restore'})));
 const ramSave = () => act('set_ram_limit', {mb: +document.getElementById('ramlimit').value, hard: document.getElementById('ramhard').checked});
 document.getElementById('ramlimit').addEventListener('change', ramSave);
@@ -796,6 +815,80 @@ draw();"#,
         script_json(&json!(never))
     );
     page("Passwords", body, &script)
+}
+
+/// What sites may use: camera, microphone, location, notifications… (read from WebView2 when the page opens).
+fn permissions() -> String {
+    let body = r#"<main><h1>Site permissions</h1>
+<p class="muted">What you've allowed or blocked for each site. Sites not listed ask first. Change a setting here, or
+remove it so the site asks again next time.</p>
+<input id="q" type="search" placeholder="Search sites" style="margin-bottom:14px">
+<div id="list"><p class="muted">Loading…</p></div>
+</main>
+<style>
+.site h3 { margin:0 0 6px; font-size:15px; font-weight:600; display:flex; align-items:center; gap:8px; }
+.site h3 img { width:16px; height:16px; }
+.perm { display:flex; align-items:center; gap:12px; padding:6px 2px; }
+.perm .n { flex:1; } .perm .ic { width:22px; text-align:center; }
+select.st { padding:5px 8px; }
+</style>"#;
+    let script = r#"
+const KINDS = {1:['🎤','Microphone'],2:['📷','Camera'],3:['📍','Location'],4:['🔔','Notifications'],5:['📡','Motion and other sensors'],
+  6:['📋','Read the clipboard'],7:['⬇️','Download several files'],8:['📁','Edit files on your PC'],9:['▶️','Play media with sound'],
+  10:['🔤','Use your fonts'],11:['🎹','MIDI devices'],12:['🪟','Manage windows on your screens'],0:['❔','Other']};
+let perms = [];
+window.__perms = list => { perms = list; draw(); };
+function draw() {
+  const q = document.getElementById('q').value.toLowerCase();
+  const by = {};
+  perms.filter(p => !q || p.origin.toLowerCase().includes(q)).forEach(p => (by[p.origin] = by[p.origin] || []).push(p));
+  const sites = Object.keys(by).sort();
+  document.getElementById('list').innerHTML = sites.length ? sites.map(o => `<div class="card site">
+    <h3><img src="${esc(o)}/favicon.ico" onerror="this.style.visibility='hidden'">${esc(o.replace(/^https?:\/\//, ''))}</h3>
+    ${by[o].map(p => `<div class="perm"><span class="ic">${(KINDS[p.kind] || KINDS[0])[0]}</span><span class="n">${(KINDS[p.kind] || KINDS[0])[1]}</span>
+      <select class="st" data-o="${esc(o)}" data-k="${p.kind}"><option value="1"${p.state === 1 ? ' selected' : ''}>Allowed</option>
+      <option value="2"${p.state === 2 ? ' selected' : ''}>Blocked</option></select>
+      <button class="x" title="Ask again next time" data-reset data-o="${esc(o)}" data-k="${p.kind}">✕</button></div>`).join('')}
+  </div>`).join('') : '<div class="card"><p class="muted">No sites have been given or refused permissions yet.</p></div>';
+}
+document.getElementById('list').addEventListener('change', e => {
+  const s = e.target.closest('select.st'); if (!s) return;
+  act('perm_set', {origin: s.dataset.o, kind: +s.dataset.k, state: +s.value});
+});
+document.getElementById('list').addEventListener('click', e => {
+  const b = e.target.closest('[data-reset]'); if (!b) return;
+  act('perm_set', {origin: b.dataset.o, kind: +b.dataset.k, state: 0});
+});
+document.getElementById('q').addEventListener('input', draw);
+act('perm_list');
+"#;
+    page("Site permissions", body, script)
+}
+
+/// Sites installed as apps.
+fn apps_page(ctx: &PageContext) -> String {
+    let list: Vec<_> = ctx.apps.iter().map(|a| json!({"id": a.id, "name": a.name, "url": a.url})).collect();
+    let body = r#"<main><h1>Apps</h1>
+<p class="muted">Sites installed as apps open in their own window with their own taskbar button. Each has a shortcut in the
+Start menu (in <b>Oxide Apps</b>): right-click it there to pin it to the taskbar or Start.</p>
+<div class="card" id="list"></div>
+<p class="muted">To install a site, open it, click the padlock in the address bar and choose <b>Install as app</b>.</p>
+</main>"#;
+    let script = format!(
+        r#"const apps = {};
+document.getElementById('list').innerHTML = apps.length ? apps.map(a => `<div class="row">
+  <img src="${{esc(a.url.replace(/^(https?:\/\/[^/]+).*/, '$1'))}}/favicon.ico" onerror="this.style.visibility='hidden'">
+  <div class="grow"><div class="title">${{esc(a.name)}}</div><div class="sub">${{esc(a.url)}}</div></div>
+  <button data-open="${{esc(a.id)}}">Open</button><button class="danger" data-remove="${{esc(a.id)}}">Uninstall</button></div>`).join('')
+  : '<p class="muted">No apps installed yet.</p>';
+document.getElementById('list').addEventListener('click', e => {{
+  const o = e.target.dataset.open, r = e.target.dataset.remove;
+  if (o) act('app_open', {{id: o}});
+  if (r && confirm('Uninstall this app? Its Start menu shortcut is removed too. You stay signed in to the site.')) act('app_remove', {{id: r}});
+}});"#,
+        script_json(&json!(list))
+    );
+    page("Apps", body, &script)
 }
 
 /// Saved addresses and payment cards.
