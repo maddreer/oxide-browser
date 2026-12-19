@@ -1,6 +1,7 @@
 // Release builds don't open a console window next to the browser.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autofill;
 mod filters;
 mod memory;
 mod network;
@@ -9,6 +10,7 @@ mod importer;
 mod instance;
 mod pages;
 mod passwords;
+mod profiles;
 mod storage;
 mod themes;
 mod webstore;
@@ -49,6 +51,9 @@ const TOOLBAR_HTML: &str = include_str!("toolbar.html");
 const CONTENT_JS: &str = include_str!("content.js");
 const YOUTUBE_JS: &str = include_str!("youtube.js");
 const PASSWORDS_JS: &str = include_str!("passwords.js");
+const AUTOFILL_JS: &str = include_str!("autofill.js");
+const READER_JS: &str = include_str!("reader.js");
+const POPUP_HTML: &str = include_str!("popup.html");
 /// Height of the "Save password?" bar under the address bar.
 const PASSWORD_BAR_HEIGHT: f64 = 44.0;
 const BOOKMARKS_BAR_HEIGHT: f64 = 33.0;
@@ -135,6 +140,8 @@ enum UserEvent {
     UpdateProgress(u8),
     /// The update's installer was downloaded and checked (or failed).
     UpdateDownloaded(Result<PathBuf, String>),
+    /// A screenshot of a page was taken (PNG bytes) or failed. `title` names the file.
+    Screenshot { title: String, result: Result<Vec<u8>, String> },
 }
 
 /// State that the built-in pages need. Shared with the custom-protocol handler, so it must be thread-safe.
@@ -159,6 +166,12 @@ struct Shared {
     update: Mutex<updater::Status>,
     /// The WebView2 start-up arguments Oxide is running with (proxy, SmartScreen…).
     started_args: String,
+    /// Saved addresses and payment cards.
+    autofill: Arc<Mutex<autofill::Autofill>>,
+    /// The main Oxide data folder (the default profile's), and the profile this copy runs ("" = default).
+    root_dir: PathBuf,
+    profile: String,    /// The last pop-up menu shown, sent again when the menu's page finishes loading.
+    popup_payload: Mutex<String>,
 }
 
 impl Shared {
@@ -196,7 +209,22 @@ struct Tab {
     sleeping: bool,
     /// Unloaded by the RAM limiter: its page was closed to free memory and reloads when the tab is clicked.
     discarded: bool,
+    /// The tab group it's in, if any.
+    group: Option<u32>,
+    /// Token given to this page's address/card picker; required to fill a card.
+    af_token: Option<String>,
 }
+
+/// A colored, named group of tabs that can be folded up.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct TabGroup {
+    id: u32,
+    name: String,
+    color: String,
+    collapsed: bool,
+}
+
+const GROUP_COLORS: &[&str] = &["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"];
 
 struct App {
     window: Window,
@@ -244,6 +272,13 @@ struct App {
     want_spare: bool,
     /// The update bar was closed with "Later" (it comes back at the next check).
     update_bar_hidden: bool,
+    /// Tab groups (in any window; a tab keeps its group when it moves to another window).
+    groups: Vec<TabGroup>,
+    next_group: u32,
+    /// The pop-up menu (tab and group menus, tab search, screenshot, profiles) and whether it's showing.
+    popup: Option<WebView>,
+    popup_shown: bool,
+    popup_rect: (f64, f64, f64, f64),
 }
 
 /// A tab dragged off its tab strip. While the mouse button is down it's either in its own window that follows
@@ -279,6 +314,9 @@ struct WinState {
     dl_panel_shown: bool,
     sidebar: Option<WebView>,
     drawer_open: bool,
+    popup: Option<WebView>,
+    popup_shown: bool,
+    popup_rect: (f64, f64, f64, f64),
 }
 
 struct PendingWindow {
@@ -481,6 +519,13 @@ fn serve_internal(shared: &Shared, request: Request<Vec<u8>>) -> Response<Cow<'s
             .body(Cow::Owned(serde_json::to_vec(&body).unwrap_or_default()))
             .unwrap();
     }
+    // Oxide's pop-up menus (tab and group menus, tab search, screenshot, profiles).
+    if path == "/popup" {
+        return Response::builder()
+            .header("Content-Type", "text/html; charset=utf-8")
+            .body(Cow::Borrowed(POPUP_HTML.as_bytes()))
+            .unwrap();
+    }
     // The download panel and its list (most recent first, with live progress).
     if path == "/downloads-panel" {
         return Response::builder()
@@ -538,6 +583,7 @@ fn serve_internal(shared: &Shared, request: Request<Vec<u8>>) -> Response<Cow<'s
         let vault = shared.vault.lock().unwrap();
         let downloads = shared.downloads.lock().unwrap();
         let update_status = shared.update.lock().unwrap().clone();
+        let autofill = shared.autofill.lock().unwrap();
         let ctx = pages::PageContext {
             store: &store,
             extensions: &extensions,
@@ -552,6 +598,7 @@ fn serve_internal(shared: &Shared, request: Request<Vec<u8>>) -> Response<Cow<'s
             installed: shared.installed,
             restart_needed: network::browser_args(&store.settings) != shared.started_args,
             update: &update_status,
+            autofill: &autofill,
         };
         pages::render(&path, &ctx)
     };
@@ -920,6 +967,11 @@ impl App {
         if let Some(panel) = &self.dl_panel {
             let _ = panel.set_bounds(self.dl_panel_rect());
         }
+        if self.popup_shown {
+            if let Some(popup) = &self.popup {
+                let _ = popup.set_bounds(self.popup_bounds());
+            }
+        }
         if let Some(sidebar) = &self.sidebar {
             let shown = self.sidebar_shown();
             let _ = sidebar.set_visible(shown);
@@ -949,6 +1001,9 @@ impl App {
         std::mem::swap(&mut self.dl_panel_shown, &mut w.dl_panel_shown);
         std::mem::swap(&mut self.sidebar, &mut w.sidebar);
         std::mem::swap(&mut self.drawer_open, &mut w.drawer_open);
+        std::mem::swap(&mut self.popup, &mut w.popup);
+        std::mem::swap(&mut self.popup_shown, &mut w.popup_shown);
+        std::mem::swap(&mut self.popup_rect, &mut w.popup_rect);
     }
 
     /// Makes the window with this id current. False if there is no such window.
@@ -1105,6 +1160,9 @@ impl App {
             f11: false,
             dl_panel: None,
             dl_panel_shown: false,
+            popup: None,
+            popup_shown: false,
+            popup_rect: (0.0, 0.0, 0.0, 0.0),
             sidebar: None,
             drawer_open: false,
         });
@@ -1164,6 +1222,9 @@ impl App {
                     f11: false,
                     dl_panel: None,
                     dl_panel_shown: false,
+                    popup: None,
+                    popup_shown: false,
+                    popup_rect: (0.0, 0.0, 0.0, 0.0),
                     sidebar: None,
                     drawer_open: false,
                 })
@@ -1447,6 +1508,8 @@ impl App {
             last_active: std::time::Instant::now(),
             sleeping: false,
             discarded: false,
+            group: None,
+            af_token: None,
         });
         self.activate(self.tabs.len() - 1);
     }
@@ -1477,6 +1540,7 @@ impl App {
                 .with_initialization_script_for_main_only(youtube_flag_js(youtube_off), true)
                 .with_initialization_script_for_main_only(YOUTUBE_JS, true)
                 .with_initialization_script_for_main_only(PASSWORDS_JS, true)
+                .with_initialization_script_for_main_only(AUTOFILL_JS, true)
 
                 .with_ipc_handler(move |request: Request<String>| {
                     let _ = p_ipc.send_event(UserEvent::Page {
@@ -1585,6 +1649,12 @@ impl App {
     fn activate(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
+        }
+        // A tab in a folded-up group unfolds the group.
+        if let Some(gid) = self.tabs[index].group {
+            if let Some(g) = self.groups.iter_mut().find(|g| g.id == gid && g.collapsed) {
+                g.collapsed = false;
+            }
         }
         let saver_on = self.memory_saver_minutes().is_some();
         let previous = self.active;
@@ -1793,12 +1863,14 @@ impl App {
                     session.active = session.tabs.len();
                 }
                 session.tabs.push(tab.url.clone());
+                session.tab_groups.push(tab.group);
             }
         };
         add(&self.tabs, self.active, focused_is_current);
         for w in &self.others {
             add(&w.tabs, w.active, w.window.id() == self.focused);
         }
+        session.groups = self.groups.iter().filter_map(|g| serde_json::to_value(g).ok()).collect();
         self.shared.store.lock().unwrap().save_session(&session);
     }
 
@@ -2041,6 +2113,7 @@ impl App {
                     "private": t.private,
                     "sleeping": t.sleeping || t.discarded,
                     "held": self.tear.as_ref().map_or(false, |d| d.tab == t.id && d.docked.is_some()),
+                    "group": t.group,
                 })
             })
             .collect();
@@ -2086,21 +2159,33 @@ impl App {
             "canBookmark": is_web_page(&active.url),
             "shield": shield,
             "blocked": active.blocked.get(),
+            "groups": self.groups.iter().map(|g| json!({"id": g.id, "name": g.name, "color": g.color, "collapsed": g.collapsed})).collect::<Vec<_>>(),
+            "profile": {
+                "name": profiles::info(&self.shared.root_dir, &self.shared.profile).name,
+                "color": profiles::info(&self.shared.root_dir, &self.shared.profile).color,
+                "isDefault": self.shared.profile.is_empty(),
+            },
+            "translated": url::Url::parse(&active.url).ok().and_then(|u| u.host_str().map(|h| h.ends_with(".translate.goog"))).unwrap_or(false),
+            "webPage": is_web_page(&active.url),
         });
         let _ = self
             .toolbar
             .evaluate_script(&format!("window.rbUpdate && window.rbUpdate({state})"));
 
-        let title = if active.title.is_empty() {
+        let app_name = if self.shared.profile.is_empty() {
             APP_NAME.to_string()
         } else {
-            format!("{} - {APP_NAME}", active.title)
+            format!("{APP_NAME} ({})", self.shared.profile)
         };
+        let title = if active.title.is_empty() { app_name } else { format!("{} - {app_name}", active.title) };
         self.window.set_title(&title);
     }
 
     fn shortcut(&mut self, key: &str) {
         match key {
+            "tabsearch" => {
+                let _ = self.toolbar.evaluate_script("window.rbOpenTabSearch && rbOpenTabSearch()");
+            }
             "newtab" => self.new_tab(HOME),
             "newwindow" => self.pending_window = Some(PendingWindow { tab: None, at: None, drag: false }),
             "close" => {
@@ -2176,6 +2261,352 @@ impl App {
         self.sync_toolbar();
     }
 
+    // ---- Pop-up menus ---------------------------------------------------------------------------
+
+    fn popup_bounds(&self) -> Rect {
+        let (x, y, w, h) = self.popup_rect;
+        Rect { position: LogicalPosition::new(x, y).into(), size: LogicalSize::new(w, h).into() }
+    }
+
+    /// Shows a pop-up menu (`kind`) in the current window below (x, y), `w` wide. It sizes itself to fit.
+    fn show_popup(&mut self, kind: &str, x: f64, y: f64, w: f64, data: Value) {
+        if self.popup.is_none() {
+            let wid = self.window.id();
+            let p = self.proxy.clone();
+            let shared = self.shared.clone();
+            let skip_protocol = cfg!(target_os = "linux") && self.context.is_custom_protocol_registered("oxide");
+            let builder = WebViewBuilder::new_with_web_context(&mut self.context)
+                .with_url(format!("{INTERNAL_PREFIX}popup"))
+                .with_bounds(Rect { position: LogicalPosition::new(x, y).into(), size: LogicalSize::new(w, 40.0).into() })
+                .with_background_color((32, 34, 40, 255))
+                .with_ipc_handler(move |request: Request<String>| {
+                    let _ = p.send_event(UserEvent::Toolbar(wid, request.body().clone()));
+                });
+            let builder = if skip_protocol {
+                builder
+            } else {
+                builder.with_custom_protocol("oxide".into(), move |_id, request| serve_internal(&shared, request))
+            };
+            // Every web view in Oxide must be made with the same engine options, or WebView2 refuses to make it.
+            #[cfg(windows)]
+            let builder = builder
+                .with_browser_extensions_enabled(true)
+                .with_additional_browser_args(self.shared.started_args.clone());
+            match builder.build_as_child(&self.window) {
+                Ok(view) => self.popup = Some(view),
+                Err(e) => {
+                    eprintln!("could not show the menu: {e}");
+                    return;
+                }
+            }
+        }
+        let (ww, wh) = self.logical_size();
+        let w = w.min(ww - 16.0).max(160.0);
+        let x = x.clamp(8.0, (ww - w - 8.0).max(8.0));
+        let h = self.popup_rect.3.clamp(40.0, (wh - y - 8.0).max(40.0));
+        self.popup_rect = (x, y, w, h);
+        let payload = json!({"kind": kind, "data": data});
+        *self.shared.popup_payload.lock().unwrap() = payload.to_string();
+        if let Some(view) = &self.popup {
+            let _ = view.set_bounds(self.popup_bounds());
+            let _ = view.set_visible(true);
+            #[cfg(windows)]
+            win::bring_to_front(view);
+            let _ = view.focus();
+            let _ = view.evaluate_script(&format!("window.rbPopup && window.rbPopup({payload})"));
+        }
+        self.popup_shown = true;
+    }
+
+    fn resize_popup(&mut self, h: f64) {
+        let (_, wh) = self.logical_size();
+        let (x, y, w, _) = self.popup_rect;
+        self.popup_rect = (x, y, w, h.min(wh - y - 8.0).max(40.0));
+        if let Some(view) = &self.popup {
+            let _ = view.set_bounds(self.popup_bounds());
+        }
+    }
+
+    fn hide_popup(&mut self) {
+        if let Some(view) = &self.popup {
+            let _ = view.set_visible(false);
+        }
+        self.popup_shown = false;
+    }
+
+    /// What a pop-up menu shows.
+    fn popup_data(&self, kind: &str, msg: &Value) -> Value {
+        let id = msg.get("id").and_then(Value::as_u64).map(|v| v as u32);
+        let gid = msg.get("group").and_then(Value::as_u64).map(|v| v as u32);
+        let groups: Vec<Value> = self
+            .groups
+            .iter()
+            .filter(|g| self.tabs.iter().any(|t| t.group == Some(g.id)))
+            .map(|g| json!({"id": g.id, "name": g.name, "color": g.color}))
+            .collect();
+        match kind {
+            "tabmenu" => {
+                let tab = id.and_then(|id| self.tabs.iter().find(|t| t.id == id));
+                json!({"id": id, "group": tab.and_then(|t| t.group), "groups": groups, "count": self.tabs.len()})
+            }
+            "groupmenu" => {
+                let g = self.groups.iter().find(|g| Some(g.id) == gid);
+                json!({"group": g.map(|g| json!({"id": g.id, "name": g.name, "color": g.color, "collapsed": g.collapsed})),
+                       "colors": GROUP_COLORS, "fresh": msg.get("fresh").and_then(Value::as_bool).unwrap_or(false)})
+            }
+            "tabsearch" => {
+                let mut list = Vec::new();
+                let mut add = |tabs: &[Tab], active: usize, window: usize, here: bool| {
+                    for (i, t) in tabs.iter().enumerate() {
+                        list.push(json!({
+                            "id": t.id,
+                            "title": if t.title.is_empty() { pages::display_url(&t.url) } else { t.title.clone() },
+                            "url": pages::display_url(&t.url),
+                            "fav": favicon_for(&t.url),
+                            "active": here && i == active,
+                            "window": window,
+                            "here": here,
+                            "sleeping": t.sleeping || t.discarded,
+                            "private": t.private,
+                        }));
+                    }
+                };
+                add(&self.tabs, self.active, 1, true);
+                for (k, w) in self.others.iter().enumerate() {
+                    add(&w.tabs, w.active, k + 2, false);
+                }
+                json!({"tabs": list, "windows": self.others.len() + 1})
+            }
+            "profiles" => json!({
+                "list": profiles::list(&self.shared.root_dir, &self.shared.profile),
+                "colors": profiles::COLORS,
+            }),
+            _ => json!({}),
+        }
+    }
+
+    // ---- Tab groups -----------------------------------------------------------------------------
+
+    /// Drops groups that no longer have tabs in any window.
+    fn prune_groups(&mut self) {
+        let mut used: HashSet<u32> = self.tabs.iter().filter_map(|t| t.group).collect();
+        for w in &self.others {
+            used.extend(w.tabs.iter().filter_map(|t| t.group));
+        }
+        self.groups.retain(|g| used.contains(&g.id));
+    }
+
+    /// Keeps each group's tabs side by side in the current window (where its first tab is).
+    fn normalize_groups(&mut self) {
+        let active_id = self.tabs.get(self.active).map(|t| t.id);
+        let mut tabs: Vec<Tab> = std::mem::take(&mut self.tabs);
+        let mut out: Vec<Tab> = Vec::with_capacity(tabs.len());
+        let mut done: HashSet<u32> = HashSet::new();
+        while !tabs.is_empty() {
+            let t = tabs.remove(0);
+            match t.group {
+                Some(g) if !done.contains(&g) => {
+                    done.insert(g);
+                    out.push(t);
+                    let mut i = 0;
+                    while i < tabs.len() {
+                        if tabs[i].group == Some(g) { out.push(tabs.remove(i)); } else { i += 1; }
+                    }
+                }
+                _ => out.push(t),
+            }
+        }
+        self.tabs = out;
+        if let Some(aid) = active_id {
+            self.active = self.tab_index(aid).unwrap_or(0);
+        }
+        self.prune_groups();
+    }
+
+    /// Moves a tab to a place in the strip (index in this window's tabs).
+    fn move_tab_to(&mut self, id: u32, to: usize) {
+        let Some(from) = self.tab_index(id) else { return };
+        let active_id = self.tabs.get(self.active).map(|t| t.id);
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to.min(self.tabs.len()), tab);
+        if let Some(aid) = active_id {
+            self.active = self.tab_index(aid).unwrap_or(0);
+        }
+    }
+
+    fn next_group_color(&self) -> String {
+        let used: Vec<&str> = self.groups.iter().map(|g| g.color.as_str()).collect();
+        GROUP_COLORS.iter().skip(1).find(|c| !used.contains(c)).unwrap_or(&GROUP_COLORS[1 + self.groups.len() % 8]).to_string()
+    }
+
+    fn group_tab(&mut self, id: u32, gid: Option<u32>) -> Option<u32> {
+        let gid = match gid {
+            Some(g) if self.groups.iter().any(|x| x.id == g) => g,
+            _ => {
+                let g = self.next_group;
+                self.next_group += 1;
+                let color = self.next_group_color();
+                self.groups.push(TabGroup { id: g, name: String::new(), color, collapsed: false });
+                g
+            }
+        };
+        let index = self.tab_index(id)?;
+        self.tabs[index].group = Some(gid);
+        // Join the end of the group.
+        if let Some(last) = self.tabs.iter().rposition(|t| t.group == Some(gid) && t.id != id) {
+            let to = if last >= index { last } else { last + 1 };
+            self.move_tab_to(id, to);
+        }
+        self.normalize_groups();
+        Some(gid)
+    }
+
+    fn ungroup_tab(&mut self, id: u32) {
+        let Some(index) = self.tab_index(id) else { return };
+        let Some(gid) = self.tabs[index].group.take() else { return };
+        // Step out to just after the rest of the group.
+        if let Some(last) = self.tabs.iter().rposition(|t| t.group == Some(gid)) {
+            let to = if last >= index { last } else { last + 1 };
+            self.move_tab_to(id, to);
+        }
+        self.prune_groups();
+    }
+
+    /// Folds a group up (or opens it). Folding the group of the tab on screen switches to a tab outside it.
+    fn toggle_group(&mut self, gid: u32) {
+        let Some(g) = self.groups.iter_mut().find(|g| g.id == gid) else { return };
+        g.collapsed = !g.collapsed;
+        let collapsed = g.collapsed;
+        if collapsed && self.tabs.get(self.active).map_or(false, |t| t.group == Some(gid)) {
+            let outside = |t: &Tab| t.group != Some(gid);
+            let after = (self.active..self.tabs.len()).find(|&i| outside(&self.tabs[i]));
+            let before = (0..self.active).rev().find(|&i| outside(&self.tabs[i]));
+            match after.or(before) {
+                Some(i) => {
+                    // Activate without unfolding the group again.
+                    self.activate(i);
+                }
+                None => self.new_tab(HOME),
+            }
+        }
+        self.sync_toolbar();
+        self.save_session();
+    }
+
+    // ---- Page tools -----------------------------------------------------------------------------
+
+    /// Shows the page through Google Translate, or back to the original if it's already translated.
+    fn translate_active(&mut self, lang: &str) {
+        let Some(tab) = self.active_tab() else { return };
+        let url = tab.url.clone();
+        let Ok(parsed) = url::Url::parse(&url) else { return };
+        let host = parsed.host_str().unwrap_or("").to_string();
+        if let Some(enc) = host.strip_suffix(".translate.goog") {
+            // Back to the original: the translated address encodes the site's host with dashes.
+            let original_host = enc.replace("--", "\u{1}").replace('-', ".").replace('\u{1}', "-");
+            let mut back = parsed.clone();
+            if back.set_host(Some(&original_host)).is_ok() {
+                let kept: Vec<(String, String)> =
+                    parsed.query_pairs().filter(|(k, _)| !k.starts_with("_x_tr_")).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+                back.set_query(None);
+                if !kept.is_empty() {
+                    back.query_pairs_mut().extend_pairs(kept);
+                }
+                let _ = back.set_scheme("https");
+                self.navigate_active(back.as_str());
+            }
+            return;
+        }
+        if !is_web_page(&url) {
+            return;
+        }
+        let lang: String = lang.chars().take_while(|c| c.is_ascii_alphabetic()).take(3).collect();
+        let lang = if lang.is_empty() { "en".to_string() } else { lang.to_lowercase() };
+        let target = format!(
+            "https://translate.google.com/translate?sl=auto&tl={lang}&hl={lang}&u={}",
+            url::form_urlencoded::byte_serialize(url.as_bytes()).collect::<String>()
+        );
+        self.navigate_active(&target);
+    }
+
+    fn screenshot_active(&mut self, full: bool) {
+        let Some(tab) = self.active_tab() else { return };
+        let title = if tab.title.is_empty() { pages::display_url(&tab.url) } else { tab.title.clone() };
+        #[cfg(windows)]
+        {
+            let p = self.proxy.clone();
+            win::capture_screenshot(&tab.webview, full, move |result| {
+                let _ = p.send_event(UserEvent::Screenshot { title, result });
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (title, full);
+        }
+    }
+
+    /// Saves a screenshot to the Downloads folder and shows it in the download list (where it can be opened
+    /// or dragged out).
+    fn save_screenshot(&mut self, title: &str, png: Vec<u8>) {
+        let dir = std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Downloads")).unwrap_or_else(|| self.shared.data_dir.clone());
+        let _ = fs::create_dir_all(&dir);
+        let clean: String = title
+            .chars()
+            .map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.') { c } else { ' ' })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let clean: String = clean.chars().take(60).collect();
+        let stamp = {
+            let secs = storage::now();
+            let (d, t) = (secs / 86400, secs % 86400);
+            format!("{d}-{:02}{:02}{:02}", t / 3600, (t / 60) % 60, t % 60)
+        };
+        let path = dir.join(format!("Screenshot {} {stamp}.png", if clean.is_empty() { "page" } else { clean.trim() }));
+        if fs::write(&path, &png).is_err() {
+            return;
+        }
+        let path_str = path.to_string_lossy().into_owned();
+        {
+            let mut list = self.shared.downloads.lock().unwrap();
+            let size = png.len() as u64;
+            list.push(storage::Download {
+                url: String::new(),
+                path: path_str,
+                state: "Done".into(),
+                time: storage::now(),
+                id: 0,
+                total: size,
+                received: size,
+            });
+            self.shared.store.lock().unwrap().save_downloads(&list);
+        }
+        self.reload_internal_pages("downloads");
+        self.dl_indicator("done");
+        self.show_dl_panel(true);
+    }
+
+    /// Sends the page its saved addresses and cards (cards without their numbers) for the autofill picker.
+    fn send_autofill(&mut self, tab_id: u32, source: &str) {
+        if !(source.starts_with("https://") || source.starts_with("http://")) || source.starts_with(INTERNAL_PREFIX) {
+            return;
+        }
+        let (addresses, cards) = {
+            let af = self.shared.autofill.lock().unwrap();
+            if af.is_empty() {
+                return;
+            }
+            // Cards only on secure pages.
+            let cards = if source.starts_with("https://") { af.cards_public() } else { vec![] };
+            (serde_json::to_value(af.addresses()).unwrap_or(Value::Null), cards)
+        };
+        let Some(index) = self.tab_index(tab_id) else { return };
+        let token = random_token();
+        self.tabs[index].af_token = Some(token.clone());
+        self.eval_in_tab(tab_id, &format!("window.__oxideAf && window.__oxideAf({addresses}, {}, {})", json!(cards), json!(token)));
+    }
+
     fn handle_toolbar(&mut self, msg: Value) {
         let s = |key: &str| msg.get(key).and_then(Value::as_str).unwrap_or("").to_string();
         // Using the tab strip or toolbar counts as the user doing something (see `UserEvent::OpenTab`);
@@ -2189,19 +2620,243 @@ impl App {
                 self.sync_toolbar();
                 self.apply_theme();
             }
+            // ---- Pop-up menus. The toolbar asks for one at a place; the menu itself sends "pm" actions.
+            "popup" => {
+                let kind = s("kind");
+                let x = msg.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+                let y = msg.get("y").and_then(Value::as_f64).unwrap_or(TOOLBAR_HEIGHT);
+                let w = msg.get("w").and_then(Value::as_f64).unwrap_or(260.0);
+                let data = self.popup_data(&kind, &msg);
+                self.show_popup(&kind, x, y, w, data);
+            }
+            "popup_ready" => {
+                if self.popup_shown {
+                    let payload = self.shared.popup_payload.lock().unwrap().clone();
+                    if let Some(view) = &self.popup {
+                        let _ = view.evaluate_script(&format!("window.rbPopup && window.rbPopup({payload})"));
+                    }
+                }
+            }
+            "popup_size" => {
+                let h = msg.get("h").and_then(Value::as_f64).unwrap_or(200.0);
+                self.resize_popup(h);
+            }
+            "popup_close" => self.hide_popup(),
+            "group_toggle" => {
+                if let Some(g) = msg.get("group").and_then(Value::as_u64) {
+                    self.toggle_group(g as u32);
+                }
+            }
+            "translate" => self.translate_active(&s("lang")),
+            "reader" => {
+                if let Some(tab) = self.active_tab() {
+                    if is_web_page(&tab.url) {
+                        let id = tab.id;
+                        self.eval_in_tab(id, READER_JS);
+                    }
+                }
+            }
+            "pm" => {
+                let gid = msg.get("group").and_then(Value::as_u64).map(|v| v as u32);
+                let a = s("a");
+                // Most choices close the menu; editing a group's name or color keeps it open.
+                if !matches!(a.as_str(), "group_set" | "profile_add" | "profile_remove" | "ts_close") {
+                    self.hide_popup();
+                }
+                match a.as_str() {
+                    "tab_new_right" => {
+                        if let Some(index) = id.and_then(|id| self.tab_index(id)) {
+                            let group = self.tabs[index].group;
+                            self.new_tab(HOME);
+                            if let Some(new_id) = self.tabs.last().map(|t| t.id) {
+                                self.move_tab_to(new_id, index + 1);
+                                if let Some(i) = self.tab_index(new_id) {
+                                    self.tabs[i].group = group;
+                                    self.activate(i);
+                                }
+                            }
+                        }
+                    }
+                    "tab_dup" => {
+                        if let Some(index) = id.and_then(|id| self.tab_index(id)) {
+                            let (url, private, group) = (self.tabs[index].url.clone(), self.tabs[index].private, self.tabs[index].group);
+                            self.open_tab(&url, private);
+                            if let Some(new_id) = self.tabs.last().map(|t| t.id) {
+                                self.move_tab_to(new_id, index + 1);
+                                if let Some(i) = self.tab_index(new_id) {
+                                    self.tabs[i].group = group;
+                                    self.activate(i);
+                                }
+                            }
+                        }
+                    }
+                    "tab_reload" => {
+                        if let Some(id) = id {
+                            self.reload_tab(id);
+                        }
+                    }
+                    "tab_close" => {
+                        if let Some(id) = id {
+                            self.close_tab(id);
+                        }
+                    }
+                    "tab_close_others" => {
+                        if let Some(id) = id {
+                            let others: Vec<u32> = self.tabs.iter().map(|t| t.id).filter(|&t| t != id).collect();
+                            for t in others {
+                                self.close_tab(t);
+                            }
+                        }
+                    }
+                    "tab_group_new" => {
+                        if let Some(id) = id {
+                            if let Some(g) = self.group_tab(id, None) {
+                                self.sync_toolbar();
+                                self.save_session();
+                                // Name it right away, like Chrome.
+                                let _ = self.toolbar.evaluate_script(&format!("window.rbEditGroup && rbEditGroup({g})"));
+                            }
+                        }
+                    }
+                    "tab_group_add" => {
+                        if let Some(id) = id {
+                            self.group_tab(id, gid);
+                        }
+                    }
+                    "tab_group_remove" => {
+                        if let Some(id) = id {
+                            self.ungroup_tab(id);
+                        }
+                    }
+                    "group_set" => {
+                        if let Some(g) = self.groups.iter_mut().find(|g| Some(g.id) == gid) {
+                            if let Some(name) = msg.get("name").and_then(Value::as_str) {
+                                g.name = name.chars().take(40).collect();
+                            }
+                            if let Some(color) = msg.get("color").and_then(Value::as_str) {
+                                if GROUP_COLORS.contains(&color) {
+                                    g.color = color.to_string();
+                                }
+                            }
+                        }
+                    }
+                    "group_newtab" => {
+                        if let Some(g) = gid {
+                            self.new_tab(HOME);
+                            if let Some(new_id) = self.tabs.last().map(|t| t.id) {
+                                self.group_tab(new_id, Some(g));
+                                if let Some(i) = self.tab_index(new_id) {
+                                    self.activate(i);
+                                }
+                            }
+                        }
+                    }
+                    "group_ungroup" => {
+                        for t in self.tabs.iter_mut().filter(|t| t.group.is_some() && t.group == gid) {
+                            t.group = None;
+                        }
+                        self.prune_groups();
+                    }
+                    "group_close" => {
+                        let ids: Vec<u32> = self.tabs.iter().filter(|t| t.group.is_some() && t.group == gid).map(|t| t.id).collect();
+                        for t in ids {
+                            self.close_tab(t);
+                        }
+                        self.prune_groups();
+                    }
+                    // Tab search: switch to a tab in any window, or close it.
+                    "ts_switch" => {
+                        if let Some(id) = id {
+                            if self.make_current_for_tab(id) {
+                                if let Some(i) = self.tab_index(id) {
+                                    self.activate(i);
+                                }
+                                self.window.set_minimized(false);
+                                self.window.set_focus();
+                                self.focused = self.window.id();
+                            }
+                        }
+                    }
+                    "ts_close" => {
+                        if let Some(id) = id {
+                            let home = self.window.id();
+                            if self.make_current_for_tab(id) {
+                                self.close_tab(id);
+                            }
+                            if self.make_current_window(home) {
+                                let data = self.popup_data("tabsearch", &json!({}));
+                                if let Some(view) = &self.popup {
+                                    let _ = view.evaluate_script(&format!("window.rbPopupData && rbPopupData({data})"));
+                                }
+                            }
+                        }
+                    }
+                    "shot" => {
+                        let full = s("mode") == "full";
+                        self.screenshot_active(full);
+                    }
+                    "profile_open" => {
+                        let target = profiles::clean_name(&s("profile"));
+                        if target != self.shared.profile {
+                            profiles::launch(&target);
+                        }
+                    }
+                    "profile_add" => {
+                        match profiles::add(&self.shared.root_dir, &s("name"), &s("color")) {
+                            Ok(name) => {
+                                self.hide_popup();
+                                profiles::launch(&name);
+                            }
+                            Err(e) => {
+                                if let Some(view) = &self.popup {
+                                    let _ = view.evaluate_script(&format!("window.rbPopupError && rbPopupError({})", json!(e)));
+                                }
+                            }
+                        }
+                    }
+                    "profile_remove" => {
+                        let target = profiles::clean_name(&s("profile"));
+                        if !target.is_empty() && target != self.shared.profile {
+                            profiles::remove(&self.shared.root_dir, &target);
+                        }
+                        let data = self.popup_data("profiles", &json!({}));
+                        if let Some(view) = &self.popup {
+                            let _ = view.evaluate_script(&format!("window.rbPopupData && rbPopupData({data})"));
+                        }
+                    }
+                    "profile_rename_default" => profiles::set_default_name(&self.shared.root_dir, &s("name")),
+                    _ => {}
+                }
+                self.sync_toolbar();
+                self.save_session();
+            }
             "new" => self.new_tab(HOME),
             // A tab dragged to a new place in the tab strip.
             "move_tab" => {
-                let to = msg.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                if let Some(from) = id.and_then(|id| self.tab_index(id)) {
-                    let active_id = self.tabs.get(self.active).map(|t| t.id);
-                    let tab = self.tabs.remove(from);
-                    self.tabs.insert(to.min(self.tabs.len()), tab);
-                    if let Some(aid) = active_id {
-                        self.active = self.tab_index(aid).unwrap_or(0);
+                // Dropped before the tab `before` (or at the end). Dropped between two tabs of a group, it joins
+                // the group; dragged away from the rest of its group, it leaves it.
+                if let Some(id) = id {
+                    let before = msg.get("before").and_then(Value::as_u64).map(|v| v as u32);
+                    if let Some(from) = self.tab_index(id) {
+                        let active_id = self.tabs.get(self.active).map(|t| t.id);
+                        let tab = self.tabs.remove(from);
+                        let to = before.and_then(|b| self.tab_index(b)).unwrap_or(self.tabs.len());
+                        self.tabs.insert(to, tab);
+                        let left = to.checked_sub(1).and_then(|i| self.tabs.get(i)).and_then(|t| t.group);
+                        let right = self.tabs.get(to + 1).and_then(|t| t.group);
+                        let mine = self.tabs[to].group;
+                        if left.is_some() && left == right {
+                            self.tabs[to].group = left;
+                        } else if mine.is_some() && left != mine && right != mine {
+                            self.tabs[to].group = None;
+                        }
+                        if let Some(aid) = active_id {
+                            self.active = self.tab_index(aid).unwrap_or(0);
+                        }
+                        self.normalize_groups();
+                        self.sync_toolbar();
+                        self.save_session();
                     }
-                    self.sync_toolbar();
-                    self.save_session();
                 }
             }
             // A tab drag started in the strip: get a window ready in case it's pulled off.
@@ -2560,6 +3215,24 @@ impl App {
                 // A fresh token for the next pick.
                 self.send_password_accounts(tab_id, source);
             }
+            // Autofill: the page found an address or card form and asks what's saved.
+            "af_query" => self.send_autofill(tab_id, source),
+            // The user picked a card in the picker: only then does the page get its number (secure pages only).
+            "af_card" => {
+                if !source.starts_with("https://") {
+                    return;
+                }
+                let Some(index) = self.tab_index(tab_id) else { return };
+                let token = s("token");
+                if token.is_empty() || self.tabs[index].af_token.as_deref() != Some(token.as_str()) {
+                    return;
+                }
+                let card = self.shared.autofill.lock().unwrap().card_for_fill(&s("id"));
+                if let Some(card) = card {
+                    self.eval_in_tab(tab_id, &format!("window.__oxideAfCard && window.__oxideAfCard({card})"));
+                }
+                self.send_autofill(tab_id, source);
+            }
             // Everything else may only come from the browser's own pages.
             "rb" if source.starts_with(INTERNAL_PREFIX) => self.handle_internal_action(tab_id, &msg),
             _ => {}
@@ -2570,6 +3243,27 @@ impl App {
         let s = |key: &str| msg.get(key).and_then(Value::as_str).unwrap_or("").to_string();
         let store = self.shared.store.clone();
         match s("a").as_str() {
+            "af_save_address" => {
+                if let Some(a) = msg.get("address") {
+                    self.shared.autofill.lock().unwrap().save_address(a);
+                }
+                self.reload_internal_pages("autofill");
+            }
+            "af_delete_address" => {
+                self.shared.autofill.lock().unwrap().delete_address(&s("id"));
+                self.reload_internal_pages("autofill");
+            }
+            "af_save_card" => {
+                let result = msg.get("card").map(|c| self.shared.autofill.lock().unwrap().save_card(c));
+                match result {
+                    Some(Err(e)) => self.eval_in_tab(tab_id, &format!("window.__afError && __afError({})", json!(e))),
+                    _ => self.reload_internal_pages("autofill"),
+                }
+            }
+            "af_delete_card" => {
+                self.shared.autofill.lock().unwrap().delete_card(&s("id"));
+                self.reload_internal_pages("autofill");
+            }
             "refresh_processes" => self.refresh_process_labels(),
             "check_updates" => {
                 self.check_for_updates(true);
@@ -3257,6 +3951,10 @@ impl App {
                     });
                 }
             }
+            UserEvent::Screenshot { title, result } => match result {
+                Ok(png) => self.save_screenshot(&title, png),
+                Err(e) => eprintln!("screenshot failed: {e}"),
+            },
             UserEvent::UpdateDownloaded(result) => match result {
                 Ok(installer) => {
                     *self.shared.update.lock().unwrap() = updater::Status::Installing;
@@ -3379,7 +4077,10 @@ fn restart_after_crash(store: &Arc<Mutex<Store>>) -> ! {
         .unwrap_or(0);
     if restarts < 3 {
         if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe).arg(format!("--crash-restart={}", restarts + 1)).spawn();
+            let _ = std::process::Command::new(exe)
+                .arg(format!("--crash-restart={}", restarts + 1))
+                .args(profiles::relaunch_args())
+                .spawn();
         }
     }
     std::process::exit(1);
@@ -3390,7 +4091,10 @@ Each extension folder must contain a manifest.json file.\r\n\
 Restart Oxide Browser after adding or removing an extension.\r\n";
 
 fn main() -> wry::Result<()> {
-    let data_dir = data_dir();
+    // Each profile has its own data folder (cookies, history, passwords, settings…).
+    let root_dir = data_dir();
+    let profile = profiles::current();
+    let data_dir = profiles::dir_for(&root_dir, &profile);
     let _ = fs::create_dir_all(&data_dir);
     // Links from other apps arrive as command-line arguments. If Oxide is already open, hand them over.
     let start_urls = instance::urls_from_args();
@@ -3429,6 +4133,10 @@ fn main() -> wry::Result<()> {
         tab_info: Mutex::new(Vec::new()),
         update: Mutex::new(updater::Status::Idle),
         started_args: network::browser_args(&Store::load(&data_dir).settings),
+        autofill: Arc::new(Mutex::new(autofill::Autofill::load(&data_dir))),
+        root_dir: root_dir.clone(),
+        profile: profile.clone(),
+        popup_payload: Mutex::new(String::new()),
     });
     // Themes installed as extensions by older versions move to the themes folder.
     let _ = fs::create_dir_all(&shared.themes_dir);
@@ -3507,6 +4215,9 @@ fn main() -> wry::Result<()> {
         f11: false,
         dl_panel: None,
         dl_panel_shown: false,
+        popup: None,
+        popup_shown: false,
+        popup_rect: (0.0, 0.0, 0.0, 0.0),
         sidebar: None,
         drawer_open: false,
         dl_panel_closed: None,
@@ -3519,6 +4230,8 @@ fn main() -> wry::Result<()> {
         started_at: std::time::Instant::now(),
         user_acted: false,
         update_bar_hidden: false,
+        groups: Vec::new(),
+        next_group: 1,
     };
     {
         // Memory figure every 5 seconds; memory saver checks the background tabs twice a minute.
@@ -3556,9 +4269,16 @@ fn main() -> wry::Result<()> {
         app.new_tab(&format!("{INTERNAL_PREFIX}import"));
     } else if !session.tabs.is_empty() {
         // Continue where you left off.
-        for url in &session.tabs {
+        app.groups = session.groups.iter().filter_map(|g| serde_json::from_value::<TabGroup>(g.clone()).ok()).collect();
+        app.next_group = app.groups.iter().map(|g| g.id).max().unwrap_or(0) + 1;
+        for (i, url) in session.tabs.iter().enumerate() {
             app.new_tab(url);
+            let group = session.tab_groups.get(i).copied().flatten().filter(|g| app.groups.iter().any(|x| x.id == *g));
+            if let Some(tab) = app.tabs.last_mut() {
+                tab.group = group;
+            }
         }
+        app.prune_groups();
         let active = session.active.min(app.tabs.len().saturating_sub(1));
         app.activate(active);
     } else if start_urls.is_empty() {
@@ -3624,6 +4344,7 @@ fn main() -> wry::Result<()> {
                 if let Ok(exe) = std::env::current_exe() {
                     let _ = std::process::Command::new(exe)
                         .arg(format!("--after-restart={}", std::process::id()))
+                        .args(profiles::relaunch_args())
                         .spawn();
                 }
             }

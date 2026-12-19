@@ -123,11 +123,11 @@ mod dpapi {
     }
 }
 
-fn encrypt(password: &str) -> Option<String> {
+pub(crate) fn encrypt(password: &str) -> Option<String> {
     dpapi::protect(password.as_bytes()).map(|b| to_hex(&b))
 }
 
-fn decrypt(secret: &str) -> Option<String> {
+pub(crate) fn decrypt(secret: &str) -> Option<String> {
     String::from_utf8(dpapi::unprotect(&from_hex(secret)?)?).ok()
 }
 

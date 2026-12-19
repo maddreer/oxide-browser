@@ -905,3 +905,81 @@ pub fn watch_downloads(webview: &WebView, report: impl Fn(DownloadEvent) + Clone
     }
     Ok(())
 }
+
+/// Decodes standard base64 (as the DevTools protocol returns images).
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for c in text.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' => continue,
+            _ => return None,
+        } as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// Takes a PNG screenshot of a tab's page with the DevTools protocol: what's on screen, or with `full` the
+/// whole page from top to bottom. `done` gets the PNG bytes or an error.
+pub fn capture_screenshot(webview: &WebView, full: bool, done: impl FnOnce(std::result::Result<Vec<u8>, String>) + 'static) {
+    let done: Box<dyn FnOnce(std::result::Result<Vec<u8>, String>)> = Box::new(done);
+    let core = unsafe { webview.webview() };
+    let shoot = move |core: ICoreWebView2, params: String, done: Box<dyn FnOnce(std::result::Result<Vec<u8>, String>)>| {
+        let done = std::cell::RefCell::new(Some(done));
+        let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
+            let out = result.map_err(|e| e.message().to_string()).and_then(|_| {
+                let v: serde_json::Value = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+                let data = v.get("data").and_then(|d| d.as_str()).ok_or_else(|| "no image in the reply".to_string())?;
+                base64_decode(data).ok_or_else(|| "the image couldn't be read".to_string())
+            });
+            if let Some(done) = done.borrow_mut().take() {
+                done(out);
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = core.CallDevToolsProtocolMethod(
+                &HSTRING::from("Page.captureScreenshot"),
+                &HSTRING::from(params),
+                &handler,
+            );
+        }
+    };
+    if !full {
+        shoot(core, r#"{"format":"png"}"#.to_string(), done);
+        return;
+    }
+    // The whole page: ask how big it is, then capture beyond what's on screen (at most 16384 pixels tall).
+    let core2 = core.clone();
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
+        let size = result.ok().and_then(|_| serde_json::from_str::<serde_json::Value>(&json).ok()).and_then(|v| {
+            let c = v.get("cssContentSize").or_else(|| v.get("contentSize"))?;
+            Some((c.get("width")?.as_f64()?, c.get("height")?.as_f64()?))
+        });
+        let params = match size {
+            Some((w, h)) => format!(
+                r#"{{"format":"png","captureBeyondViewport":true,"clip":{{"x":0,"y":0,"width":{},"height":{},"scale":1}}}}"#,
+                w.max(1.0).min(8192.0),
+                h.max(1.0).min(16384.0)
+            ),
+            None => r#"{"format":"png","captureBeyondViewport":true}"#.to_string(),
+        };
+        shoot(core2, params, done);
+        Ok(())
+    }));
+    unsafe {
+        let _ = core.CallDevToolsProtocolMethod(&HSTRING::from("Page.getLayoutMetrics"), &HSTRING::from("{}"), &handler);
+    }
+}

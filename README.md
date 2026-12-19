@@ -26,6 +26,13 @@ unknown publisher because the installer isn't code-signed.
 - **Download indicator** like Chrome: the download button bounces when a download starts, shows a progress ring
   while files download, and flashes green (or red) when they finish. A panel drops down under it with recent
   downloads, live progress and speed; click a finished one to open it, or the folder icon to show it in its folder.
+- **Tab groups**: right-click a tab → *Add tab to new group*. Name and color it, click its chip to fold it up, drag tabs in and out.
+- **Tab search**: the ⌄ button at the right of the tab strip (or Ctrl+Shift+A) lists every open tab in every window, with a search box.
+- **Reader mode**: the book icon in the address bar shows just the article, in dark, sepia or light, with adjustable text size.
+- **Translate**: the translate icon in the address bar shows the page through Google Translate in your language; click it again for the original.
+- **Screenshots**: the camera button saves the visible area or the full page to your Downloads folder.
+- **Autofill**: save addresses and payment cards (Settings → Addresses and payment cards). Card numbers are encrypted with your Windows account; security codes are never saved.
+- **Profiles**: the round button at the right of the toolbar. Each profile has its own cookies, history, bookmarks, passwords and extensions, and opens in its own window.
 - **Drag downloads out**: drag a finished file from the download list into a folder, onto the desktop or into another app.
 - **Address bar completion** like Chrome: type the start of a site you use (`yo`) and it fills in the rest
   (`youtube.com`), so Enter goes straight there. Sites you visit most rank first, then bookmarks and well-known

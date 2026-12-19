@@ -1,0 +1,233 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<!-- Oxide's pop-up menus: tab and group menus, tab search, the screenshot menu and the profile menu.
+     Oxide shows this page in a small window under the button or tab that opened it. -->
+<style>
+  :root { color-scheme: dark; --g-grey:#9aa0a6; --g-blue:#8ab4f8; --g-red:#f28b82; --g-yellow:#fdd663; --g-green:#81c995;
+    --g-pink:#ff8bcb; --g-purple:#c58af9; --g-cyan:#78d9ec; --g-orange:#fcad70; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: #202228; color: #e7e8ec; font: 13px "Segoe UI", system-ui, sans-serif; user-select: none; overflow: hidden; }
+  body { border: 1px solid #3a3d48; border-radius: 10px; }
+  #root { padding: 5px; }
+  #root.pop { animation: pop .2s cubic-bezier(.2,1.1,.35,1); transform-origin: 20% 0; }
+  @keyframes pop { from { opacity: 0; transform: translateY(-6px) scale(.97); } to { opacity: 1; transform: none; } }
+  .item { display: flex; align-items: center; gap: 10px; height: 32px; padding: 0 10px; border-radius: 7px; cursor: default;
+    transition: background-color .12s; white-space: nowrap; }
+  .item:hover, .item.sel { background: #2f3340; }
+  .item .ic { width: 18px; text-align: center; color: #a9abb5; flex: none; }
+  .item .k { margin-left: auto; color: #7d8090; font-size: 11px; }
+  .item.danger:hover { background: #4a2229; }
+  .sep { height: 1px; background: #2f323b; margin: 5px 4px; }
+  .head { color: #8f92a0; font-size: 11px; padding: 6px 10px 3px; text-transform: uppercase; letter-spacing: .05em; }
+  .dot { width: 12px; height: 12px; border-radius: 50%; flex: none; }
+  input[type=text] { width: 100%; height: 34px; background: #121317; color: #e7e8ec; border: 1px solid #3a3d48; border-radius: 8px;
+    padding: 0 11px; font: inherit; outline: none; transition: border-color .15s, box-shadow .2s; }
+  input[type=text]:focus { border-color: #5b8cff; box-shadow: 0 0 0 3px rgba(91,140,255,.18); }
+  .swatches { display: flex; gap: 8px; padding: 10px 6px 6px; flex-wrap: wrap; }
+  .sw { width: 22px; height: 22px; border-radius: 50%; cursor: pointer; border: 2px solid transparent; transition: transform .18s cubic-bezier(.3,1.6,.5,1), box-shadow .15s; }
+  .sw:hover { transform: scale(1.15); }
+  .sw.on { box-shadow: 0 0 0 2px #202228, 0 0 0 4px currentColor; }
+  /* Tab search */
+  .ts-list { max-height: 420px; overflow-y: auto; margin-top: 6px; }
+  .ts-list::-webkit-scrollbar { width: 8px; } .ts-list::-webkit-scrollbar-thumb { background: #3a3d48; border-radius: 4px; }
+  .ts { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 8px; cursor: default; transition: background-color .12s; }
+  .ts:hover, .ts.sel { background: #2f3340; }
+  .ts img { width: 16px; height: 16px; flex: none; }
+  .ts .g { flex: 1; min-width: 0; }
+  .ts .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ts .u { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #8f92a0; font-size: 11.5px; }
+  .ts .badge { font-size: 10.5px; color: #a9abb5; background: #2b2e37; border-radius: 9px; padding: 1px 7px; flex: none; }
+  .ts .now { color: #8ab4f8; }
+  .ts .x { width: 22px; height: 22px; border: none; border-radius: 6px; background: none; color: #a9abb5; cursor: pointer; opacity: 0; flex: none;
+    transition: opacity .12s, background-color .12s; }
+  .ts:hover .x, .ts.sel .x { opacity: 1; } .ts .x:hover { background: #3a3d48; color: #fff; }
+  .ts.gone { animation: gone .22s ease forwards; }
+  @keyframes gone { to { opacity: 0; transform: translateX(14px); height: 0; padding-top: 0; padding-bottom: 0; } }
+  .empty { color: #8f92a0; padding: 14px 10px; text-align: center; }
+  /* Screenshot */
+  .shots { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 4px; }
+  .shot { border: 1px solid #343743; background: #262830; border-radius: 10px; padding: 12px 10px; text-align: center; cursor: pointer;
+    transition: border-color .15s, transform .15s, background-color .15s; }
+  .shot:hover { border-color: #5b8cff; background: #2a2e3a; transform: translateY(-1px); }
+  .shot:active { transform: scale(.97); }
+  .shot svg { width: 34px; height: 34px; fill: none; stroke: #8ab4f8; stroke-width: 1.6; }
+  .shot b { display: block; margin-top: 6px; font-weight: 600; }
+  .shot span { color: #8f92a0; font-size: 11.5px; }
+  /* Profiles */
+  .av { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font-weight: 700; color: #111; flex: none; font-size: 14px; }
+  .me { display: flex; align-items: center; gap: 12px; padding: 10px; }
+  .me .n { font-weight: 600; font-size: 14px; } .me .s { color: #8f92a0; font-size: 12px; }
+  .prof { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-radius: 8px; transition: background-color .12s; }
+  .prof:hover { background: #2f3340; }
+  .prof .av { width: 24px; height: 24px; font-size: 12px; }
+  .prof .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .prof .rm { border: none; background: none; color: #a9abb5; border-radius: 6px; padding: 2px 7px; cursor: pointer; opacity: 0; transition: opacity .12s; font: inherit; }
+  .prof:hover .rm { opacity: 1; } .prof .rm:hover { background: #4a2229; color: #fff; }
+  .form { padding: 8px 6px 6px; }
+  .btn { height: 32px; padding: 0 14px; border-radius: 8px; border: none; background: #3d6cf0; color: #fff; font: 600 13px "Segoe UI", system-ui, sans-serif; cursor: pointer;
+    transition: filter .15s, transform .15s; }
+  .btn:hover { filter: brightness(1.1); } .btn:active { transform: scale(.96); }
+  .err { color: #ff8f8f; font-size: 12px; padding: 4px 6px 0; min-height: 0; }
+  @media (prefers-reduced-motion: reduce) { #root.pop, .ts.gone { animation: none !important; } }
+</style></head>
+<body><div id="root"></div>
+<script>
+const send = (t, extra) => window.ipc.postMessage(JSON.stringify(Object.assign({ t }, extra || {})));
+const pm = (a, extra) => send('pm', Object.assign({ a }, extra || {}));
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const $ = id => document.getElementById(id);
+const root = $('root');
+let kind = '', data = {}, openedAt = 0;
+
+function fit() { send('popup_size', { h: Math.ceil(root.getBoundingClientRect().height) + 2 }); }
+new ResizeObserver(fit).observe(root);
+function close() { send('popup_close'); }
+window.addEventListener('blur', () => { if (Date.now() - openedAt > 350) close(); });
+window.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+
+window.rbPopup = p => {
+  kind = p.kind; data = p.data || {}; openedAt = Date.now();
+  render();
+  root.classList.remove('pop'); void root.offsetWidth; root.classList.add('pop');
+  fit();
+};
+window.rbPopupData = d => { data = d || {}; render(true); fit(); };
+window.rbPopupError = msg => { const e = $('err'); if (e) e.textContent = msg; fit(); };
+
+const ICON = {
+  plus: '＋', group: '▦', out: '↗', reload: '⟳', dup: '⧉', close: '✕', closeall: '⊠', tab: '▢',
+};
+function item(a, label, icon, extra, cls) {
+  return `<div class="item ${cls || ''}" data-a="${a}" ${extra || ''}><span class="ic">${icon || ''}</span>${label}</div>`;
+}
+
+function render(refresh) {
+  if (kind === 'tabmenu') {
+    const d = data;
+    let h = item('tab_new_right', 'New tab to the right', ICON.plus);
+    h += item('tab_group_new', 'Add tab to new group', ICON.group);
+    const others = (d.groups || []).filter(g => g.id !== d.group);
+    if (others.length) {
+      h += '<div class="head">Add to group</div>';
+      h += others.map(g => `<div class="item" data-a="tab_group_add" data-group="${g.id}"><span class="ic"><span class="dot" style="background:var(--g-${esc(g.color)});display:inline-block"></span></span>${esc(g.name || 'Unnamed group')}</div>`).join('');
+    }
+    if (d.group) h += item('tab_group_remove', 'Remove from group', ICON.out);
+    h += '<div class="sep"></div>' + item('tab_reload', 'Reload', ICON.reload, '', '') + item('tab_dup', 'Duplicate', ICON.dup);
+    h += '<div class="sep"></div>' + item('tab_close', 'Close tab', ICON.close, '', 'danger');
+    if (d.count > 1) h += item('tab_close_others', 'Close other tabs', ICON.closeall, '', 'danger');
+    root.innerHTML = h;
+    root.onclick = e => {
+      const it = e.target.closest('.item'); if (!it) return;
+      pm(it.dataset.a, { id: d.id, group: it.dataset.group ? Number(it.dataset.group) : undefined });
+    };
+  } else if (kind === 'groupmenu') {
+    const g = data.group; if (!g) { close(); return; }
+    root.innerHTML = `<div style="padding:6px 4px 0"><input type="text" id="gname" maxlength="40" placeholder="Name this group" value="${esc(g.name)}"></div>
+      <div class="swatches">${data.colors.map(c => `<div class="sw ${c === g.color ? 'on' : ''}" data-c="${c}" title="${c}" style="background:var(--g-${c});color:var(--g-${c})"></div>`).join('')}</div>
+      <div class="sep"></div>
+      ${item('group_newtab', 'New tab in group', ICON.plus)}
+      ${item('group_ungroup', 'Ungroup', ICON.out)}
+      ${item('group_close', 'Close group', ICON.close, '', 'danger')}`;
+    const name = $('gname');
+    let t = null;
+    name.oninput = () => { clearTimeout(t); t = setTimeout(() => pm('group_set', { group: g.id, name: name.value }), 120); };
+    name.onkeydown = e => { if (e.key === 'Enter') { pm('group_set', { group: g.id, name: name.value }); close(); } };
+    setTimeout(() => { name.focus(); if (data.fresh) name.select(); }, 30);
+    root.onclick = e => {
+      const sw = e.target.closest('.sw');
+      if (sw) {
+        root.querySelectorAll('.sw').forEach(x => x.classList.toggle('on', x === sw));
+        pm('group_set', { group: g.id, color: sw.dataset.c });
+        return;
+      }
+      const it = e.target.closest('.item'); if (it) pm(it.dataset.a, { group: g.id });
+    };
+  } else if (kind === 'tabsearch') {
+    const prev = refresh && $('q') ? $('q').value : '';
+    root.innerHTML = `<div style="padding:4px 4px 0"><input type="text" id="q" placeholder="Search open tabs" value="${esc(prev)}"></div>
+      <div class="head" id="count"></div><div class="ts-list" id="tl"></div>`;
+    let sel = 0;
+    const draw = () => {
+      const q = $('q').value.trim().toLowerCase();
+      const list = (data.tabs || []).filter(t => !q || t.title.toLowerCase().includes(q) || t.url.toLowerCase().includes(q));
+      $('count').textContent = q ? `${list.length} of ${data.tabs.length} tabs` : `Open tabs · ${data.tabs.length}`;
+      sel = Math.min(sel, Math.max(0, list.length - 1));
+      $('tl').innerHTML = list.length ? list.map((t, i) => `<div class="ts ${i === sel ? 'sel' : ''}" data-id="${t.id}">
+          ${t.fav ? `<img src="${esc(t.fav)}" onerror="this.style.visibility='hidden'">` : '<img style="visibility:hidden">'}
+          <div class="g"><div class="t">${t.private ? '🕶 ' : ''}${esc(t.title || 'New tab')}</div><div class="u">${esc(t.url)}</div></div>
+          ${t.active ? '<span class="badge now">This tab</span>' : t.sleeping ? '<span class="badge">Sleeping</span>' : ''}
+          ${data.windows > 1 && !t.here ? `<span class="badge">Window ${t.window}</span>` : ''}
+          <button class="x" title="Close tab">✕</button></div>`).join('') : '<div class="empty">No open tabs match.</div>';
+      fit();
+    };
+    $('q').oninput = () => { sel = 0; draw(); };
+    $('q').onkeydown = e => {
+      const rows = [...root.querySelectorAll('.ts')];
+      if (e.key === 'ArrowDown') { e.preventDefault(); sel = Math.min(rows.length - 1, sel + 1); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); sel = Math.max(0, sel - 1); }
+      else if (e.key === 'Enter') { const r = rows[sel]; if (r) pm('ts_switch', { id: Number(r.dataset.id) }); return; }
+      else return;
+      rows.forEach((r, i) => r.classList.toggle('sel', i === sel));
+      if (rows[sel]) rows[sel].scrollIntoView({ block: 'nearest' });
+    };
+    root.onclick = e => {
+      const row = e.target.closest('.ts'); if (!row) return;
+      const id = Number(row.dataset.id);
+      if (e.target.closest('.x')) { row.classList.add('gone'); setTimeout(() => pm('ts_close', { id }), 180); }
+      else pm('ts_switch', { id });
+    };
+    draw();
+    setTimeout(() => $('q').focus(), 30);
+  } else if (kind === 'shot') {
+    root.innerHTML = `<div class="head">Screenshot</div><div class="shots">
+      <div class="shot" data-mode="visible"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 9h18"/></svg><b>Visible area</b><span>What's on screen now</span></div>
+      <div class="shot" data-mode="full"><svg viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M9 6h6M9 10h6M9 14h6M9 18h3"/></svg><b>Full page</b><span>The whole page, top to bottom</span></div>
+    </div><div class="head" style="text-transform:none;letter-spacing:0;padding-bottom:6px">Saved to your Downloads folder</div>`;
+    root.onclick = e => { const s = e.target.closest('.shot'); if (s) pm('shot', { mode: s.dataset.mode }); };
+  } else if (kind === 'profiles') {
+    const list = data.list || [];
+    const me = list.find(p => p.current) || list[0];
+    const initial = n => esc((n || '?').trim().charAt(0).toUpperCase());
+    let h = `<div class="me"><div class="av" style="background:${esc(me.color)}">${initial(me.name)}</div>
+      <div><div class="n">${esc(me.name)}</div><div class="s">This window's profile</div></div></div>`;
+    const others = list.filter(p => !p.current);
+    if (others.length) {
+      h += '<div class="sep"></div><div class="head">Other profiles</div>';
+      h += others.map(p => `<div class="prof" data-id="${esc(p.id)}"><div class="av" style="background:${esc(p.color)}">${initial(p.name)}</div>
+        <div class="grow">${esc(p.name)}</div>${p.id ? '<button class="rm" title="Delete this profile">Delete</button>' : ''}</div>`).join('');
+    }
+    h += `<div class="sep"></div><div id="addwrap">${item('add', 'Add profile', ICON.plus)}</div>`;
+    root.innerHTML = h;
+    root.onclick = e => {
+      const rm = e.target.closest('.rm');
+      const prof = e.target.closest('.prof');
+      if (rm && prof) {
+        if (rm.dataset.sure) pm('profile_remove', { profile: prof.dataset.id });
+        else { rm.dataset.sure = 1; rm.textContent = 'Delete it and its data?'; fit(); }
+        return;
+      }
+      if (prof) { pm('profile_open', { profile: prof.dataset.id }); return; }
+      const it = e.target.closest('.item');
+      if (it && it.dataset.a === 'add') {
+        let color = (data.colors || [])[Math.min(list.length, (data.colors || []).length - 1)] || '#5b8cff';
+        $('addwrap').innerHTML = `<div class="form"><input type="text" id="pname" maxlength="30" placeholder="Profile name, e.g. Work">
+          <div class="swatches">${(data.colors || []).map(c => `<div class="sw ${c === color ? 'on' : ''}" data-c="${c}" style="background:${c};color:${c}"></div>`).join('')}</div>
+          <div class="err" id="err"></div>
+          <div style="display:flex;justify-content:flex-end;padding-top:6px"><button class="btn" id="create">Create and open</button></div></div>`;
+        const create = () => pm('profile_add', { name: $('pname').value, color });
+        $('create').onclick = e2 => { e2.stopPropagation(); create(); };
+        $('pname').onkeydown = e2 => { if (e2.key === 'Enter') create(); };
+        $('addwrap').onclick = e2 => {
+          const sw = e2.target.closest('.sw'); if (!sw) return;
+          e2.stopPropagation(); color = sw.dataset.c;
+          $('addwrap').querySelectorAll('.sw').forEach(x => x.classList.toggle('on', x === sw));
+        };
+        setTimeout(() => $('pname').focus(), 30);
+        fit();
+      }
+    };
+  }
+}
+send('popup_ready');
+</script>
+</body></html>

@@ -91,6 +91,7 @@ pub struct PageContext<'a> {
     /// Network settings were changed and take effect after a restart.
     pub restart_needed: bool,
     pub update: &'a crate::updater::Status,
+    pub autofill: &'a crate::autofill::Autofill,
 }
 
 /// Returns (status, html) for a path like "/history".
@@ -105,6 +106,7 @@ pub fn render(path: &str, ctx: &PageContext) -> (u16, String) {
         "settings" => (200, settings(ctx)),
         "import" => (200, import(ctx)),
         "passwords" => (200, passwords(ctx)),
+        "autofill" => (200, autofill(ctx)),
         "taskmgr" => (200, taskmgr()),
         _ => (404, page("Not found", "<h1>Page not found</h1><p><a href=\"/newtab\">Back to the new tab page</a></p>", "")),
     }
@@ -597,6 +599,12 @@ fn settings(ctx: &PageContext) -> String {
      Passwords are encrypted with your Windows account.</p>
   <button onclick="location.href='/passwords'">Manage passwords</button>
 </div>
+<h2>Addresses and payment cards</h2>
+<div class="card">
+  <p>Save your addresses and cards, and Oxide offers to fill them in when you click an address or checkout box.
+     Card numbers are encrypted with your Windows account; security codes (CVV) are never saved.</p>
+  <button onclick="location.href='/autofill'">Manage addresses and cards</button>
+</div>
 <h2>Import</h2>
 <div class="card">
   <p>Bring bookmarks, history and extensions over from Chrome, Edge, Brave, Opera, Vivaldi or Firefox.</p>
@@ -788,6 +796,113 @@ draw();"#,
         script_json(&json!(never))
     );
     page("Passwords", body, &script)
+}
+
+/// Saved addresses and payment cards.
+fn autofill(ctx: &PageContext) -> String {
+    let addresses = serde_json::to_value(ctx.autofill.addresses()).unwrap_or(json!([]));
+    let cards = json!(ctx.autofill.cards_public());
+    let body = r#"<main><h1>Addresses and payment cards</h1>
+<p class="muted">Oxide offers these when you click an address or checkout box on a website. Card numbers are encrypted with
+your Windows account and only given to a page when you pick the card. Security codes (CVV) are never saved.</p>
+<h2>Addresses</h2>
+<div class="card" id="addrs"></div>
+<button id="addaddr">Add address</button>
+<div class="card" id="addrform" hidden style="margin-top:12px">
+  <div class="grid">
+    <label>Full name<input type="text" id="a_name" autocomplete="off"></label>
+    <label>Company<input type="text" id="a_org" autocomplete="off"></label>
+    <label class="wide">Street address<input type="text" id="a_street" autocomplete="off"></label>
+    <label class="wide">Apartment, suite, etc.<input type="text" id="a_street2" autocomplete="off"></label>
+    <label>City<input type="text" id="a_city" autocomplete="off"></label>
+    <label>State / province<input type="text" id="a_state" autocomplete="off"></label>
+    <label>ZIP / postal code<input type="text" id="a_zip" autocomplete="off"></label>
+    <label>Country<input type="text" id="a_country" autocomplete="off" placeholder="United States"></label>
+    <label>Phone<input type="text" id="a_phone" autocomplete="off"></label>
+    <label>Email<input type="text" id="a_email" autocomplete="off"></label>
+  </div>
+  <p><button id="saveaddr">Save</button> <button id="canceladdr">Cancel</button></p>
+</div>
+<h2>Payment cards</h2>
+<div class="card" id="cards"></div>
+<button id="addcard">Add card</button>
+<div class="card" id="cardform" hidden style="margin-top:12px">
+  <div class="grid">
+    <label class="wide">Card number<input type="text" id="c_number" inputmode="numeric" autocomplete="off" placeholder="1234 5678 9012 3456"></label>
+    <label class="wide">Name on card<input type="text" id="c_name" autocomplete="off"></label>
+    <label>Expiry month<input type="text" id="c_month" inputmode="numeric" autocomplete="off" placeholder="MM"></label>
+    <label>Expiry year<input type="text" id="c_year" inputmode="numeric" autocomplete="off" placeholder="YYYY"></label>
+    <label class="wide">Nickname (optional)<input type="text" id="c_nick" autocomplete="off" placeholder="e.g. Work card"></label>
+  </div>
+  <p class="err" id="cerr"></p>
+  <p><button id="savecard">Save</button> <button id="cancelcard">Cancel</button></p>
+</div>
+</main>
+<style>
+.grid { display:grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; }
+.grid label { display:flex; flex-direction:column; gap:4px; color:var(--dim); font-size:12px; }
+.grid label.wide { grid-column: 1 / -1; }
+.grid input { width:100%; }
+.chip { font-size:11px; padding:1px 7px; border-radius:9px; background:#2b2e37; color:var(--dim); margin-left:6px; }
+</style>"#;
+    let script = format!(
+        r#"const addresses = {};
+const cards = {};
+const $ = id => document.getElementById(id);
+const AF = ['name','org','street','street2','city','state','zip','country','phone','email'];
+let editAddr = '', editCard = '';
+function drawAddrs() {{
+  $('addrs').innerHTML = addresses.length ? addresses.map(a => `<div class="row">
+    <div class="grow"><div class="title">${{esc(a.name || a.email || 'Address')}}</div>
+    <div class="sub">${{esc([a.street, a.street2, a.city, a.state, a.zip, a.country].filter(Boolean).join(', '))}}</div></div>
+    <button data-edit="${{esc(a.id)}}">Edit</button><button class="danger" data-del="${{esc(a.id)}}">Delete</button></div>`).join('')
+    : '<p class="muted">No saved addresses.</p>';
+}}
+function drawCards() {{
+  $('cards').innerHTML = cards.length ? cards.map(c => `<div class="row">
+    <div class="grow"><div class="title">${{esc(c.brand)}} •••• ${{esc(c.last4)}}${{c.nickname ? `<span class="chip">${{esc(c.nickname)}}</span>` : ''}}</div>
+    <div class="sub">${{esc(c.name)}}${{c.expMonth ? ' · expires ' + esc(c.expMonth) + '/' + esc(c.expYear) : ''}}</div></div>
+    <button data-edit="${{esc(c.id)}}">Edit</button><button class="danger" data-del="${{esc(c.id)}}">Delete</button></div>`).join('')
+    : '<p class="muted">No saved cards.</p>';
+}}
+function openAddr(a) {{
+  editAddr = a ? a.id : '';
+  AF.forEach(k => $('a_' + k).value = a ? (a[k] || '') : '');
+  $('addrform').hidden = false; $('a_name').focus();
+}}
+function openCard(c) {{
+  editCard = c ? c.id : '';
+  $('c_number').value = ''; $('c_number').placeholder = c ? `•••• ${{c.last4}} (leave empty to keep)` : '1234 5678 9012 3456';
+  $('c_name').value = c ? c.name : ''; $('c_month').value = c ? c.expMonth : ''; $('c_year').value = c ? c.expYear : '';
+  $('c_nick').value = c ? c.nickname : ''; $('cerr').textContent = '';
+  $('cardform').hidden = false; (c ? $('c_name') : $('c_number')).focus();
+}}
+$('addaddr').onclick = () => openAddr(null);
+$('canceladdr').onclick = () => $('addrform').hidden = true;
+$('saveaddr').onclick = () => {{
+  const a = {{ id: editAddr }}; AF.forEach(k => a[k] = $('a_' + k).value);
+  act('af_save_address', {{ address: a }});
+}};
+$('addcard').onclick = () => openCard(null);
+$('cancelcard').onclick = () => $('cardform').hidden = true;
+$('savecard').onclick = () => act('af_save_card', {{ card: {{ id: editCard, number: $('c_number').value, name: $('c_name').value,
+  expMonth: $('c_month').value, expYear: $('c_year').value, nickname: $('c_nick').value }} }});
+window.__afError = msg => {{ $('cerr').textContent = msg; }};
+$('addrs').onclick = e => {{
+  const ed = e.target.dataset.edit, del = e.target.dataset.del;
+  if (ed) openAddr(addresses.find(a => a.id === ed));
+  if (del && confirm('Delete this address?')) act('af_delete_address', {{ id: del }});
+}};
+$('cards').onclick = e => {{
+  const ed = e.target.dataset.edit, del = e.target.dataset.del;
+  if (ed) openCard(cards.find(c => c.id === ed));
+  if (del && confirm('Delete this card?')) act('af_delete_card', {{ id: del }});
+}};
+drawAddrs(); drawCards();"#,
+        script_json(&addresses),
+        script_json(&cards)
+    );
+    page("Addresses and payment cards", body, &script)
 }
 
 /// Settings → Updates.

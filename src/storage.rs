@@ -151,6 +151,9 @@ pub fn host_of(url: &str) -> String {
 pub struct Session {
     pub tabs: Vec<String>,
     pub active: usize,
+    /// The tab group of each tab (same order as `tabs`), and the groups.
+    pub tab_groups: Vec<Option<u32>>,
+    pub groups: Vec<serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

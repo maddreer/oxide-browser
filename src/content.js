@@ -20,6 +20,7 @@
     if (cs && k === 'n') return 'private';
     if (cs && k === 'b') return 'bbar';
     if (cs && k === 'delete') return 'clear';
+    if (cs && k === 'a') return 'tabsearch';
     if (c && !e.shiftKey && k === 't') return 'newtab';
     if (c && !e.shiftKey && k === 'n') return 'newwindow';
     if (c && (k === 'w' || k === 'f4')) return 'close';
