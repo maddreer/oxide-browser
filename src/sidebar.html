@@ -20,6 +20,9 @@
     display: grid; place-items: center; cursor: pointer; transition: background .15s, color .15s, transform .15s; }
   .ri svg { width: 21px; height: 21px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
   .ri:hover { background: #1d1f26; color: #fff; transform: translateY(-1px); }
+  .ri:active { transform: scale(.9); }
+  .ri svg { transition: transform .25s cubic-bezier(.3,1.6,.5,1); }
+  .ri.on svg { transform: scale(1.08); }
   .ri.on { color: #fff; background: linear-gradient(135deg, rgba(255,122,69,.22), rgba(255,61,110,.18)); box-shadow: inset 0 0 0 1px rgba(255,122,69,.35); }
   .ri.on::before { content: ""; position: absolute; left: -7px; top: 9px; bottom: 9px; width: 3px; border-radius: 2px;
     background: linear-gradient(var(--accent), var(--accent2)); box-shadow: var(--glow); }

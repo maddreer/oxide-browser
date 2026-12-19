@@ -1196,7 +1196,17 @@ pub const DOWNLOAD_PANEL_HTML: &str = r##"<!doctype html>
   .row { display: flex; gap: 10px; align-items: center; padding: 8px; border-radius: 8px; cursor: default; }
   .row.done { cursor: grab; }
   .row.dragging { opacity: .55; transform: scale(.98); transition: .12s; }
-  .row.new { animation: in .25s ease-out; }
+  .row { transition: background-color .15s, transform .15s, opacity .15s; }
+  .row.new { animation: in .42s cubic-bezier(.25,1.3,.4,1); }
+  .row.finished { animation: finish 1.2s ease; }
+  @keyframes finish { 0% { background: rgba(70,200,130,.22); } 100% { background: transparent; } }
+  .row .icon { transition: transform .25s cubic-bezier(.3,1.6,.5,1); }
+  .row.done:hover .icon { transform: scale(1.08) rotate(-3deg); }
+  .row:active:not(.dragging) { transform: scale(.985); }
+  /* The panel drops open from the download button. */
+  body.pop { animation: pop .26s cubic-bezier(.2,1.1,.35,1); transform-origin: 90% 0; }
+  @keyframes pop { from { opacity: 0; transform: translateY(-8px) scale(.96); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { body.pop, .row.new, .row.finished { animation: none !important; } }
   .row:hover { background: #2a2d35; }
   .row.done { cursor: pointer; }
   .icon { width: 34px; height: 34px; border-radius: 8px; background: #2d3240; display: grid; place-items: center; flex: none; font-size: 11px;
@@ -1217,7 +1227,7 @@ pub const DOWNLOAD_PANEL_HTML: &str = r##"<!doctype html>
   footer a { color: #8fa8ff; cursor: pointer; text-decoration: none; }
   footer a:hover { text-decoration: underline; }
   .empty { color: #9a9cab; padding: 18px 8px; text-align: center; }
-  @keyframes in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+  @keyframes in { from { opacity: 0; transform: translateY(-10px) scale(.97); } to { opacity: 1; transform: none; } }
   @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
 </style></head><body>
 <header><span>Recent downloads</span><button id="close" title="Close">✕</button></header>
@@ -1280,8 +1290,8 @@ async function load() {
       el.innerHTML = shell(d, p);
       el.addEventListener('animationend', () => el.classList.remove('new'), { once: true });
     } else if (el.dataset.cls !== p.cls) {
-      // Finished or failed: redraw this row only.
-      el.className = 'row ' + p.cls;
+      // Finished or failed: redraw this row only (a finished one flashes green once).
+      el.className = 'row ' + p.cls + (el.dataset.cls === 'busy' && p.cls === 'done' ? ' finished' : '');
       el.dataset.cls = p.cls;
       el.innerHTML = shell(d, p);
     } else {
@@ -1298,6 +1308,7 @@ async function load() {
 // Opened by Oxide. auto: a download just started, so hide again after a while unless the mouse is here.
 window.rbPanelOpen = auto => {
   opened = Date.now();
+  document.body.classList.remove('pop'); void document.body.offsetWidth; document.body.classList.add('pop');
   load();
   clearInterval(timer);
   timer = setInterval(load, 500);
