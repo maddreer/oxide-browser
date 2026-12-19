@@ -93,6 +93,8 @@
       .gen .pw { font: 12px Consolas, monospace; color: #8ab4f8; letter-spacing: .02em; }
       .gen .note { color: #9a9ca6; font-size: 11px; }
     </style><div class="box" hidden><div class="head">Saved logins</div><div class="list"></div></div>`;
+    // Strict sites block <style> tags (Content-Security-Policy); a constructed stylesheet still works there.
+    { const st = root.querySelector('style'); if (st) { try { const sh = new CSSStyleSheet(); sh.replaceSync(st.textContent); root.adoptedStyleSheets = [sh]; st.remove(); } catch (e) {} } }
     list = root.querySelector('.box');
     list.addEventListener('mousedown', e => {
       e.preventDefault();

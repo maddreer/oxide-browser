@@ -234,18 +234,18 @@ async function open(p) {
   clearInterval(poll);
   poll = setInterval(load, 1500);
 }
-function close() {
+function close(refocus) {
   if (!isOpen) return;
   isOpen = false;
   clearInterval(poll);
   document.body.classList.remove('open');
   document.querySelectorAll('.ri[data-p]').forEach(b => b.classList.remove('on'));
-  setTimeout(() => { if (!isOpen) send('sb', { a: 'closed' }); }, 260);
+  setTimeout(() => { if (!isOpen) send('sb', { a: 'closed', refocus: refocus === true }); }, 260);
 }
 document.querySelectorAll('.ri[data-p]').forEach(b => b.onclick = () => open(b.dataset.p));
 $('settings').onclick = () => { close(); send('sb', { a: 'settings' }); };
-$('close').onclick = close;
-window.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+$('close').onclick = () => close(true);
+window.addEventListener('keydown', e => { if (e.key === 'Escape') close(true); });
 // Clicking anywhere else in Oxide closes the drawer.
 window.addEventListener('blur', () => { if (isOpen && Date.now() - openedAt > 400) close(); });
 load();

@@ -89,7 +89,7 @@
   /* Share */
   .qr { display: grid; place-items: center; padding: 10px 0 4px; }
   .qr canvas { background: #fff; border-radius: 10px; padding: 10px; width: 180px; height: 180px; image-rendering: pixelated; box-sizing: content-box; }
-  .share-url { font-size: 12px; color: #8f92a0; text-align: center; padding: 6px 12px 2px; word-break: break-all; max-height: 34px; overflow: hidden; }
+  .share-url { font-size: 12px; line-height: 18px; color: #8f92a0; text-align: center; padding: 6px 12px 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   /* Tab preview */
   .pv { padding: 8px; pointer-events: none; }
   .pv .t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -108,11 +108,18 @@ const $ = id => document.getElementById(id);
 const root = $('root');
 let kind = '', data = {}, openedAt = 0;
 
-function fit() { send('popup_size', { h: Math.ceil(root.getBoundingClientRect().height) + 2 }); }
+function fit() {
+  const measure = () => Math.ceil(Math.max(root.getBoundingClientRect().height, root.scrollHeight)) + 6;
+  send('popup_size', { h: measure() });
+  // Pictures and fonts can still change the height after the first layout.
+  clearTimeout(fit.t);
+  fit.t = setTimeout(() => send('popup_size', { h: measure() }), 120);
+}
 new ResizeObserver(fit).observe(root);
-function close() { send('popup_close'); }
-window.addEventListener('blur', () => { if (Date.now() - openedAt > 350) close(); });
-window.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+// Closing with Esc or a choice gives the keyboard back to the page; clicking elsewhere leaves it where you clicked.
+function close(refocus) { send('popup_close', { refocus: refocus !== false }); }
+window.addEventListener('blur', () => { if (Date.now() - openedAt > 350) close(false); });
+window.addEventListener('keydown', e => { if (e.key === 'Escape') close(true); });
 
 window.rbPopup = p => {
   kind = p.kind; data = p.data || {}; openedAt = Date.now();
@@ -269,7 +276,7 @@ function render(refresh) {
     root.innerHTML = `<div class="head">Share this page</div>
       ${item('copy', 'Copy link', '🔗')}${item('share_email', 'Email link', '✉')}${d.canInstall ? item('app_install', 'Install as app', '⊞') : ''}
       <div class="sep"></div><div class="head">Scan to open on your phone</div><div class="qr"><canvas id="qrc"></canvas></div>
-      <div class="share-url">${esc(d.url)}</div>`;
+      <div class="share-url" title="${esc(d.url)}">${esc(d.url)}</div>`;
     try { drawQr($('qrc'), d.url); } catch (e) { $('qrc').replaceWith(Object.assign(document.createElement('div'), { className: 'muted', textContent: 'This address is too long for a QR code.' })); }
     root.onclick = async e => {
       const it = e.target.closest('.item'); if (!it) return;

@@ -151,6 +151,8 @@ enum UserEvent {
     Audio { tab: u32, playing: bool, muted: bool },
     /// A tab's zoom changed.
     Zoom { tab: u32, factor: f64 },
+    /// The address changed without a page load (a site changing it from script).
+    UrlChanged { tab: u32, url: String },
     /// The user clicked into a tab's page (used by split screen to know which side is in use).
     TabFocused(u32),
     /// Site permissions, read for a tab's site info or the permissions page (`tab`: who asked).
@@ -597,7 +599,7 @@ fn serve_internal(shared: &Shared, request: Request<Vec<u8>>) -> Response<Cow<'s
             .map(|d| {
                 let name = std::path::Path::new(&d.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let host = url::Url::parse(&d.url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
-                json!({"id": d.id, "name": name, "path": d.path, "state": d.state, "received": d.received, "total": d.total,
+                json!({"id": d.id, "time": d.time, "name": name, "path": d.path, "state": d.state, "received": d.received, "total": d.total,
                        "host": host, "exists": d.state != "Done" || std::path::Path::new(&d.path).exists()})
             })
             .collect();
@@ -955,8 +957,18 @@ impl App {
         !self.is_fullscreen() && self.app_mode.is_none() && self.shared.store.lock().unwrap().settings.show_sidebar
     }
 
+    /// Is this tab on screen (the current tab, or the other half of a split screen)?
+    fn on_screen(&self, i: usize) -> bool {
+        i == self.active
+            || (self.split_visible() && self.split.map_or(false, |(a, b)| self.tabs.get(i).map_or(false, |t| t.id == a || t.id == b)))
+    }
+
     /// Split screen is showing: the tab on screen is one of the split pair, and both are in this window.
+    /// (Not while a video is fullscreen: then it fills the window on its own.)
     fn split_visible(&self) -> bool {
+        if self.page_fullscreen {
+            return false;
+        }
         match (self.split, self.tabs.get(self.active)) {
             (Some((a, b)), Some(t)) => (t.id == a || t.id == b) && self.tab_index(a).is_some() && self.tab_index(b).is_some(),
             _ => false,
@@ -1056,9 +1068,9 @@ impl App {
     /// Puts every background tab in every window to sleep now (from the Performance drawer).
     fn sleep_all_background_tabs(&mut self) {
         self.for_all_windows(|app| {
-            let active = app.active;
+            let visible: Vec<bool> = (0..app.tabs.len()).map(|i| app.on_screen(i)).collect();
             for (i, tab) in app.tabs.iter_mut().enumerate() {
-                if i == active || tab.sleeping || tab.discarded || tab.loading {
+                if visible[i] || tab.sleeping || tab.discarded || tab.loading {
                     continue;
                 }
                 #[cfg(windows)]
@@ -1295,18 +1307,21 @@ impl App {
             self.setup_app_window(app_id);
         }
         self.ensure_sidebar();
+        // Oxide was started for a site app only: the first normal window brings back the last session.
+        let mut restored = false;
+        if self.restore_pending && pending.app.is_none() {
+            self.restore_pending = false;
+            let session = {
+                let store = self.shared.store.lock().unwrap();
+                if store.settings.restore_session { store.load_session() } else { storage::Session::default() }
+            };
+            self.restore_session_tabs(&session);
+            restored = !self.tabs.is_empty();
+        }
         match (moved, &pending.url) {
             (Some(tab), _) => self.attach_tab(tab),
             (None, Some(url)) => self.new_tab(url),
-            (None, None) if self.restore_pending && pending.app.is_none() => {
-                // Oxide was started for a site app: the first normal window brings back the last session.
-                self.restore_pending = false;
-                let session = self.shared.store.lock().unwrap().load_session();
-                self.restore_session_tabs(&session);
-                if self.tabs.is_empty() {
-                    self.new_tab(HOME);
-                }
-            }
+            (None, None) if restored => {}
             (None, None) => self.new_tab(HOME),
         }
         self.layout();
@@ -1770,6 +1785,10 @@ impl App {
             let _ = win::watch_audio(&webview, move |playing, muted| {
                 let _ = p_audio.send_event(UserEvent::Audio { tab: id, playing, muted });
             });
+            let p_src = self.proxy.clone();
+            win::watch_source(&webview, move |url| {
+                let _ = p_src.send_event(UserEvent::UrlChanged { tab: id, url });
+            });
             let p_zoom = self.proxy.clone();
             win::watch_zoom(&webview, move |factor| {
                 let _ = p_zoom.send_event(UserEvent::Zoom { tab: id, factor });
@@ -1934,7 +1953,7 @@ impl App {
             return;
         }
         let mut candidates: Vec<usize> = (0..self.tabs.len())
-            .filter(|&i| i != self.active && !self.tabs[i].loading && !self.tabs[i].discarded)
+            .filter(|&i| !self.on_screen(i) && !self.tabs[i].loading && !self.tabs[i].discarded)
             .collect();
         #[cfg(windows)]
         candidates.retain(|&i| !win::is_playing_audio(&self.tabs[i].webview));
@@ -1961,10 +1980,8 @@ impl App {
                 } else {
                     self.tabs[i].discarded = false;
                 }
-                // Building a web view shows it; keep the current tab in front.
-                if let Some(active) = self.tabs.get(self.active) {
-                    let _ = active.webview.set_visible(true);
-                }
+                // Building a web view shows it; keep the tabs on screen in front.
+                self.show_tabs();
                 self.sync_toolbar();
             }
         }
@@ -1984,8 +2001,9 @@ impl App {
         let Some(minutes) = self.memory_saver_minutes() else { return };
         let limit = std::time::Duration::from_secs(minutes * 60);
         let mut changed = false;
+        let visible: Vec<bool> = (0..self.tabs.len()).map(|i| self.on_screen(i)).collect();
         for (i, tab) in self.tabs.iter_mut().enumerate() {
-            if i == self.active || tab.sleeping || tab.loading || tab.last_active.elapsed() < limit {
+            if visible[i] || tab.sleeping || tab.loading || tab.last_active.elapsed() < limit {
                 continue;
             }
             #[cfg(windows)]
@@ -2356,7 +2374,13 @@ impl App {
         } else {
             format!("{APP_NAME} ({})", self.shared.profile)
         };
-        let title = if active.title.is_empty() { app_name } else { format!("{} - {app_name}", active.title) };
+        let title = if self.app_mode.is_some() {
+            if active.title.is_empty() { pages::display_url(&active.url) } else { active.title.clone() }
+        } else if active.title.is_empty() {
+            app_name
+        } else {
+            format!("{} - {app_name}", active.title)
+        };
         self.window.set_title(&title);
     }
 
@@ -2602,9 +2626,43 @@ impl App {
 
     // ---- Tab previews, permissions ------------------------------------------------------------------
 
+    /// A tab's zoom changed (by Ctrl+wheel, keys or the zoom menu): remember it for the site and
+    /// update the badge and menu. WebView2 doesn't report zoom set from code, so that calls this too.
+    fn record_zoom(&mut self, tab: u32, factor: f64) {
+        if let Some(i) = self.tab_index(tab) {
+            self.tabs[i].zoom = factor;
+            // Remember it for the site (Chrome does too).
+            let host = storage::host_of(&self.tabs[i].url);
+            if !host.is_empty() && is_web_page(&self.tabs[i].url) {
+                let mut st = self.shared.store.lock().unwrap();
+                let changed = if (factor - 1.0).abs() < 0.001 {
+                    st.settings.site_zoom.remove(&host).is_some()
+                } else {
+                    st.settings.site_zoom.insert(host, factor) != Some(factor)
+                };
+                if changed {
+                    st.save_settings();
+                }
+            }
+            if i == self.active {
+                self.sync_toolbar();
+                if self.popup_shown && self.popup_kind == "zoom" {
+                    if let Some(view) = &self.popup {
+                        let _ = view.evaluate_script(&format!("window.rbPopupData && rbPopupData({})", json!({"zoom": factor})));
+                    }
+                }
+            }
+        }
+    }
+
     fn capture_active_thumb(&self) {
-        let Some(tab) = self.active_tab() else { return };
-        if tab.sleeping || tab.discarded || !is_web_page(&tab.url) {
+        self.capture_thumb(self.active);
+    }
+
+    /// Takes the picture of a tab used by tab hover previews (a copy of what's already on screen).
+    fn capture_thumb(&self, i: usize) {
+        let Some(tab) = self.tabs.get(i) else { return };
+        if tab.sleeping || tab.discarded || self.page_fullscreen || !is_web_page(&tab.url) {
             return;
         }
         #[cfg(windows)]
@@ -2718,6 +2776,12 @@ impl App {
         self.popup_rect = (x, y, w, h.min(wh - y - 8.0).max(40.0));
         if let Some(view) = &self.popup {
             let _ = view.set_bounds(self.popup_bounds());
+        }
+    }
+
+    fn focus_active_tab(&self) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            let _ = tab.webview.focus();
         }
     }
 
@@ -2894,6 +2958,7 @@ impl App {
         };
         let index = self.tab_index(id)?;
         self.tabs[index].group = Some(gid);
+        self.tabs[index].pinned = false; // a pinned tab added to a group is unpinned, like Chrome
         // Join the end of the group.
         if let Some(last) = self.tabs.iter().rposition(|t| t.group == Some(gid) && t.id != id) {
             let to = if last >= index { last } else { last + 1 };
@@ -2919,6 +2984,16 @@ impl App {
         let Some(g) = self.groups.iter_mut().find(|g| g.id == gid) else { return };
         g.collapsed = !g.collapsed;
         let collapsed = g.collapsed;
+        // A folded-up tab can't stay on screen in split screen.
+        if collapsed {
+            if let Some((a, b)) = self.split {
+                let in_group = |id: u32| self.tab_index(id).map_or(false, |i| self.tabs[i].group == Some(gid));
+                if in_group(a) || in_group(b) {
+                    self.split = None;
+                    self.layout();
+                }
+            }
+        }
         if collapsed && self.tabs.get(self.active).map_or(false, |t| t.group == Some(gid)) {
             let outside = |t: &Tab| t.group != Some(gid);
             let after = (self.active..self.tabs.len()).find(|&i| outside(&self.tabs[i]));
@@ -3000,11 +3075,14 @@ impl App {
             .collect::<Vec<_>>()
             .join(" ");
         let clean: String = clean.chars().take(60).collect();
+        // Like Windows' own screenshots: the local date and time.
+        #[cfg(windows)]
         let stamp = {
-            let secs = storage::now();
-            let (d, t) = (secs / 86400, secs % 86400);
-            format!("{d}-{:02}{:02}{:02}", t / 3600, (t / 60) % 60, t % 60)
+            let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+            format!("{}-{:02}-{:02} {:02}{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
         };
+        #[cfg(not(windows))]
+        let stamp = storage::now().to_string();
         let path = dir.join(format!("Screenshot {} {stamp}.png", if clean.is_empty() { "page" } else { clean.trim() }));
         if fs::write(&path, &png).is_err() {
             return;
@@ -3105,13 +3183,24 @@ impl App {
                     if let Some(view) = &self.popup {
                         let _ = view.evaluate_script(&format!("window.rbPopup && window.rbPopup({payload})"));
                     }
+                    // The first time, the permissions can come back before the menu page is ready for them.
+                    if self.popup_kind == "siteinfo" {
+                        if let Some(id) = self.active_tab().map(|t| t.id) {
+                            self.request_permissions(id);
+                        }
+                    }
                 }
             }
             "popup_size" => {
                 let h = msg.get("h").and_then(Value::as_f64).unwrap_or(200.0);
                 self.resize_popup(h);
             }
-            "popup_close" => self.hide_popup(),
+            "popup_close" => {
+                self.hide_popup();
+                if msg.get("refocus").and_then(Value::as_bool).unwrap_or(false) {
+                    self.focus_active_tab();
+                }
+            }
             "group_toggle" => {
                 if let Some(g) = msg.get("group").and_then(Value::as_u64) {
                     self.toggle_group(g as u32);
@@ -3130,7 +3219,8 @@ impl App {
                 let gid = msg.get("group").and_then(Value::as_u64).map(|v| v as u32);
                 let a = s("a");
                 // Most choices close the menu; editing a group's name or color keeps it open.
-                if !matches!(a.as_str(), "group_set" | "profile_add" | "profile_remove" | "ts_close" | "zoom_in" | "zoom_out" | "zoom_reset" | "perm_set") {
+                let closes = !matches!(a.as_str(), "group_set" | "profile_add" | "profile_remove" | "ts_close" | "zoom_in" | "zoom_out" | "zoom_reset" | "perm_set");
+                if closes {
                     self.hide_popup();
                 }
                 match a.as_str() {
@@ -3142,6 +3232,9 @@ impl App {
                                 self.move_tab_to(new_id, index + 1);
                                 if let Some(i) = self.tab_index(new_id) {
                                     self.tabs[i].group = group;
+                                }
+                                self.normalize_groups();
+                                if let Some(i) = self.tab_index(new_id) {
                                     self.activate(i);
                                 }
                             }
@@ -3155,6 +3248,9 @@ impl App {
                                 self.move_tab_to(new_id, index + 1);
                                 if let Some(i) = self.tab_index(new_id) {
                                     self.tabs[i].group = group;
+                                }
+                                self.normalize_groups();
+                                if let Some(i) = self.tab_index(new_id) {
                                     self.activate(i);
                                 }
                             }
@@ -3172,7 +3268,8 @@ impl App {
                     }
                     "tab_close_others" => {
                         if let Some(id) = id {
-                            let others: Vec<u32> = self.tabs.iter().map(|t| t.id).filter(|&t| t != id).collect();
+                            // Like Chrome, pinned tabs stay.
+                            let others: Vec<u32> = self.tabs.iter().filter(|t| !t.pinned && t.id != id).map(|t| t.id).collect();
                             for t in others {
                                 self.close_tab(t);
                             }
@@ -3324,10 +3421,10 @@ impl App {
                                 "zoom_out" => STEPS.iter().rev().copied().find(|&v| v < z - 0.001).unwrap_or(0.25),
                                 _ => 1.0,
                             };
+                            let id = tab.id;
                             #[cfg(windows)]
                             win::set_zoom(&tab.webview, next);
-                            #[cfg(not(windows))]
-                            let _ = next;
+                            self.record_zoom(id, next);
                         }
                     }
                     // Site info: change a permission for the site, or clear its cookies and data.
@@ -3401,6 +3498,10 @@ impl App {
                     "profile_rename_default" => profiles::set_default_name(&self.shared.root_dir, &s("name")),
                     _ => {}
                 }
+                // Typing goes back to the page, the one on screen after the choice (e.g. a tab picked in tab search).
+                if closes {
+                    self.focus_active_tab();
+                }
                 self.sync_toolbar();
                 self.save_session();
             }
@@ -3419,7 +3520,9 @@ impl App {
                         let left = to.checked_sub(1).and_then(|i| self.tabs.get(i)).and_then(|t| t.group);
                         let right = self.tabs.get(to + 1).and_then(|t| t.group);
                         let mine = self.tabs[to].group;
-                        if left.is_some() && left == right {
+                        if self.tabs[to].pinned {
+                            // pinned tabs are never in a group
+                        } else if left.is_some() && left == right {
                             self.tabs[to].group = left;
                         } else if mine.is_some() && left != mine && right != mine {
                             self.tabs[to].group = None;
@@ -3508,6 +3611,9 @@ impl App {
                 "closed" => {
                     self.drawer_open = false;
                     self.layout();
+                    if msg.get("refocus").and_then(Value::as_bool).unwrap_or(false) {
+                        self.focus_active_tab();
+                    }
                 }
                 "settings" => self.open_page(&format!("{INTERNAL_PREFIX}settings")),
                 // The little arrow at the left of the toolbar: show or hide the side bar (in every window).
@@ -3544,7 +3650,12 @@ impl App {
                 }
             }
             // From the download panel.
-            "dl_panel_close" => self.hide_dl_panel(),
+            "dl_panel_close" => {
+                self.hide_dl_panel();
+                if msg.get("refocus").and_then(Value::as_bool).unwrap_or(false) {
+                    self.focus_active_tab();
+                }
+            }
             // A finished download dragged out of the panel: Windows' own file drag, so it can be dropped into
             // a folder, on the desktop or into another app (Discord, an email...).
             "dl_drag" => {
@@ -3873,7 +3984,7 @@ impl App {
                             self.focused = self.window.id();
                         }
                         "tm_sleep" => {
-                            if index != self.active && !self.tabs[index].discarded {
+                            if !self.on_screen(index) && !self.tabs[index].discarded {
                                 #[cfg(windows)]
                                 {
                                     win::set_low_memory(&self.tabs[index].webview, true);
@@ -4489,6 +4600,10 @@ impl App {
                     if (self.tabs[index].zoom - want).abs() > 0.001 {
                         #[cfg(windows)]
                         win::set_zoom(&self.tabs[index].webview, want);
+                        self.tabs[index].zoom = want;
+                        if index == self.active {
+                            self.sync_toolbar();
+                        }
                     }
                 }
                 if !started && index == self.active {
@@ -4655,31 +4770,23 @@ impl App {
                     self.sync_toolbar();
                 }
             }
-            UserEvent::Zoom { tab, factor } => {
-                if let Some(i) = self.tab_index(tab) {
-                    self.tabs[i].zoom = factor;
-                    // Remember it for the site (Chrome does too).
-                    let host = storage::host_of(&self.tabs[i].url);
-                    if !host.is_empty() && is_web_page(&self.tabs[i].url) {
-                        let mut st = self.shared.store.lock().unwrap();
-                        let changed = if (factor - 1.0).abs() < 0.001 {
-                            st.settings.site_zoom.remove(&host).is_some()
-                        } else {
-                            st.settings.site_zoom.insert(host, factor) != Some(factor)
-                        };
-                        if changed {
-                            st.save_settings();
-                        }
-                    }
-                    if i == self.active {
-                        self.sync_toolbar();
-                        if self.popup_shown && self.popup_kind == "zoom" {
-                            if let Some(view) = &self.popup {
-                                let _ = view.evaluate_script(&format!("window.rbPopupData && rbPopupData({})", json!({"zoom": factor})));
-                            }
-                        }
-                    }
+            UserEvent::Zoom { tab, factor } => self.record_zoom(tab, factor),
+            UserEvent::UrlChanged { tab, url } => {
+                let Some(i) = self.tab_index(tab) else { return };
+                if self.tabs[i].discarded || url.is_empty() || self.tabs[i].url == url {
+                    return;
                 }
+                self.tabs[i].url = url.clone();
+                if is_web_page(&url) && !self.tabs[i].private {
+                    let title = self.tabs[i].title.clone();
+                    let mut store = self.shared.store.lock().unwrap();
+                    store.add_history(&url, &title);
+                    store.save_history();
+                }
+                if i == self.active {
+                    self.sync_toolbar();
+                }
+                self.save_session();
             }
             UserEvent::TabFocused(tab) => {
                 // Split screen: the page clicked into becomes the one the address bar shows.
@@ -5058,6 +5165,7 @@ fn main() -> wry::Result<()> {
                     | UserEvent::Blocked(tab)
                     | UserEvent::Audio { tab, .. }
                     | UserEvent::Zoom { tab, .. }
+                    | UserEvent::UrlChanged { tab, .. }
                     | UserEvent::TabFocused(tab)
                     | UserEvent::Permissions { tab, .. }
                     | UserEvent::Thumb { tab, .. }

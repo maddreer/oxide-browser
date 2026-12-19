@@ -42,6 +42,9 @@
   const copy = root.cloneNode(true);
   copy.querySelectorAll('script, style, noscript, iframe, form, button, input, select, textarea, nav, aside, footer, svg, canvas, video, audio, [aria-hidden="true"], [hidden]')
     .forEach(n => n.remove());
+  // Wiki boxes and edit links (Wikipedia and wikis like it): fact tables, navigation tables, notices.
+  copy.querySelectorAll('.infobox, .navbox, .vertical-navbox, .ambox, .ombox, .sidebar, .metadata, .mw-editsection, .hatnote, .reflist, .mw-references-wrap, .noprint, .shortdescription, .toc, #toc, .portalbox')
+    .forEach(n => n.remove());
   copy.querySelectorAll('*').forEach(n => {
     const label = (typeof n.className === 'string' ? n.className : '') + ' ' + (n.id || '');
     if (n.tagName !== 'IMG' && n.tagName !== 'FIGURE' && JUNK.test(label) && textLen(n) < 600) { n.remove(); return; }
@@ -108,6 +111,7 @@
     <button data-a="dark">Dark</button><button data-a="sepia">Sepia</button><button data-a="light">Light</button>
     <button data-a="close" title="Close reader mode (Esc)">✕ Close</button></div>
   <article><div class="site"></div><h1 class="title"></h1><div class="by"></div><div class="body"></div></article></div>`;
+  { const st = shadow.querySelector('style'); if (st) { try { const sh = new CSSStyleSheet(); sh.replaceSync(st.textContent); shadow.adoptedStyleSheets = [sh]; st.remove(); } catch (e) {} } }
   const wrap = shadow.querySelector('.wrap');
   const art = shadow.querySelector('article');
   shadow.querySelector('.site').textContent = site;

@@ -78,6 +78,12 @@ pub fn listen(data_dir: &Path, on_open: impl Fn(Vec<String>) + Send + 'static) {
                 if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file:///") {
                     urls.push(url.to_string());
                 }
+                // An installed site app to open (from its Start menu shortcut).
+                if let Some(id) = url.strip_prefix("oxide-app:") {
+                    if !id.is_empty() && id.len() < 100 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                        urls.push(url.to_string());
+                    }
+                }
             }
             let _ = (&stream).write_all(b"OK\n");
             on_open(urls);

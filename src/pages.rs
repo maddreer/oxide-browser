@@ -1484,7 +1484,14 @@ async function load() {
   const box = document.getElementById('list');
   if (!list.length) { box.innerHTML = '<div class="empty">No downloads yet</div>'; return; }
   const empty = box.querySelector('.empty'); if (empty) empty.remove();
-  const keys = list.map(d => String(d.id || d.path));
+  // Each row's key. Older Oxide versions could save the same id twice, so a repeat gets the time added.
+  const seen = new Set();
+  const keys = list.map(d => {
+    let k = String(d.id || d.path);
+    if (seen.has(k)) k += '@' + d.time + '@' + d.path;
+    seen.add(k);
+    return k;
+  });
   box.querySelectorAll('.row').forEach(el => { if (!keys.includes(el.dataset.key)) el.remove(); });
   list.forEach((d, i) => {
     const p = parts(d);
@@ -1523,12 +1530,12 @@ window.rbPanelOpen = auto => {
   clearTimeout(hideTimer);
   if (auto) hideTimer = setTimeout(() => { if (!hovering) close(); }, 6000);
 };
-function close() { clearInterval(timer); clearTimeout(hideTimer); send('dl_panel_close'); }
+function close(refocus) { clearInterval(timer); clearTimeout(hideTimer); send('dl_panel_close', { refocus: !!refocus }); }
 document.body.addEventListener('mouseenter', () => { hovering = true; clearTimeout(hideTimer); });
 document.body.addEventListener('mouseleave', () => { hovering = false; });
 // Clicking anywhere else closes it (not the focus change from opening it).
 window.addEventListener('blur', () => { if (Date.now() - opened > 400) close(); });
-window.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+window.addEventListener('keydown', e => { if (e.key === 'Escape') close(true); });
 document.getElementById('close').onclick = close;
 document.getElementById('all').onclick = () => send('dl_all');
 // The first time it's shown the page is still loading when Oxide asks it to open, so it opens itself.

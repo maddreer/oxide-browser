@@ -151,6 +151,8 @@
       .s { color: #9a9ca6; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .g { min-width: 0; flex: 1; }
     </style><div class="box" hidden><div class="head"><span class="h"></span><span>Oxide</span></div><div class="list"></div></div>`;
+    // Strict sites block <style> tags (Content-Security-Policy); a constructed stylesheet still works there.
+    { const st = root.querySelector('style'); if (st) { try { const sh = new CSSStyleSheet(); sh.replaceSync(st.textContent); root.adoptedStyleSheets = [sh]; st.remove(); } catch (e) {} } }
     box = root.querySelector('.box');
     box.addEventListener('mousedown', e => {
       e.preventDefault();

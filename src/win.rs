@@ -844,7 +844,13 @@ use crate::DownloadEvent;
 /// download pop-up is hidden; Oxide shows its own indicator and panel instead.
 pub fn watch_downloads(webview: &WebView, report: impl Fn(DownloadEvent) + Clone + 'static) -> windows::core::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    // Download ids are saved with the download list, so they must not start over at 1 each time Oxide starts
+    // (the panel would mix a new download up with an old one). They start from the time instead.
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    if NEXT_ID.load(Ordering::Relaxed) == 0 {
+        let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64);
+        let _ = NEXT_ID.compare_exchange(0, start, Ordering::Relaxed, Ordering::Relaxed);
+    }
     unsafe {
         let core4 = webview.webview().cast::<ICoreWebView2_4>()?;
         let mut token = 0i64;
@@ -1053,6 +1059,31 @@ pub fn watch_zoom(webview: &WebView, on_change: impl Fn(f64) + 'static) {
     }
 }
 
+/// Calls `on_change` with the new address when it changes without a page load (sites like YouTube
+/// and GitHub change the address from script).
+pub fn watch_source(webview: &WebView, on_change: impl Fn(String) + 'static) {
+    unsafe {
+        let mut token = 0i64;
+        let _ = webview.webview().add_SourceChanged(
+            &SourceChangedEventHandler::create(Box::new(move |sender, args| {
+                let same_document = args.map_or(false, |a| {
+                    let mut new_doc = BOOL::default();
+                    let _ = a.IsNewDocument(&mut new_doc);
+                    !new_doc.as_bool()
+                });
+                if let (true, Some(wv)) = (same_document, sender) {
+                    let mut source = PWSTR::null();
+                    if wv.Source(&mut source).is_ok() {
+                        on_change(take_pwstr(source));
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+    }
+}
+
 pub fn set_zoom(webview: &WebView, factor: f64) {
     unsafe {
         let _ = webview.controller().SetZoomFactor(factor.clamp(0.25, 5.0));
@@ -1146,16 +1177,30 @@ pub fn clear_site_data(webview: &WebView, origin: &str) {
 }
 
 /// A small JPEG picture of what the tab shows (for the tab hover preview), as a data: URL.
-pub fn capture_thumbnail(webview: &WebView, width: f64, height: f64, done: impl FnOnce(Option<String>) + 'static) {
+pub fn capture_thumbnail(webview: &WebView, _width: f64, _height: f64, done: impl FnOnce(Option<String>) + 'static) {
+    // WebView2's own preview capture copies the frame already on screen. (The DevTools screenshot used before
+    // made the page draw itself again, which flashed videos and loading pages.)
+    use windows::Win32::{Foundation::HGLOBAL, System::Com::{StructuredStorage::CreateStreamOnHGlobal, STREAM_SEEK_SET}};
+    let Ok(stream) = (unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }) else {
+        done(None);
+        return;
+    };
     let done = RefCell::new(Some(done));
-    let params = format!(
-        r#"{{"format":"jpeg","quality":60,"clip":{{"x":0,"y":0,"width":{},"height":{},"scale":0.3}}}}"#,
-        width.max(1.0),
-        height.max(1.0)
-    );
-    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
-        let shot = result.ok().and_then(|_| serde_json::from_str::<serde_json::Value>(&json).ok()).and_then(|v| {
-            v.get("data").and_then(|d| d.as_str()).map(|d| format!("data:image/jpeg;base64,{d}"))
+    let reader = stream.clone();
+    let handler = CapturePreviewCompletedHandler::create(Box::new(move |result| {
+        let shot = result.ok().and_then(|_| unsafe {
+            reader.Seek(0, STREAM_SEEK_SET, None).ok()?;
+            let mut bytes = Vec::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let mut got = 0u32;
+                let hr = reader.Read(buf.as_mut_ptr() as *mut _, buf.len() as u32, Some(&mut got));
+                if hr.is_err() || got == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buf[..got as usize]);
+            }
+            (!bytes.is_empty()).then(|| format!("data:image/jpeg;base64,{}", base64_encode(&bytes)))
         });
         if let Some(done) = done.borrow_mut().take() {
             done(shot);
@@ -1163,8 +1208,21 @@ pub fn capture_thumbnail(webview: &WebView, width: f64, height: f64, done: impl 
         Ok(())
     }));
     unsafe {
-        let _ = webview.webview().CallDevToolsProtocolMethod(&HSTRING::from("Page.captureScreenshot"), &HSTRING::from(params), &handler);
+        let _ = webview.webview().CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG, &stream, &handler);
     }
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
 }
 
 // ---- Site apps --------------------------------------------------------------------------------------
