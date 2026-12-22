@@ -38,13 +38,15 @@ unknown publisher because the installer isn't code-signed.
 - **Forge tab animations**: a new tab's slot opens and the **+** button fires a glowing ember into it, which lands
   with a burst of sparks as the tab lights up orange and cools to blue. A closed tab flashes and breaks into embers
   that drift away. (Skipped when Windows' animation effects are turned off.)
-- **YouTube chip**: on YouTube, a chip next to the address bar shows whether YouTube ads are blocked; click it to
-  switch "I pay for YouTube Premium" on or off, and to set up SponsorBlock.
+- **YouTube settings chip**: on YouTube, a chip next to the address bar shows the state at a glance by its color:
+  red when YouTube ads are blocked, gold when YouTube ad blocking is off (Premium, or the ad blocker switched off for
+  YouTube), fading into green when SponsorBlock skips sponsors. Click it for YouTube settings: "I pay for YouTube
+  Premium", SponsorBlock on or off, and what it skips.
 - **SponsorBlock built in**: jumps past sponsor reads and self-promotion in YouTube videos (and, if you choose, intros,
   endcards, "like and subscribe" reminders, recaps, filler and non-music parts of music videos), using the
   [SponsorBlock](https://sponsor.ajay.app) community database. A note says what was skipped, with **Undo**, and the
-  segments are marked in color on the progress bar. Like sponsors? The **Skip sponsors** chip next to the address bar
-  on YouTube turns it off (or back on) in one click. Works with or without YouTube Premium. The lookup is private:
+  segments are marked in color on the progress bar. Like sponsors? Switch SponsorBlock off in the YouTube settings chip
+  next to the address bar. Works with or without YouTube Premium. The lookup is private:
   Oxide sends SponsorBlock only the first 4 characters of a hash of the video's id, never which video you watch.
 - **Side bar** (Opera GX-style) down the left of the window, with live RAM use. Its drawer slides out with
   **Proxy & VPN** (pick a mode, check your IP), **Performance** (a RAM gauge, memory saver, RAM limiter and
@@ -90,7 +92,7 @@ unknown publisher because the installer isn't code-signed.
   Unpacked extension folders you copy into the extensions folder load on the next start.
 - **YouTube ad blocker**: removes the ad data from YouTube's player responses before the player schedules an ad,
   skips any ad that still slips through, and hides ad boxes. Turn it off with "I pay for YouTube Premium" in the
-  YouTube chip next to the address bar, or in Settings. (Technique as documented by [AdPrune](https://github.com/achintha-ekanayake/AdPrune), MIT;
+  YouTube settings chip next to the address bar, or in Settings. (Technique as documented by [AdPrune](https://github.com/achintha-ekanayake/AdPrune), MIT;
   Oxide's code is its own.) Note: YouTube's Terms of Service don't allow ad blocking.
 - **Import from other browsers**: on first start (and from Settings) Oxide finds Chrome, Edge, Brave, Opera, Vivaldi
   and Firefox profiles and imports bookmarks, history and Chrome-style extensions. Passwords aren't imported.

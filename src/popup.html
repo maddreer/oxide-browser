@@ -320,7 +320,7 @@ function render(refresh) {
     root.onclick = e => { const it = e.target.closest('.item'); if (it) pm(it.dataset.a, { container: it.dataset.c }); };
   } else if (kind === 'youtube') {
     const d = data;
-    root.innerHTML = `<div class="head">YouTube</div>
+    root.innerHTML = `<div class="head">YouTube settings</div>
       <label class="ytrow"><span><b>I pay for YouTube Premium</b><small>${d.premium
         ? 'Oxide leaves YouTube alone: Premium has no ads, and blocking can only get in its way.'
         : 'Turn this on if you have Premium. Oxide then stops blocking YouTube ads.'}</small></span>

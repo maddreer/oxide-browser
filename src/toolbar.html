@@ -228,24 +228,34 @@
     font: 600 11px "Segoe UI", system-ui, sans-serif; cursor: pointer; transition: background-color .15s, transform .2s cubic-bezier(.3,1.6,.5,1);
     animation: chip-in .3s cubic-bezier(.3,1.5,.5,1); }
   #zoombadge:hover { background: #2b2e37; } #zoombadge[hidden] { display: none; }
-  /* On YouTube: whether Oxide blocks YouTube ads, or the user has Premium. Click to change. */
-  #ytchip { height: 22px; padding: 0 8px 0 6px; border: 1px solid #3a3d48; border-radius: 11px; background: #1f2128; color: #c9cbd3;
+  /* On YouTube: one chip for YouTube settings. Its two icons show whether ads are blocked (shield; a gold crown
+     with Premium) and whether SponsorBlock skips sponsors (fast-forward). Click for the settings. */
+  #ytchip { height: 22px; padding: 0 7px 0 6px; border: 1px solid #3a3d48; border-radius: 11px; background: #1f2128; color: #c9cbd3;
     font: 600 11px "Segoe UI", system-ui, sans-serif; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
-    transition: background-color .15s; animation: chip-in .3s cubic-bezier(.3,1.5,.5,1); }
-  #ytchip:hover { background: #2b2e37; } #ytchip[hidden] { display: none; }
-  #ytchip svg { width: 15px; height: 11px; flex: none; }
-  #ytchip.premium { border-color: #5a4a1e; color: #f3d27a; }
-  #ytchip.off { color: #9a9ca6; }
-  /* On YouTube: SponsorBlock on or off, in one click. */
-  #sbchip { height: 22px; padding: 0 8px 0 6px; border: 1px solid #2f5a3a; border-radius: 11px; background: #17251c; color: #7fd99a;
-    font: 600 11px "Segoe UI", system-ui, sans-serif; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
-    transition: background-color .15s, color .15s, border-color .15s, transform .2s cubic-bezier(.3,1.6,.5,1); animation: chip-in .3s cubic-bezier(.3,1.5,.5,1); }
-  #sbchip:hover { background: #1e3326; } #sbchip:active { transform: scale(.92); } #sbchip[hidden] { display: none; }
-  #sbchip svg { width: 13px; height: 13px; flex: none; fill: currentColor; }
-  #sbchip.off { border-color: #3a3d48; background: #1f2128; color: #9a9ca6; }
-  #sbchip.off:hover { background: #2b2e37; }
-  #sbchip.flip { animation: sb-flip .35s cubic-bezier(.3,1.6,.5,1); }
-  @keyframes sb-flip { 0% { transform: scale(.85); } 60% { transform: scale(1.08); } 100% { transform: none; } }
+    transition: background-color .15s, transform .2s cubic-bezier(.3,1.6,.5,1); animation: chip-in .3s cubic-bezier(.3,1.5,.5,1); }
+  #ytchip:hover { background: #2b2e37; } #ytchip:active { transform: scale(.94); } #ytchip[hidden] { display: none; }
+  #ytchip .logo { width: 15px; height: 11px; flex: none; }
+  #ytchip .st { display: inline-flex; gap: 3px; margin-left: 1px; }
+  #ytchip .st i { width: 16px; height: 16px; border-radius: 5px; display: inline-grid; place-items: center; transition: background-color .2s, color .2s; }
+  #ytchip .st svg { width: 11px; height: 11px; fill: currentColor; }
+  /* The chip's color shows the state: red = YouTube ads blocked, gold = YouTube ad blocking off (Premium, or the
+     ad blocker switched off for YouTube); fading into green when SponsorBlock skips sponsors. */
+  #ytchip { --c1: #ff3355; --c2: #ff3355; color: #f1f2f5; border-color: transparent;
+    background: linear-gradient(90deg, color-mix(in srgb, var(--c1) 24%, #1a1b20), color-mix(in srgb, var(--c2) 24%, #1a1b20)) padding-box,
+                linear-gradient(90deg, var(--c1), var(--c2)) border-box;
+    transition: --c1 .35s, --c2 .35s, filter .15s, transform .2s cubic-bezier(.3,1.6,.5,1); }
+  #ytchip:hover { filter: brightness(1.18); background: linear-gradient(90deg, color-mix(in srgb, var(--c1) 24%, #1a1b20), color-mix(in srgb, var(--c2) 24%, #1a1b20)) padding-box,
+                linear-gradient(90deg, var(--c1), var(--c2)) border-box; }
+  #ytchip.ads-gold { --c1: #f3c44a; --c2: #f3c44a; }
+  #ytchip.sb-on { --c2: #4fd884; }
+  @property --c1 { syntax: '<color>'; inherits: true; initial-value: #ff3355; }
+  @property --c2 { syntax: '<color>'; inherits: true; initial-value: #ff3355; }
+  #ytchip .st i.on { background: rgba(79,216,132,.22); color: #8ff0b0; }
+  #ytchip .st i.red { background: rgba(255,51,85,.22); color: #ff8fa3; }
+  #ytchip .st i.gold { background: rgba(243,196,74,.22); color: #f7d77e; }
+  #ytchip .st i.off { background: transparent; color: rgba(255,255,255,.4); }
+  #ytchip .st i.flip { animation: st-flip .4s cubic-bezier(.3,1.7,.5,1); }
+  @keyframes st-flip { 0% { transform: scale(.5) rotate(-30deg); } 60% { transform: scale(1.25); } 100% { transform: none; } }
   /* Pinned tabs: just the icon, at the left. */
   .tab.pinned { flex: 0 0 42px; min-width: 42px; max-width: 42px; padding: 0; justify-content: center; gap: 0; }
   .tab.pinned .t, .tab.pinned .c { display: none; }
@@ -338,8 +348,7 @@
     <button class="ab" id="lock" title="View site information"><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><span class="nt">Not secure</span></button>
     <input id="addr" spellcheck="false" placeholder="Search or type a web address">
     <div id="abtns">
-      <button id="ytchip" hidden><svg viewBox="0 0 22 16"><rect width="22" height="16" rx="4.5" fill="#ff0033"/><path d="M9 4.6v6.8l5.8-3.4z" fill="#fff"/></svg><span></span></button>
-      <button id="sbchip" hidden><svg viewBox="0 0 16 16"><path d="M2 3.2v9.6L9 8zM9 3.2v9.6L16 8z"/></svg><span></span></button>
+      <button id="ytchip" hidden><svg class="logo" viewBox="0 0 22 16"><rect width="22" height="16" rx="4.5" fill="#ff0033"/><path d="M9 4.6v6.8l5.8-3.4z" fill="#fff"/></svg>YouTube<span class="st"><i id="yt-ads"></i><i id="yt-sb"><svg viewBox="0 0 16 16"><path d="M1 3.5v9L8 8zM8 3.5v9L15 8z"/></svg></i></span></button>
       <button id="zoombadge" title="Zoom: click to change or reset" hidden>100%</button>
       <button class="ab" id="share" title="Share this page"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 8l5-5 5 5"/><path d="M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/></svg></button>
       <button class="ab" id="reader" title="Reader mode"><svg viewBox="0 0 24 24"><path d="M4 5h6a3 3 0 0 1 2 1 3 3 0 0 1 2-1h6v13h-6a2 2 0 0 0-2 2 2 2 0 0 0-2-2H4z"/><path d="M12 6v14"/></svg></button>
@@ -649,24 +658,24 @@ function updateBars(s) {
   zb.hidden = z === 100;
   zb.textContent = z + '%';
   $('share').hidden = !s.webPage;
-  const yt = $('ytchip'), ys = s.youtube, sb = $('sbchip');
+  const yt = $('ytchip'), ys = s.youtube;
   yt.hidden = !ys;
-  sb.hidden = !ys;
   if (ys) {
-    const was = sb.dataset.on;
-    sb.dataset.on = ys.sb ? '1' : '0';
-    sb.classList.toggle('off', !ys.sb);
-    sb.querySelector('span').textContent = ys.sb ? 'Skip sponsors' : 'Sponsors shown';
-    sb.title = ys.sb ? 'SponsorBlock is skipping sponsors in videos. Click to watch them instead.'
-      : 'SponsorBlock is off: sponsor segments play. Click to skip them.';
-    if (was !== undefined && was !== sb.dataset.on) { sb.classList.remove('flip'); void sb.offsetWidth; sb.classList.add('flip'); }
-  }
-  if (ys) {
-    yt.className = ys.premium ? 'premium' : ys.blocking ? '' : 'off';
-    yt.querySelector('span').textContent = ys.premium ? 'Premium' : ys.blocking ? 'Ads blocked' : 'Ads allowed';
-    yt.title = ys.premium ? 'You told Oxide you pay for YouTube Premium, so it isn\'t blocking YouTube ads. Click to change.'
-      : ys.blocking ? 'Oxide is blocking YouTube ads. Pay for YouTube Premium? Click to tell Oxide.'
-      : 'The ad blocker is off for YouTube. Click for options.';
+    // Ads: shield (blocked), crown (Premium: nothing to block), slashed shield (ad blocker off for YouTube).
+    const ads = $('yt-ads'), sbi = $('yt-sb');
+    const adState = ys.blocking ? 'red' : 'gold', sbState = ys.sb ? 'on' : 'off';
+    yt.classList.toggle('ads-gold', !ys.blocking);
+    yt.classList.toggle('sb-on', !!ys.sb);
+    const flip = (el, st) => { if (el.dataset.s && el.dataset.s !== st) { el.classList.remove('flip'); void el.offsetWidth; el.classList.add('flip'); } el.dataset.s = st; };
+    flip(ads, adState); flip(sbi, sbState);
+    ads.className = ys.premium ? 'gold' : adState; sbi.className = sbState;
+    ads.innerHTML = ys.premium
+      ? '<svg viewBox="0 0 16 16"><path d="M2 5l3 3 3-5 3 5 3-3-1.5 8h-9z"/></svg>'
+      : ys.blocking ? '<svg viewBox="0 0 16 16"><path d="M8 1l6 2.5v4C14 11 11.5 14 8 15 4.5 14 2 11 2 7.5v-4z"/></svg>'
+      : '<svg viewBox="0 0 16 16"><path d="M8 1l6 2.5v4C14 11 11.5 14 8 15 4.5 14 2 11 2 7.5v-4z" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M2 2l12 12" stroke="currentColor" stroke-width="1.6"/></svg>';
+    yt.title = 'YouTube settings\n'
+      + (ys.premium ? 'Ads: you have Premium, so Oxide isn\'t blocking them' : ys.blocking ? 'Ads: blocked' : 'Ads: shown (ad blocker off for YouTube)') + '\n'
+      + (ys.sb ? 'Sponsors: skipped (SponsorBlock)' : 'Sponsors: shown (SponsorBlock off)') + '\nClick to change';
   }
   requestAnimationFrame(() => { addr.style.paddingRight = ($('abtns').getBoundingClientRect().width + 10) + 'px'; });
   if (s.app) {
@@ -974,7 +983,6 @@ $('tabs').addEventListener('mouseleave', hidePreview);
 $('lock').onclick = () => popupAt('siteinfo', $('lock'), 330);
 $('zoombadge').onclick = () => popupAt('zoom', $('zoombadge'), 250, {}, true);
 $('ytchip').onclick = () => popupAt('youtube', $('ytchip'), 300, {}, true);
-$('sbchip').onclick = () => send('sb_toggle');
 $('share').onclick = () => popupAt('share', $('share'), 300, {}, true);
 // A site app's title bar.
 $('appback').onclick = () => send('back');
