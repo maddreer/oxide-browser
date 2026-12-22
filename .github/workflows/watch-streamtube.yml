@@ -1,0 +1,75 @@
+# Once a week, checks whether Stream Tube Desktop changed the SponsorBlock code that Oxide's
+# src/sponsorblock.rs is adapted from. If it did, this opens an issue here (GitHub emails you)
+# with a link to the change, so it can be looked at and brought into Oxide by hand.
+# Nothing is copied into Oxide automatically.
+#
+# What's compared: the SponsorBlock section of Stream Tube's src/api/services.rs (and its
+# sha_prefix function). The last version seen is kept in .github/streamtube-sponsorblock.txt.
+# To check right away: Actions tab → this workflow → "Run workflow".
+name: Watch Stream Tube's SponsorBlock code
+
+on:
+  schedule:
+    - cron: "17 14 * * 1" # Mondays at 14:17 UTC (8:17 AM in Missouri)
+  workflow_dispatch:
+
+permissions:
+  contents: write # to record the version it has seen
+  issues: write # to open the "changed" issue
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare with the version Oxide is based on
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM: Avaneesh-Inamdar/Stream-Tube-Desktop
+          FILE: src/api/services.rs
+          STATE: .github/streamtube-sponsorblock.txt
+        run: |
+          set -euo pipefail
+
+          # The newest commit that touched the file, and the file at that commit.
+          latest=$(gh api "repos/$UPSTREAM/commits?path=$FILE&per_page=1" --jq '.[0].sha')
+          curl -fsSL "https://raw.githubusercontent.com/$UPSTREAM/$latest/$FILE" -o upstream.rs
+
+          # Just the parts Oxide uses: sha_prefix and the SponsorBlock section (up to DeArrow).
+          section() { { grep -A4 'fn sha_prefix' "$1" || true; awk '/SponsorBlock ─/{f=1} /DeArrow ─/{f=0} f' "$1"; }; }
+          if [ -z "$(awk '/SponsorBlock ─/{print; exit}' upstream.rs)" ]; then
+            echo "::warning::Couldn't find the SponsorBlock section in $FILE: Stream Tube may have moved it."
+          fi
+          hash=$(section upstream.rs | sha256sum | cut -c1-64)
+
+          old_hash=$(sed -n 's/^hash=//p' "$STATE")
+          old_commit=$(sed -n 's/^commit=//p' "$STATE")
+          if [ "$hash" = "$old_hash" ]; then
+            echo "No change to Stream Tube's SponsorBlock code (newest commit to the file: $latest)."
+            exit 0
+          fi
+
+          echo "Stream Tube's SponsorBlock code changed."
+          title="Stream Tube changed its SponsorBlock code"
+          open=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body "It changed again: https://github.com/$UPSTREAM/commit/$latest"
+          else
+            gh issue create --title "$title" --body "Stream Tube Desktop changed the SponsorBlock code that Oxide's \`src/sponsorblock.rs\` is adapted from.
+
+          - What changed since Oxide's version: https://github.com/$UPSTREAM/compare/$old_commit...$latest
+          - The file's history: https://github.com/$UPSTREAM/commits/main/$FILE
+
+          Look at the change and, if it's useful (a fix, new segment categories, a change to SponsorBlock's server),
+          bring it into \`src/sponsorblock.rs\`, keep the MIT notice, build, test and release a new Oxide version.
+          Close this issue when done. Nothing was changed in Oxide automatically."
+          fi
+
+          # Remember this version so the same change isn't reported again.
+          printf 'commit=%s\nhash=%s\n' "$latest" "$hash" > "$STATE"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add "$STATE"
+          git commit -m "Stream Tube's SponsorBlock code checked: $latest"
+          git push
