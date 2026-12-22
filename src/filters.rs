@@ -34,6 +34,12 @@ pub const LISTS: &[(&str, &str, &str)] = &[
 /// Your own rules, in Adblock Plus syntax. Created on first run.
 pub const CUSTOM_LIST: &str = "my-filters.txt";
 
+/// Requests that must not be blocked even though a list blocks them.
+/// - YouTube's playback-quality reports (/api/stats/qoe: buffering, resolution, not what you watch).
+///   Since May 2026 YouTube answers a session whose qoe reports all fail with
+///   "An error occurred. Please try again later. (Playback ID …)" until the page is reloaded.
+const BUILT_IN_EXCEPTIONS: &str = "@@||youtube.com/api/stats/qoe\n@@||youtube-nocookie.com/api/stats/qoe\n";
+
 const MAX_AGE: Duration = Duration::from_secs(4 * 24 * 60 * 60);
 
 pub type SharedEngine = Arc<RwLock<Option<Engine>>>;
@@ -110,6 +116,9 @@ pub fn load_engine(
             }
         }
 
+        // Oxide's own exceptions, after the lists so they win.
+        set.add_filter_list(BUILT_IN_EXCEPTIONS.to_string(), ParseOptions::default());
+
         let custom = ensure_custom_list(&dir);
         if let Ok(text) = fs::read_to_string(&custom) {
             set.add_filter_list(text, ParseOptions::default());
@@ -158,4 +167,20 @@ fn selectors_to_css<'a>(selectors: impl Iterator<Item = &'a String>) -> String {
         css.push_str("{display:none!important}\n");
     }
     css
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn youtube_qoe_reports_are_never_blocked() {
+        let mut set = FilterSet::new(false);
+        set.add_filter_list("||youtube.com/api/stats/qoe?\n||youtube.com/api/stats/ads\n".to_string(), ParseOptions::default());
+        set.add_filter_list(BUILT_IN_EXCEPTIONS.to_string(), ParseOptions::default());
+        let engine = Engine::new_with_filter_set(set);
+        let page = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        assert!(!should_block(&engine, "https://www.youtube.com/api/stats/qoe?event=streamingstats&fmt=248", page, "xmlhttprequest"));
+        assert!(should_block(&engine, "https://www.youtube.com/api/stats/ads?ver=2", page, "xmlhttprequest"));
+    }
 }

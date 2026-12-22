@@ -86,6 +86,8 @@ unknown publisher because the installer isn't code-signed.
 - **Built-in ad blocker** using Brave's `adblock` engine with EasyList, EasyPrivacy, Peter Lowe's list and the uBlock filters.
   It blocks ad and tracker requests before they're sent and hides leftover ad boxes on pages.
   The shield shows how many requests were blocked; click it to turn blocking off for one site.
+  YouTube's playback-quality reports are always let through: since May 2026 YouTube answers blocked ones with
+  "An error occurred. Please try again later" (they report buffering and resolution, not what you watch).
 - **Extensions from the Chrome Web Store**: open an extension's store page and click **Add to Oxide Browser**
   next to the address bar (or paste the store link on `oxide://extensions`). It's downloaded from Google, unpacked
   into the extensions folder and loaded right away. `oxide://extensions` lists them, with On/Off and Remove.
