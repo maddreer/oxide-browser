@@ -1702,7 +1702,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "oxide-browser"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "adblock",
  "getrandom 0.3.4",
@@ -1723,7 +1723,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-setup"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "serde_json",
  "tao",
