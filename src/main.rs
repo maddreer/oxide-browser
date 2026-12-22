@@ -484,6 +484,14 @@ fn data_dir() -> PathBuf {
 }
 
 /// The WebView2 profile a container's tabs use.
+/// youtube.com and its subdomains (www, m, music).
+fn is_youtube(url: &str) -> bool {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h == "youtube.com" || h.ends_with(".youtube.com")))
+        .unwrap_or(false)
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 fn container_profile(id: &str) -> String {
     format!("Container-{id}")
@@ -2468,6 +2476,10 @@ impl App {
             "secure": if active.url.starts_with(INTERNAL_PREFIX) { "internal" } else if active.url.starts_with("https://") { "secure" }
                       else if active.url.starts_with("http://") { "insecure" } else { "other" },
             "zoom": active.zoom,
+            "youtube": is_youtube(&active.url).then(|| {
+                let store = self.shared.store.lock().unwrap();
+                json!({"premium": store.settings.youtube_premium, "blocking": !store.youtube_blocking_off()})
+            }),
             "splitOn": self.split_visible(),
             "app": self.app_mode.as_ref().map(|id| {
                 let a = apps::find(&self.shared.data_dir, id);
@@ -3011,6 +3023,11 @@ impl App {
                 })
             }
             "zoom" => json!({"zoom": self.active_tab().map_or(1.0, |t| t.zoom)}),
+            "youtube" => {
+                let store = self.shared.store.lock().unwrap();
+                json!({"premium": store.settings.youtube_premium,
+                       "siteAllowed": !store.adblock_active_for("https://www.youtube.com/")})
+            }
             "share" => {
                 let tab = self.active_tab();
                 json!({"url": tab.map(|t| t.url.clone()).unwrap_or_default(),
@@ -3663,6 +3680,8 @@ impl App {
                         }
                     }
                     "cmd" => self.run_command(&s("c")),
+                    // The YouTube chip next to the address bar: "I pay for YouTube Premium".
+                    "yt_premium" => self.set_youtube_premium(msg.get("on").and_then(Value::as_bool).unwrap_or(false)),
                     "cmd_open" => {
                         let search = self.shared.store.lock().unwrap().settings.search_url.clone();
                         let url = pages::resolve_input(&s("url"), &search);
@@ -4386,12 +4405,8 @@ impl App {
                 }
             }
             "set_youtube_premium" => {
-                {
-                    let mut st = store.lock().unwrap();
-                    st.settings.youtube_premium = msg.get("on").and_then(Value::as_bool).unwrap_or(false);
-                    st.save_settings();
-                }
-                self.update_youtube_flag();
+                let _ = &store;
+                self.set_youtube_premium(msg.get("on").and_then(Value::as_bool).unwrap_or(false));
                 self.reload_tab(tab_id);
             }
             "import" => self.start_import(tab_id, msg),
@@ -4650,6 +4665,23 @@ impl App {
         let token = random_token();
         self.tabs[index].pw_token = Some(token.clone());
         self.eval_in_tab(tab_id, &format!("window.__oxidePwAccounts && window.__oxidePwAccounts({}, {})", json!(accounts), json!(token)));
+    }
+
+    /// Turns "I pay for YouTube Premium" on or off, in every window, and reloads open YouTube pages.
+    fn set_youtube_premium(&mut self, on: bool) {
+        {
+            let mut st = self.shared.store.lock().unwrap();
+            st.settings.youtube_premium = on;
+            st.save_settings();
+        }
+        self.for_all_windows(|app| {
+            app.update_youtube_flag();
+            for tab in app.tabs.iter().filter(|t| is_youtube(&t.url)) {
+                let _ = tab.webview.reload();
+            }
+            app.sync_toolbar();
+            app.reload_internal_pages("settings");
+        });
     }
 
     /// Tells every tab, right away and for future pages, whether YouTube ad blocking is on.

@@ -209,6 +209,14 @@
     font: 600 11px "Segoe UI", system-ui, sans-serif; cursor: pointer; transition: background-color .15s, transform .2s cubic-bezier(.3,1.6,.5,1);
     animation: chip-in .3s cubic-bezier(.3,1.5,.5,1); }
   #zoombadge:hover { background: #2b2e37; } #zoombadge[hidden] { display: none; }
+  /* On YouTube: whether Oxide blocks YouTube ads, or the user has Premium. Click to change. */
+  #ytchip { height: 22px; padding: 0 8px 0 6px; border: 1px solid #3a3d48; border-radius: 11px; background: #1f2128; color: #c9cbd3;
+    font: 600 11px "Segoe UI", system-ui, sans-serif; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+    transition: background-color .15s; animation: chip-in .3s cubic-bezier(.3,1.5,.5,1); }
+  #ytchip:hover { background: #2b2e37; } #ytchip[hidden] { display: none; }
+  #ytchip svg { width: 15px; height: 11px; flex: none; }
+  #ytchip.premium { border-color: #5a4a1e; color: #f3d27a; }
+  #ytchip.off { color: #9a9ca6; }
   /* Pinned tabs: just the icon, at the left. */
   .tab.pinned { flex: 0 0 42px; min-width: 42px; max-width: 42px; padding: 0; justify-content: center; gap: 0; }
   .tab.pinned .t, .tab.pinned .c { display: none; }
@@ -300,6 +308,7 @@
     <button class="ab" id="lock" title="View site information"><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><span class="nt">Not secure</span></button>
     <input id="addr" spellcheck="false" placeholder="Search or type a web address">
     <div id="abtns">
+      <button id="ytchip" hidden><svg viewBox="0 0 22 16"><rect width="22" height="16" rx="4.5" fill="#ff0033"/><path d="M9 4.6v6.8l5.8-3.4z" fill="#fff"/></svg><span></span></button>
       <button id="zoombadge" title="Zoom: click to change or reset" hidden>100%</button>
       <button class="ab" id="share" title="Share this page"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 8l5-5 5 5"/><path d="M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/></svg></button>
       <button class="ab" id="reader" title="Reader mode"><svg viewBox="0 0 24 24"><path d="M4 5h6a3 3 0 0 1 2 1 3 3 0 0 1 2-1h6v13h-6a2 2 0 0 0-2 2 2 2 0 0 0-2-2H4z"/><path d="M12 6v14"/></svg></button>
@@ -484,6 +493,15 @@ function updateBars(s) {
   zb.hidden = z === 100;
   zb.textContent = z + '%';
   $('share').hidden = !s.webPage;
+  const yt = $('ytchip'), ys = s.youtube;
+  yt.hidden = !ys;
+  if (ys) {
+    yt.className = ys.premium ? 'premium' : ys.blocking ? '' : 'off';
+    yt.querySelector('span').textContent = ys.premium ? 'Premium' : ys.blocking ? 'Ads blocked' : 'Ads allowed';
+    yt.title = ys.premium ? 'You told Oxide you pay for YouTube Premium, so it isn\'t blocking YouTube ads. Click to change.'
+      : ys.blocking ? 'Oxide is blocking YouTube ads. Pay for YouTube Premium? Click to tell Oxide.'
+      : 'The ad blocker is off for YouTube. Click for options.';
+  }
   requestAnimationFrame(() => { addr.style.paddingRight = ($('abtns').getBoundingClientRect().width + 10) + 'px'; });
   if (s.app) {
     document.body.classList.add('app');
@@ -789,6 +807,7 @@ $('tabs').addEventListener('mouseover', e => {
 $('tabs').addEventListener('mouseleave', hidePreview);
 $('lock').onclick = () => popupAt('siteinfo', $('lock'), 330);
 $('zoombadge').onclick = () => popupAt('zoom', $('zoombadge'), 250, {}, true);
+$('ytchip').onclick = () => popupAt('youtube', $('ytchip'), 300, {}, true);
 $('share').onclick = () => popupAt('share', $('share'), 300, {}, true);
 // A site app's title bar.
 $('appback').onclick = () => send('back');
