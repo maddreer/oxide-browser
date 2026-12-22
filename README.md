@@ -19,6 +19,24 @@ unknown publisher because the installer isn't code-signed.
 
 ## Features
 
+- **Container tabs**: tabs in a container keep their own sign-ins, cookies and site data, apart from your other tabs.
+  Be signed in to two accounts on the same site side by side, or keep banking and shopping sites away from everything
+  else. Right-click the **+** button for a new Personal, Work, Banking or Shopping tab (container tabs have a colored line
+  along the top), right-click a tab to move it into one, or set a site to always open in a container from the padlock
+  menu. Links opened from a container tab stay in it, and extensions work in every container. Manage them in
+  Settings → Containers.
+- **Tab history**: Oxide saves a copy of your open tabs every few minutes, whenever you close a window and each time it
+  starts, so tabs lost to a crash, an update or closing the wrong window can come back. `oxide://sessions` lists the
+  saved copies by date: **Open all** brings a whole session back (containers included), and one search box looks
+  through every copy. Kept for 60 days; private tabs are never saved.
+- **Command bar** (Ctrl+K): type a command (new container tab, screenshot, reader mode, pin, mute, split screen,
+  zoom, developer tools, any Oxide page or setting…), part of a tab's name to switch to it, a bookmark or a page from
+  your history, or anything else to search the web.
+- **Forge tab animations**: a new tab's slot opens and the **+** button fires a glowing ember into it, which lands
+  with a burst of sparks as the tab lights up orange and cools to blue. A closed tab flashes and breaks into embers
+  that drift away. (Skipped when Windows' animation effects are turned off.)
+- **YouTube chip**: on YouTube, a chip next to the address bar shows whether YouTube ads are blocked; click it to
+  switch "I pay for YouTube Premium" on or off.
 - **Side bar** (Opera GX-style) down the left of the window, with live RAM use. Its drawer slides out with
   **Proxy & VPN** (pick a mode, check your IP), **Performance** (a RAM gauge, memory saver, RAM limiter and
   "Sleep background tabs now"), **Themes** (preview cards, one click to apply) and **Updates**. Hide or show it
@@ -62,8 +80,8 @@ unknown publisher because the installer isn't code-signed.
   into the extensions folder and loaded right away. `oxide://extensions` lists them, with On/Off and Remove.
   Unpacked extension folders you copy into the extensions folder load on the next start.
 - **YouTube ad blocker**: removes the ad data from YouTube's player responses before the player schedules an ad,
-  skips any ad that still slips through, and hides ad boxes. Turn it off in Settings with
-  "I pay for YouTube Premium". (Technique as documented by [AdPrune](https://github.com/achintha-ekanayake/AdPrune), MIT;
+  skips any ad that still slips through, and hides ad boxes. Turn it off with "I pay for YouTube Premium" in the
+  YouTube chip next to the address bar, or in Settings. (Technique as documented by [AdPrune](https://github.com/achintha-ekanayake/AdPrune), MIT;
   Oxide's code is its own.) Note: YouTube's Terms of Service don't allow ad blocking.
 - **Import from other browsers**: on first start (and from Settings) Oxide finds Chrome, Edge, Brave, Opera, Vivaldi
   and Firefox profiles and imports bookmarks, history and Chrome-style extensions. Passwords aren't imported.
@@ -104,14 +122,15 @@ adds Start menu and desktop shortcuts and registers Oxide with Windows so you ca
 
 ## Everyday shortcuts
 
-Ctrl+T new tab · Ctrl+N new window · Ctrl+Shift+N private tab · Ctrl+W close · Ctrl+Shift+T reopen closed tab · Ctrl+Tab / Ctrl+1–9 switch tabs ·
+Ctrl+K command bar · Ctrl+T new tab · Ctrl+N new window · Ctrl+Shift+N private tab · Ctrl+W close · Ctrl+Shift+T reopen closed tab · Ctrl+Tab / Ctrl+1–9 switch tabs ·
 Ctrl+L address bar · Ctrl+F find · Ctrl+D bookmark · Ctrl+Shift+B bookmarks bar · Ctrl+H history · Ctrl+J downloads ·
 Ctrl+plus / minus / 0 zoom · F11 fullscreen · F12 developer tools · Ctrl+P print · Shift+Esc task manager
 
 ## Where your data lives
 
 `%LOCALAPPDATA%\OxideBrowser`: settings, bookmarks, history, filter lists (`filters\`),
-extensions (`extensions\`) and the WebView2 profile with cookies and cache (`webview\`).
+extensions (`extensions\`), Tab history's saved sessions (`sessions\`) and the WebView2 profile with cookies and
+cache (`webview\`; each container has its own profile in there).
 
 ## Your own ad-block rules
 
