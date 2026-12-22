@@ -12,6 +12,7 @@ mod instance;
 mod pages;
 mod passwords;
 mod profiles;
+mod sponsorblock;
 mod storage;
 mod themes;
 mod webstore;
@@ -55,6 +56,7 @@ const SPLIT_GAP: f64 = 6.0;
 const TOOLBAR_HTML: &str = include_str!("toolbar.html");
 const CONTENT_JS: &str = include_str!("content.js");
 const YOUTUBE_JS: &str = include_str!("youtube.js");
+const SPONSORBLOCK_JS: &str = include_str!("sponsorblock.js");
 const PASSWORDS_JS: &str = include_str!("passwords.js");
 const AUTOFILL_JS: &str = include_str!("autofill.js");
 const READER_JS: &str = include_str!("reader.js");
@@ -151,6 +153,8 @@ enum UserEvent {
     Audio { tab: u32, playing: bool, muted: bool },
     /// A tab's zoom changed.
     Zoom { tab: u32, factor: f64 },
+    /// SponsorBlock's segments for a YouTube video, for the tab that asked.
+    Sponsor { tab: u32, video: String, segments: Vec<Value> },
     /// The address changed without a page load (a site changing it from script).
     UrlChanged { tab: u32, url: String },
     /// The user clicked into a tab's page (used by split screen to know which side is in use).
@@ -1750,6 +1754,7 @@ impl App {
                 .with_initialization_script_for_main_only(CONTENT_JS, true)
                 .with_initialization_script_for_main_only(youtube_flag_js(youtube_off), true)
                 .with_initialization_script_for_main_only(YOUTUBE_JS, true)
+                .with_initialization_script_for_main_only(SPONSORBLOCK_JS, true)
                 .with_initialization_script_for_main_only(PASSWORDS_JS, true)
                 .with_initialization_script_for_main_only(AUTOFILL_JS, true)
 
@@ -3026,7 +3031,9 @@ impl App {
             "youtube" => {
                 let store = self.shared.store.lock().unwrap();
                 json!({"premium": store.settings.youtube_premium,
-                       "siteAllowed": !store.adblock_active_for("https://www.youtube.com/")})
+                       "siteAllowed": !store.adblock_active_for("https://www.youtube.com/"),
+                       "sb": store.settings.sponsorblock, "sbCats": store.settings.sb_categories,
+                       "sbAll": sponsorblock::CATEGORIES.iter().map(|c| json!({"id": c.0, "name": c.1, "color": c.2})).collect::<Vec<_>>()})
             }
             "share" => {
                 let tab = self.active_tab();
@@ -3433,7 +3440,7 @@ impl App {
                 let gid = msg.get("group").and_then(Value::as_u64).map(|v| v as u32);
                 let a = s("a");
                 // Most choices close the menu; editing a group's name or color keeps it open.
-                let closes = !matches!(a.as_str(), "group_set" | "profile_add" | "profile_remove" | "ts_close" | "zoom_in" | "zoom_out" | "zoom_reset" | "perm_set" | "container_rule");
+                let closes = !matches!(a.as_str(), "group_set" | "profile_add" | "profile_remove" | "ts_close" | "zoom_in" | "zoom_out" | "zoom_reset" | "perm_set" | "container_rule" | "sb_set");
                 if closes {
                     self.hide_popup();
                 }
@@ -3682,6 +3689,27 @@ impl App {
                     "cmd" => self.run_command(&s("c")),
                     // The YouTube chip next to the address bar: "I pay for YouTube Premium".
                     "yt_premium" => self.set_youtube_premium(msg.get("on").and_then(Value::as_bool).unwrap_or(false)),
+                    // SponsorBlock on/off and which kinds of segment to skip (YouTube chip menu).
+                    "sb_set" => {
+                        let on = msg.get("on").and_then(Value::as_bool).unwrap_or(true);
+                        let cats: Vec<String> = msg.get("cats").and_then(Value::as_array).map(|a| {
+                            a.iter().filter_map(Value::as_str)
+                                .filter(|c| sponsorblock::CATEGORIES.iter().any(|x| x.0 == *c))
+                                .map(String::from).collect()
+                        }).unwrap_or_default();
+                        {
+                            let mut st = self.shared.store.lock().unwrap();
+                            st.settings.sponsorblock = on;
+                            st.settings.sb_categories = cats.clone();
+                            st.save_settings();
+                        }
+                        let js = format!("window.__oxideSbSettings && __oxideSbSettings({on}, {})", json!(cats));
+                        self.for_all_windows(|app| {
+                            for tab in app.tabs.iter().filter(|t| is_youtube(&t.url)) {
+                                let _ = tab.webview.evaluate_script(&js);
+                            }
+                        });
+                    }
                     "cmd_open" => {
                         let search = self.shared.store.lock().unwrap().settings.search_url.clone();
                         let url = pages::resolve_input(&s("url"), &search);
@@ -4176,6 +4204,27 @@ impl App {
                 }
             }
             "pw_query" => self.send_password_accounts(tab_id, source),
+            // SponsorBlock: a YouTube page asks for a video's segments (and gets the current settings).
+            "sb_query" => {
+                let id = s("id");
+                let (on, cats) = {
+                    let st = self.shared.store.lock().unwrap();
+                    (st.settings.sponsorblock, st.settings.sb_categories.clone())
+                };
+                self.eval_in_tab(tab_id, &format!("window.__oxideSbSettings && __oxideSbSettings({on}, {})", json!(cats)));
+                if on && sponsorblock::valid_video_id(&id) {
+                    let proxy = self.proxy.clone();
+                    std::thread::spawn(move || {
+                        if let Ok(segments) = sponsorblock::segments(&id) {
+                            let _ = proxy.send_event(UserEvent::Sponsor { tab: tab_id, video: id, segments });
+                        }
+                    });
+                }
+            }
+            "sb_viewed" => {
+                let uuid = s("uuid");
+                std::thread::spawn(move || sponsorblock::report_viewed(&uuid));
+            }
             "pw_pick" => {
                 let Some(origin) = passwords::origin_of(source) else { return };
                 let Some(index) = self.tab_index(tab_id) else { return };
@@ -5127,6 +5176,9 @@ impl App {
                 }
             }
             UserEvent::Zoom { tab, factor } => self.record_zoom(tab, factor),
+            UserEvent::Sponsor { tab, video, segments } => {
+                self.eval_in_tab(tab, &format!("window.__oxideSb && __oxideSb({}, {})", json!(video), json!(segments)));
+            }
             UserEvent::UrlChanged { tab, url } => {
                 let Some(i) = self.tab_index(tab) else { return };
                 if self.tabs[i].discarded || url.is_empty() || self.tabs[i].url == url {
@@ -5526,6 +5578,7 @@ fn main() -> wry::Result<()> {
                     | UserEvent::Audio { tab, .. }
                     | UserEvent::Zoom { tab, .. }
                     | UserEvent::UrlChanged { tab, .. }
+                    | UserEvent::Sponsor { tab, .. }
                     | UserEvent::TabFocused(tab)
                     | UserEvent::Permissions { tab, .. }
                     | UserEvent::Thumb { tab, .. }

@@ -16,6 +16,9 @@ unknown publisher because the installer isn't code-signed.
 - **Windows APIs** through the `windows` and `webview2-com` crates, including DPAPI for password encryption
 - **SQLite** ([rusqlite](https://github.com/rusqlite/rusqlite)), to import history and bookmarks from other browsers
 - **[Open-Meteo](https://open-meteo.com/)**: weather on the new tab page
+- **[SponsorBlock](https://sponsor.ajay.app)**: skip segments for YouTube videos. Its data is CC BY-NC-SA 4.0. Oxide's lookup
+  is adapted from [Stream Tube Desktop](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop) by Avaneesh Inamdar
+  (MIT License; its copyright and license notice is kept in `src/sponsorblock.rs`)
 
 ## Features
 
@@ -36,7 +39,12 @@ unknown publisher because the installer isn't code-signed.
   with a burst of sparks as the tab lights up orange and cools to blue. A closed tab flashes and breaks into embers
   that drift away. (Skipped when Windows' animation effects are turned off.)
 - **YouTube chip**: on YouTube, a chip next to the address bar shows whether YouTube ads are blocked; click it to
-  switch "I pay for YouTube Premium" on or off.
+  switch "I pay for YouTube Premium" on or off, and to set up SponsorBlock.
+- **SponsorBlock built in**: jumps past sponsor reads and self-promotion in YouTube videos (and, if you choose, intros,
+  endcards, "like and subscribe" reminders, recaps, filler and non-music parts of music videos), using the
+  [SponsorBlock](https://sponsor.ajay.app) community database. A note says what was skipped, with **Undo**, and the
+  segments are marked in color on the progress bar. Works with or without YouTube Premium. The lookup is private:
+  Oxide sends SponsorBlock only the first 4 characters of a hash of the video's id, never which video you watch.
 - **Side bar** (Opera GX-style) down the left of the window, with live RAM use. Its drawer slides out with
   **Proxy & VPN** (pick a mode, check your IP), **Performance** (a RAM gauge, memory saver, RAM limiter and
   "Sleep background tabs now"), **Themes** (preview cards, one click to apply) and **Updates**. Hide or show it
@@ -145,6 +153,7 @@ Edit `filters\my-filters.txt` (Adblock Plus / uBlock syntax), then click "Update
 - `src/importer.rs`: importing from other browsers
 - `src/passwords.rs` / `src/passwords.js`: password vault and the in-page save/fill part
 - `src/youtube.js`: the YouTube ad blocker
+- `src/sponsorblock.rs`, `src/sponsorblock.js`: SponsorBlock lookup (from Stream Tube, MIT) and skipping on YouTube pages
 - `src/pages.rs`: built-in `oxide://` pages
 - `src/storage.rs`: settings, bookmarks, history (JSON)
 - `src/toolbar.html`: the tab strip and address bar

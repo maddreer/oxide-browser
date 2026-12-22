@@ -69,6 +69,9 @@ pub struct Settings {
     pub containers: Vec<Container>,
     /// Sites that always open in a container (host → container id).
     pub container_rules: std::collections::HashMap<String, String>,
+    /// SponsorBlock: skip marked segments in YouTube videos, and which kinds.
+    pub sponsorblock: bool,
+    pub sb_categories: Vec<String>,
 }
 
 /// A container: tabs in it have their own cookies and sign-ins, separate from other tabs.
@@ -122,6 +125,8 @@ impl Default for Settings {
             site_zoom: Default::default(),
             containers: default_containers(),
             container_rules: Default::default(),
+            sponsorblock: true,
+            sb_categories: crate::sponsorblock::default_categories(),
         }
     }
 }
