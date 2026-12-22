@@ -43,7 +43,8 @@ unknown publisher because the installer isn't code-signed.
 - **SponsorBlock built in**: jumps past sponsor reads and self-promotion in YouTube videos (and, if you choose, intros,
   endcards, "like and subscribe" reminders, recaps, filler and non-music parts of music videos), using the
   [SponsorBlock](https://sponsor.ajay.app) community database. A note says what was skipped, with **Undo**, and the
-  segments are marked in color on the progress bar. Works with or without YouTube Premium. The lookup is private:
+  segments are marked in color on the progress bar. Like sponsors? The **Skip sponsors** chip next to the address bar
+  on YouTube turns it off (or back on) in one click. Works with or without YouTube Premium. The lookup is private:
   Oxide sends SponsorBlock only the first 4 characters of a hash of the video's id, never which video you watch.
 - **Side bar** (Opera GX-style) down the left of the window, with live RAM use. Its drawer slides out with
   **Proxy & VPN** (pick a mode, check your IP), **Performance** (a RAM gauge, memory saver, RAM limiter and

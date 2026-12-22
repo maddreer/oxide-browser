@@ -2483,7 +2483,8 @@ impl App {
             "zoom": active.zoom,
             "youtube": is_youtube(&active.url).then(|| {
                 let store = self.shared.store.lock().unwrap();
-                json!({"premium": store.settings.youtube_premium, "blocking": !store.youtube_blocking_off()})
+                json!({"premium": store.settings.youtube_premium, "blocking": !store.youtube_blocking_off(),
+                       "sb": store.settings.sponsorblock})
             }),
             "splitOn": self.split_visible(),
             "app": self.app_mode.as_ref().map(|id| {
@@ -3697,18 +3698,7 @@ impl App {
                                 .filter(|c| sponsorblock::CATEGORIES.iter().any(|x| x.0 == *c))
                                 .map(String::from).collect()
                         }).unwrap_or_default();
-                        {
-                            let mut st = self.shared.store.lock().unwrap();
-                            st.settings.sponsorblock = on;
-                            st.settings.sb_categories = cats.clone();
-                            st.save_settings();
-                        }
-                        let js = format!("window.__oxideSbSettings && __oxideSbSettings({on}, {})", json!(cats));
-                        self.for_all_windows(|app| {
-                            for tab in app.tabs.iter().filter(|t| is_youtube(&t.url)) {
-                                let _ = tab.webview.evaluate_script(&js);
-                            }
-                        });
+                        self.set_sponsorblock(on, Some(cats));
                     }
                     "cmd_open" => {
                         let search = self.shared.store.lock().unwrap().settings.search_url.clone();
@@ -4031,6 +4021,11 @@ impl App {
             }
             "home" => self.navigate_active(HOME),
             "bookmark" => self.toggle_bookmark(),
+            // The SponsorBlock chip next to the address bar on YouTube: on or off in one click.
+            "sb_toggle" => {
+                let on = !self.shared.store.lock().unwrap().settings.sponsorblock;
+                self.set_sponsorblock(on, None);
+            }
             "shield" => {
                 let Some((id, url)) = self.active_tab().map(|t| (t.id, t.url.clone())) else { return };
                 if !is_web_page(&url) {
@@ -4714,6 +4709,27 @@ impl App {
         let token = random_token();
         self.tabs[index].pw_token = Some(token.clone());
         self.eval_in_tab(tab_id, &format!("window.__oxidePwAccounts && window.__oxidePwAccounts({}, {})", json!(accounts), json!(token)));
+    }
+
+    /// Turns SponsorBlock on or off (and, if given, sets which kinds of segment to skip), applies it to open
+    /// YouTube pages straight away, and updates the chips in every window.
+    fn set_sponsorblock(&mut self, on: bool, cats: Option<Vec<String>>) {
+        let cats = {
+            let mut st = self.shared.store.lock().unwrap();
+            st.settings.sponsorblock = on;
+            if let Some(c) = cats {
+                st.settings.sb_categories = c;
+            }
+            st.save_settings();
+            st.settings.sb_categories.clone()
+        };
+        let js = format!("window.__oxideSbSettings && __oxideSbSettings({on}, {})", json!(cats));
+        self.for_all_windows(|app| {
+            for tab in app.tabs.iter().filter(|t| is_youtube(&t.url)) {
+                let _ = tab.webview.evaluate_script(&js);
+            }
+            app.sync_toolbar();
+        });
     }
 
     /// Turns "I pay for YouTube Premium" on or off, in every window, and reloads open YouTube pages.

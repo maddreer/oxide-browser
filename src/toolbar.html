@@ -236,6 +236,16 @@
   #ytchip svg { width: 15px; height: 11px; flex: none; }
   #ytchip.premium { border-color: #5a4a1e; color: #f3d27a; }
   #ytchip.off { color: #9a9ca6; }
+  /* On YouTube: SponsorBlock on or off, in one click. */
+  #sbchip { height: 22px; padding: 0 8px 0 6px; border: 1px solid #2f5a3a; border-radius: 11px; background: #17251c; color: #7fd99a;
+    font: 600 11px "Segoe UI", system-ui, sans-serif; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+    transition: background-color .15s, color .15s, border-color .15s, transform .2s cubic-bezier(.3,1.6,.5,1); animation: chip-in .3s cubic-bezier(.3,1.5,.5,1); }
+  #sbchip:hover { background: #1e3326; } #sbchip:active { transform: scale(.92); } #sbchip[hidden] { display: none; }
+  #sbchip svg { width: 13px; height: 13px; flex: none; fill: currentColor; }
+  #sbchip.off { border-color: #3a3d48; background: #1f2128; color: #9a9ca6; }
+  #sbchip.off:hover { background: #2b2e37; }
+  #sbchip.flip { animation: sb-flip .35s cubic-bezier(.3,1.6,.5,1); }
+  @keyframes sb-flip { 0% { transform: scale(.85); } 60% { transform: scale(1.08); } 100% { transform: none; } }
   /* Pinned tabs: just the icon, at the left. */
   .tab.pinned { flex: 0 0 42px; min-width: 42px; max-width: 42px; padding: 0; justify-content: center; gap: 0; }
   .tab.pinned .t, .tab.pinned .c { display: none; }
@@ -329,6 +339,7 @@
     <input id="addr" spellcheck="false" placeholder="Search or type a web address">
     <div id="abtns">
       <button id="ytchip" hidden><svg viewBox="0 0 22 16"><rect width="22" height="16" rx="4.5" fill="#ff0033"/><path d="M9 4.6v6.8l5.8-3.4z" fill="#fff"/></svg><span></span></button>
+      <button id="sbchip" hidden><svg viewBox="0 0 16 16"><path d="M2 3.2v9.6L9 8zM9 3.2v9.6L16 8z"/></svg><span></span></button>
       <button id="zoombadge" title="Zoom: click to change or reset" hidden>100%</button>
       <button class="ab" id="share" title="Share this page"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 8l5-5 5 5"/><path d="M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/></svg></button>
       <button class="ab" id="reader" title="Reader mode"><svg viewBox="0 0 24 24"><path d="M4 5h6a3 3 0 0 1 2 1 3 3 0 0 1 2-1h6v13h-6a2 2 0 0 0-2 2 2 2 0 0 0-2-2H4z"/><path d="M12 6v14"/></svg></button>
@@ -638,8 +649,18 @@ function updateBars(s) {
   zb.hidden = z === 100;
   zb.textContent = z + '%';
   $('share').hidden = !s.webPage;
-  const yt = $('ytchip'), ys = s.youtube;
+  const yt = $('ytchip'), ys = s.youtube, sb = $('sbchip');
   yt.hidden = !ys;
+  sb.hidden = !ys;
+  if (ys) {
+    const was = sb.dataset.on;
+    sb.dataset.on = ys.sb ? '1' : '0';
+    sb.classList.toggle('off', !ys.sb);
+    sb.querySelector('span').textContent = ys.sb ? 'Skip sponsors' : 'Sponsors shown';
+    sb.title = ys.sb ? 'SponsorBlock is skipping sponsors in videos. Click to watch them instead.'
+      : 'SponsorBlock is off: sponsor segments play. Click to skip them.';
+    if (was !== undefined && was !== sb.dataset.on) { sb.classList.remove('flip'); void sb.offsetWidth; sb.classList.add('flip'); }
+  }
   if (ys) {
     yt.className = ys.premium ? 'premium' : ys.blocking ? '' : 'off';
     yt.querySelector('span').textContent = ys.premium ? 'Premium' : ys.blocking ? 'Ads blocked' : 'Ads allowed';
@@ -953,6 +974,7 @@ $('tabs').addEventListener('mouseleave', hidePreview);
 $('lock').onclick = () => popupAt('siteinfo', $('lock'), 330);
 $('zoombadge').onclick = () => popupAt('zoom', $('zoombadge'), 250, {}, true);
 $('ytchip').onclick = () => popupAt('youtube', $('ytchip'), 300, {}, true);
+$('sbchip').onclick = () => send('sb_toggle');
 $('share').onclick = () => popupAt('share', $('share'), 300, {}, true);
 // A site app's title bar.
 $('appback').onclick = () => send('back');
