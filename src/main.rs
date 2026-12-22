@@ -1839,6 +1839,17 @@ impl App {
             }
         };
 
+        // With autoplay blocking on, video sites still play their next video by themselves (YouTube Shorts).
+        #[cfg(windows)]
+        if self.shared.store.lock().unwrap().settings.block_autoplay {
+            let key = match (private, container) {
+                (true, _) => "private".to_string(),
+                (false, Some(c)) => container_profile(c),
+                (false, None) => String::new(),
+            };
+            win::allow_video_site_autoplay(&webview, &key);
+        }
+
         // Extensions are installed per profile: give a container's profile the same extensions.
         #[cfg(windows)]
         if let Some(c) = container {

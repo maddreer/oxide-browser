@@ -610,7 +610,8 @@ fn settings(ctx: &PageContext) -> String {
   <button onclick="location.href='/permissions'">Site permissions</button>
   <p style="margin-top:14px"><label><input type="checkbox" id="autoplay" {autoplay}> Don't let videos and sounds play by themselves
      until I click on the page</label></p>
-  <p class="muted">Takes effect after restarting Oxide.</p>
+  <p class="muted">Takes effect after restarting Oxide. Video sites (YouTube, YouTube Music, Twitch, TikTok) can still play
+     their next video by themselves, so Shorts and playlists keep going; change that per site in Site permissions.</p>
 </div>
 {containers}
 <h2>Apps</h2>

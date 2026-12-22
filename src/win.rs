@@ -1196,6 +1196,41 @@ pub fn set_permission(webview: &WebView, kind: i32, origin: &str, state: i32, do
     }
 }
 
+/// Video sites where autoplay blocking gets in the way: their next video (a YouTube Short, the next song)
+/// starts as you scroll or when the last one ends, which doesn't count as a click.
+pub const AUTOPLAY_SITES: &[&str] = &[
+    "https://www.youtube.com", "https://m.youtube.com", "https://music.youtube.com",
+    "https://www.twitch.tv", "https://www.tiktok.com",
+];
+
+/// Lets the video sites above play by themselves even while autoplay blocking is on, once per profile
+/// per run (each container is a profile). A choice the user made for one of these sites is kept.
+pub fn allow_video_site_autoplay(webview: &WebView, profile_key: &str) {
+    thread_local!(static DONE: RefCell<HashSet<String>> = RefCell::new(HashSet::new()));
+    if !DONE.with(|d| d.borrow_mut().insert(profile_key.to_string())) {
+        return;
+    }
+    let Some(profile) = profile4(webview) else { return };
+    let set = move |existing: Vec<(i32, String, i32)>| {
+        for origin in AUTOPLAY_SITES {
+            let chosen = existing.iter().any(|(k, o, _)| *k == COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY.0 && o.trim_end_matches('/') == *origin);
+            if chosen {
+                continue;
+            }
+            let handler = SetPermissionStateCompletedHandler::create(Box::new(|_| Ok(())));
+            unsafe {
+                let _ = profile.SetPermissionState(
+                    COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY,
+                    &HSTRING::from(*origin),
+                    COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+                    &handler,
+                );
+            }
+        }
+    };
+    get_permissions(webview, set);
+}
+
 /// Deletes a site's cookies and stored data (like "Clear site data" in Chrome's site info).
 pub fn clear_site_data(webview: &WebView, origin: &str) {
     let params = serde_json::json!({"origin": origin, "storageTypes": "all"}).to_string();
