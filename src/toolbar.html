@@ -118,11 +118,13 @@
   /* Oxide's "forge" animation. A new tab: its slot opens while an ember flies over from the + button
      (drawn on the #fx canvas); when the ember lands, the tab flashes with a hot orange edge that cools to blue,
      settles with a small bounce, and its icon and title appear. */
+  /* --t: how far into the animation the tab already is. The tab strip is redrawn often while a new page
+     loads (its title, address and icon arrive), and a redrawn tab carries on from where it was. */
   .tab.appear { animation: tab-grow .32s cubic-bezier(.3,.8,.3,1) both, tab-forge 1.05s linear both;
-    transform-origin: 50% 100%; }
-  .tab.appear > * { animation: tab-content .45s cubic-bezier(.2,1.6,.4,1) .56s both; }
+    animation-delay: calc(0ms - var(--t, 0ms)); transform-origin: 50% 100%; }
+  .tab.appear > * { animation: tab-content .45s cubic-bezier(.2,1.6,.4,1) both; animation-delay: calc(560ms - var(--t, 0ms)); }
   .tab.appear::after { content: ""; position: absolute; inset: 0; pointer-events: none; border-radius: inherit;
-    animation: tab-heat .95s ease-out .54s forwards; }
+    animation: tab-heat .95s ease-out forwards; animation-delay: calc(540ms - var(--t, 0ms)); }
   /* 0–50%: a dim, empty slot opens (the + button slides along) and the ember is fired into it.
      ~53%: the ember lands: the tab flashes, jumps a little and settles. */
   @keyframes tab-forge {
@@ -485,6 +487,7 @@ window.rbUpdate = s => {
 var lastStarUrl = null;
 const SND_ON = '<svg viewBox="0 0 24 24"><path d="M4 9h4l5-4v14l-5-4H4z"/><path class="w" d="M16.5 8.5a5 5 0 0 1 0 7"/><path class="w" d="M19 6a8.5 8.5 0 0 1 0 12"/></svg>';
 const SND_OFF = '<svg viewBox="0 0 24 24"><path d="M4 9h4l5-4v14l-5-4H4z"/><path d="M17 9l5 6M22 9l-5 6"/></svg>';
+var forging = new Map(); // new tabs still in their opening animation: id → when it started
 var recentlyDragged = { id: null, at: 0 }; // a tab torn off to another window doesn't get a fade-away ghost
 function renderTabs() {
   const s = state;
@@ -566,22 +569,32 @@ function renderTabs() {
   if (tabDrag) tabDrag.el = tabs.querySelector(`.tab[data-id="${tabDrag.id}"]`) || tabDrag.el;
   // Slide moved tabs from where they were; forge new ones in.
   const moved = [];
+  const forge = (el, id) => {
+    const t = performance.now() - forging.get(id);
+    if (t > 1100) { forging.delete(id); return false; }
+    el.classList.add('appear');
+    el.style.setProperty('--t', t.toFixed(0) + 'ms');
+    el.addEventListener('animationend', e => { if (e.animationName === 'tab-forge') { el.classList.remove('appear'); forging.delete(id); } });
+    return true;
+  };
   tabs.querySelectorAll('.tab:not(.ghost):not(.gcollapsed)').forEach(el => {
-    const was = before[el.dataset.id];
+    const id = el.dataset.id;
+    // Still opening: keep its animation going through the redraw (and don't slide it).
+    if (forging.has(id) && forge(el, id)) return;
+    const was = before[id];
     if (was === undefined) {
       if (hadTabs) {
-        el.classList.add('appear');
-        el.addEventListener('animationend', e => { if (e.animationName === 'tab-forge') el.classList.remove('appear'); });
+        forging.set(id, performance.now());
+        forge(el, id);
         // Once its slot has opened (pushing the + button along), the + button fires an ember into it,
-        // landing where the new tab's icon appears.
-        if (!el.classList.contains('gcollapsed')) {
-          const pinned = el.classList.contains('pinned');
-          setTimeout(() => {
-            if (!el.isConnected) return;
-            const from = $('newtab').getBoundingClientRect(), to = el.getBoundingClientRect();
-            FX.fly(from.left + from.width / 2, from.top + from.height / 2, to.left + (pinned ? 21 : 18), to.top + to.height / 2);
-          }, 300);
-        }
+        // landing where the new tab's icon appears. (Looked up again then: the strip may have been redrawn.)
+        setTimeout(() => {
+          const now = $('tabs').querySelector(`.tab[data-id="${id}"]:not(.ghost):not(.gcollapsed)`);
+          if (!now) return;
+          const from = $('newtab').getBoundingClientRect(), to = now.getBoundingClientRect();
+          const pinned = now.classList.contains('pinned');
+          FX.fly(from.left + from.width / 2, from.top + from.height / 2, to.left + (pinned ? 21 : 18), to.top + to.height / 2);
+        }, 300);
       }
       return;
     }
