@@ -65,6 +65,27 @@ pub struct Settings {
     pub block_autoplay: bool,
     /// Zoom remembered per site (host → factor), for sites not at 100%.
     pub site_zoom: std::collections::HashMap<String, f64>,
+    /// Container tabs: each container keeps its own sign-ins, cookies and site data.
+    pub containers: Vec<Container>,
+    /// Sites that always open in a container (host → container id).
+    pub container_rules: std::collections::HashMap<String, String>,
+}
+
+/// A container: tabs in it have their own cookies and sign-ins, separate from other tabs.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Container {
+    /// Letters and digits only (it names the container's WebView2 profile).
+    pub id: String,
+    pub name: String,
+    /// One of the tab group colors.
+    pub color: String,
+}
+
+fn default_containers() -> Vec<Container> {
+    [("personal", "Personal", "blue"), ("work", "Work", "orange"), ("banking", "Banking", "green"), ("shopping", "Shopping", "pink")]
+        .iter()
+        .map(|(id, name, color)| Container { id: id.to_string(), name: name.to_string(), color: color.to_string() })
+        .collect()
 }
 
 impl Default for Settings {
@@ -99,6 +120,8 @@ impl Default for Settings {
             show_sidebar: true,
             block_autoplay: true,
             site_zoom: Default::default(),
+            containers: default_containers(),
+            container_rules: Default::default(),
         }
     }
 }
@@ -162,7 +185,15 @@ pub struct Session {
     pub groups: Vec<serde_json::Value>,
     /// Which tabs are pinned (same order as `tabs`).
     pub pinned: Vec<bool>,
+    /// Each tab's title and container id (same order as `tabs`; empty in sessions saved by older versions).
+    pub titles: Vec<String>,
+    pub containers: Vec<Option<String>>,
 }
+
+/// How many saved sessions to keep: every one from the last few hours, then one an hour, then one a day.
+const SNAPSHOT_ALL_SECS: u64 = 3 * 3600;
+const SNAPSHOT_HOURLY_SECS: u64 = 3 * 86400;
+const SNAPSHOT_DAILY_SECS: u64 = 60 * 86400;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Download {
@@ -188,6 +219,91 @@ impl Store {
 
     pub fn save_session(&self, session: &Session) {
         save_json(&self.dir.join("session.json"), session);
+    }
+
+    fn snapshots_dir(&self) -> PathBuf {
+        self.dir.join("sessions")
+    }
+
+    /// The times (seconds since 1970) of the saved sessions in Tab history, newest first.
+    pub fn snapshot_times(&self) -> Vec<u64> {
+        let mut times: Vec<u64> = fs::read_dir(self.snapshots_dir())
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|e| e.file_name().to_str()?.strip_suffix(".json")?.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        times.sort_unstable_by(|a, b| b.cmp(a));
+        times
+    }
+
+    pub fn load_snapshot(&self, time: u64) -> Session {
+        load_json(&self.snapshots_dir().join(format!("{time}.json")))
+    }
+
+    pub fn delete_snapshot(&self, time: u64) {
+        let _ = fs::remove_file(self.snapshots_dir().join(format!("{time}.json")));
+    }
+
+    /// Puts the session saved by the last run into Tab history, dated when it was saved.
+    pub fn snapshot_last_session(&self) {
+        let path = self.dir.join("session.json");
+        let saved = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        self.snapshot_session_at(&self.load_session(), saved);
+    }
+
+    /// Saves a copy of the session in Tab history, unless it's empty or the same tabs as the last copy.
+    pub fn snapshot_session(&self, session: &Session) {
+        self.snapshot_session_at(session, None);
+    }
+
+    fn snapshot_session_at(&self, session: &Session, at: Option<u64>) {
+        if session.tabs.is_empty() || session.tabs.iter().all(|u| u.starts_with("oxide://") || u.starts_with("http://oxide.")) {
+            return;
+        }
+        let times = self.snapshot_times();
+        if let Some(&last) = times.first() {
+            let prev = self.load_snapshot(last);
+            if prev.tabs == session.tabs && prev.containers == session.containers {
+                return;
+            }
+        }
+        let dir = self.snapshots_dir();
+        let _ = fs::create_dir_all(&dir);
+        // Never earlier than the newest copy, so the newest copy is always the latest tabs.
+        let time = at.unwrap_or_else(now).max(times.first().map_or(0, |t| t + 1));
+        save_json(&dir.join(format!("{time}.json")), session);
+        self.prune_snapshots();
+    }
+
+    /// Thins out old copies: all from the last 3 hours, the last one of each hour for 3 days,
+    /// the last one of each day for 60 days.
+    fn prune_snapshots(&self) {
+        let now = now();
+        let mut kept_slots = std::collections::HashSet::new();
+        for time in self.snapshot_times() {
+            let age = now.saturating_sub(time);
+            let slot = if age <= SNAPSHOT_ALL_SECS {
+                continue;
+            } else if age <= SNAPSHOT_HOURLY_SECS {
+                (1, time / 3600)
+            } else if age <= SNAPSHOT_DAILY_SECS {
+                (2, time / 86400)
+            } else {
+                self.delete_snapshot(time);
+                continue;
+            };
+            // Times come newest first, so the first one in each slot is the one kept.
+            if !kept_slots.insert(slot) {
+                self.delete_snapshot(time);
+            }
+        }
     }
 
     pub fn load_downloads(&self) -> Vec<Download> {

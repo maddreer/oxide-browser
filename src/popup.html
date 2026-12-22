@@ -97,6 +97,26 @@
   .pv img.shot { width: 100%; border-radius: 6px; display: block; background: #15161a; animation: pvfade .25s ease; }
   .pv .tag { font-size: 11px; color: #a9abb5; margin-top: 6px; }
   @keyframes pvfade { from { opacity: 0; } to { opacity: 1; } }
+  .cdot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; vertical-align: middle; }
+  .crule { display: flex; align-items: center; gap: 8px; padding: 4px 10px 6px; }
+  .crule span { flex: 1; color: #c9cbd3; }
+  .crule select { background: #121317; color: #e7e8ec; border: 1px solid #3a3d48; border-radius: 7px; padding: 3px 6px; font: inherit; max-width: 150px; }
+  .incontainer { display: flex; align-items: center; gap: 8px; padding: 2px 10px 4px; color: #c9cbd3; }
+  /* Command bar */
+  #cq { width: 100%; box-sizing: border-box; background: #121317; color: #e7e8ec; border: 1px solid #3a3d48; border-radius: 9px;
+    padding: 10px 12px; font: 15px "Segoe UI", system-ui, sans-serif; outline: none; }
+  #cq:focus { border-color: #5b8cff; }
+  .cl { max-height: 440px; overflow-y: auto; margin-top: 6px; }
+  .cl::-webkit-scrollbar { width: 8px; } .cl::-webkit-scrollbar-thumb { background: #3a3d48; border-radius: 4px; }
+  .cr { display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 10px; border-radius: 8px; cursor: default; }
+  .cr:hover, .cr.sel { background: #2f3340; }
+  .cr .ic { width: 18px; text-align: center; flex: none; color: #a9abb5; }
+  .cr img.ic { width: 16px; height: 16px; }
+  .cr .l { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cr .l small { color: #8f92a0; margin-left: 8px; font-size: 11.5px; }
+  .cr .k { color: #7d8090; font-size: 11px; flex: none; }
+  .cr .kind { color: #7d8090; font-size: 10.5px; flex: none; text-transform: uppercase; letter-spacing: .04em; }
+  .chint { color: #7d8090; font-size: 11px; padding: 6px 10px 2px; display: flex; gap: 14px; }
   @media (prefers-reduced-motion: reduce) { #root.pop, .ts.gone { animation: none !important; } }
 </style></head>
 <body><div id="root"></div>
@@ -148,6 +168,105 @@ function item(a, label, icon, extra, cls) {
   return `<div class="item ${cls || ''}" data-a="${a}" ${extra || ''}><span class="ic">${icon || ''}</span>${label}</div>`;
 }
 
+// ---- Command bar (Ctrl+K) ----
+const COMMANDS = [
+  ['newtab', 'New tab', 'open blank', 'Ctrl+T', '＋'],
+  ['newwindow', 'New window', 'open', 'Ctrl+N', '🗔'],
+  ['private', 'New private tab', 'incognito', 'Ctrl+Shift+N', '🕶'],
+  ['reopen', 'Reopen closed tab', 'undo restore last', 'Ctrl+Shift+T', '↺'],
+  ['close', 'Close tab', 'shut', 'Ctrl+W', '✕'],
+  ['duplicate', 'Duplicate tab', 'copy clone', '', '⧉'],
+  ['pin', 'Pin or unpin tab', 'pinned', '', '📌'],
+  ['mute', 'Mute or unmute tab', 'sound audio silence', '', '🔇'],
+  ['split', 'Split screen', 'side by side two', '', '◫'],
+  ['tabsearch', 'Search open tabs', 'find tab', 'Ctrl+Shift+A', '🔎'],
+  ['bookmark', 'Bookmark this page', 'star favorite save', 'Ctrl+D', '☆'],
+  ['find', 'Find on page', 'search text', 'Ctrl+F', '🔍'],
+  ['reload', 'Reload page', 'refresh', 'F5', '⟳'],
+  ['reader', 'Reader mode', 'read article clean', '', '📖'],
+  ['translate', 'Translate page', 'language', '', '🌐'],
+  ['shot_visible', 'Screenshot: visible area', 'capture picture image', '', '📷'],
+  ['shot_full', 'Screenshot: full page', 'capture picture image whole', '', '📷'],
+  ['copylink', 'Copy link to this page', 'share url address', '', '🔗'],
+  ['install_app', 'Install this site as an app', 'pwa shortcut', '', '⊞'],
+  ['zoom_in', 'Zoom in', 'bigger larger magnify', 'Ctrl +', '＋'],
+  ['zoom_out', 'Zoom out', 'smaller', 'Ctrl −', '−'],
+  ['zoom_reset', 'Reset zoom', '100% actual size', 'Ctrl 0', '⟲'],
+  ['fullscreen', 'Full screen', 'f11', 'F11', '⛶'],
+  ['devtools', 'Developer tools', 'inspect console devtools', 'F12', '⚒'],
+  ['bbar', 'Show or hide the bookmarks bar', 'toolbar', 'Ctrl+Shift+B', '▭'],
+  ['sidebar', 'Show or hide the side bar', 'drawer panel', '', '▤'],
+  ['history', 'History', 'visited pages', 'Ctrl+H', '🕘'],
+  ['sessions', 'Tab history', 'lost tabs restore session recover crash yesterday', '', '🗂'],
+  ['downloads', 'Downloads', 'files', 'Ctrl+J', '⬇'],
+  ['bookmarks', 'Bookmarks', 'favorites manager', '', '★'],
+  ['passwords', 'Passwords', 'logins accounts vault', '', '🔑'],
+  ['autofill', 'Addresses and payment cards', 'autofill credit card', '', '💳'],
+  ['extensions', 'Extensions', 'addons plugins', '', '🧩'],
+  ['containers', 'Manage containers', 'container accounts separate', '', '▣'],
+  ['permissions', 'Site permissions', 'camera microphone location notifications', '', '🛡'],
+  ['apps', 'Installed apps', 'pwa', '', '⊞'],
+  ['taskmgr', 'Task manager', 'memory ram cpu processes', 'Shift+Esc', '📊'],
+  ['import', 'Import from another browser', 'chrome edge firefox opera', '', '📥'],
+  ['settings', 'Settings', 'options preferences', '', '⚙'],
+  ['clear', 'Clear browsing data', 'delete cookies cache privacy', 'Ctrl+Shift+Del', '🧹'],
+  ['updates', 'Check for updates', 'upgrade version', '', '⤓'],
+];
+let cmdSel = 0, cmdRows = [];
+function cmdMatch(text, q) {
+  text = text.toLowerCase();
+  return q.split(/\s+/).every(w => text.includes(w));
+}
+function renderCmd(refresh) {
+  const prev = refresh && $('cq') ? $('cq').value : '';
+  root.innerHTML = `<div style="padding:4px 4px 0"><input id="cq" type="text" spellcheck="false" autocomplete="off"
+      placeholder="Type a command, or search tabs, bookmarks and history" value="${esc(prev)}"></div>
+    <div class="cl" id="cl"></div>
+    <div class="chint"><span>↑↓ to move</span><span>Enter to run</span><span>Esc to close</span></div>`;
+  const draw = () => {
+    const q = $('cq').value.trim().toLowerCase();
+    const ctrs = (data.containers || []).map(c => ['ctr:' + c.id, `New ${c.name} tab`, 'container ' + c.name, '', `<span class="cdot" style="background:var(--g-${esc(c.color)})"></span>`]);
+    const cmds = COMMANDS.slice(0, 3).concat(ctrs, COMMANDS.slice(3));
+    const rows = [];
+    const add = (r) => rows.push(r);
+    const found = q ? cmds.filter(c => cmdMatch(c[1] + ' ' + c[2], q)) : cmds.slice(0, 9);
+    found.slice(0, q ? 8 : 9).forEach(c => add({ kind: '', run: () => pm('cmd', { c: c[0] }), html:
+      `<span class="ic">${c[4]}</span><span class="l">${esc(c[1])}</span>${c[3] ? `<span class="k">${esc(c[3])}</span>` : ''}` }));
+    if (q) {
+      const seen = new Set();
+      const page = (kind, list, max, run) => list.filter(t => cmdMatch((t.title || '') + ' ' + t.url, q) && !seen.has(t.url)).slice(0, max).forEach(t => {
+        seen.add(t.url);
+        add({ kind, run: () => run(t), html: `<img class="ic" src="${esc(t.fav || '')}" onerror="this.style.visibility='hidden'">
+          <span class="l">${esc(t.title || t.url)}<small>${esc(t.url)}</small></span>` });
+      });
+      page('Tab', data.tabs || [], 6, t => pm('ts_switch', { id: t.id }));
+      page('Bookmark', data.bookmarks || [], 5, t => pm('cmd_open', { url: t.url }));
+      page('History', data.history || [], 5, t => pm('cmd_open', { url: t.url }));
+      const looksUrl = /^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(q) || /^https?:\/\//.test(q);
+      add({ kind: '', run: () => pm('cmd_open', { url: $('cq').value.trim() }), html:
+        `<span class="ic">${looksUrl ? '↗' : '🔎'}</span><span class="l">${looksUrl ? 'Go to' : 'Search the web for'} <b>${esc($('cq').value.trim())}</b></span>` });
+    }
+    cmdRows = rows;
+    cmdSel = Math.min(cmdSel, Math.max(0, rows.length - 1));
+    $('cl').innerHTML = rows.length ? rows.map((r, i) => `<div class="cr ${i === cmdSel ? 'sel' : ''}" data-i="${i}">${r.html}${r.kind ? `<span class="kind">${r.kind}</span>` : ''}</div>`).join('')
+      : '<div class="empty">Nothing matches.</div>';
+    fit();
+  };
+  $('cq').oninput = () => { cmdSel = 0; draw(); };
+  $('cq').onkeydown = e => {
+    const n = cmdRows.length;
+    if (e.key === 'ArrowDown') { e.preventDefault(); cmdSel = n ? (cmdSel + 1) % n : 0; }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); cmdSel = n ? (cmdSel - 1 + n) % n : 0; }
+    else if (e.key === 'Enter') { e.preventDefault(); const r = cmdRows[cmdSel]; if (r) r.run(); return; }
+    else return;
+    root.querySelectorAll('.cr').forEach((el, i) => el.classList.toggle('sel', i === cmdSel));
+    const el = root.querySelector('.cr.sel'); if (el) el.scrollIntoView({ block: 'nearest' });
+  };
+  root.onclick = e => { const el = e.target.closest('.cr'); if (el) { const r = cmdRows[Number(el.dataset.i)]; if (r) r.run(); } };
+  draw();
+  setTimeout(() => { $('cq').focus(); if (!refresh) cmdSel = 0; }, 30);
+}
+
 function render(refresh) {
   if (kind === 'tabmenu') {
     const d = data;
@@ -163,14 +282,33 @@ function render(refresh) {
     h += d.pinned ? item('tab_unpin', 'Unpin tab', '📌') : item('tab_pin', 'Pin tab', '📌');
     if (d.audio || d.muted) h += item('tab_mute', d.muted ? 'Unmute tab' : 'Mute tab', d.muted ? '🔈' : '🔇');
     h += d.inSplit ? item('split_end', 'Exit split screen', '◫') : item('tab_split', 'Open in split screen', '◫');
+    const ctrs = (d.containers || []).filter(c => c.id !== d.container);
+    if (!d.private && (ctrs.length || d.container)) {
+      h += '<div class="sep"></div><div class="head">Open in container</div>';
+      h += ctrs.map(c => `<div class="item" data-a="tab_container" data-c="${esc(c.id)}"><span class="ic"><span class="cdot" style="background:var(--g-${esc(c.color)})"></span></span>${esc(c.name)}</div>`).join('');
+      if (d.container) h += `<div class="item" data-a="tab_container" data-c=""><span class="ic">○</span>No container</div>`;
+    }
     h += '<div class="sep"></div>' + item('tab_reload', 'Reload', ICON.reload, '', '') + item('tab_dup', 'Duplicate', ICON.dup);
     h += '<div class="sep"></div>' + item('tab_close', 'Close tab', ICON.close, '', 'danger');
     if (d.count > 1) h += item('tab_close_others', 'Close other tabs', ICON.closeall, '', 'danger');
     root.innerHTML = h;
     root.onclick = e => {
       const it = e.target.closest('.item'); if (!it) return;
-      pm(it.dataset.a, { id: d.id, group: it.dataset.group ? Number(it.dataset.group) : undefined });
+      pm(it.dataset.a, { id: d.id, group: it.dataset.group ? Number(it.dataset.group) : undefined, container: it.dataset.c });
     };
+  } else if (kind === 'newmenu') {
+    let h = item('newtab', 'New tab', ICON.plus, '', '').replace('</div>', '<span class="k">Ctrl+T</span></div>');
+    h += item('private', 'New private tab', '🕶').replace('</div>', '<span class="k">Ctrl+Shift+N</span></div>');
+    const ctrs = data.containers || [];
+    if (ctrs.length) {
+      h += '<div class="sep"></div><div class="head">New container tab</div>';
+      h += ctrs.map(c => `<div class="item" data-a="new_in_container" data-c="${esc(c.id)}"><span class="ic"><span class="cdot" style="background:var(--g-${esc(c.color)})"></span></span>${esc(c.name)}</div>`).join('');
+    }
+    h += '<div class="sep"></div>' + item('containers_manage', 'Manage containers', '⚙');
+    root.innerHTML = h;
+    root.onclick = e => { const it = e.target.closest('.item'); if (it) pm(it.dataset.a, { container: it.dataset.c }); };
+  } else if (kind === 'cmd') {
+    renderCmd(refresh);
   } else if (kind === 'groupmenu') {
     const g = data.group; if (!g) { close(); return; }
     root.innerHTML = `<div style="padding:6px 4px 0"><input type="text" id="gname" maxlength="40" placeholder="Name this group" value="${esc(g.name)}"></div>
@@ -246,7 +384,12 @@ function render(refresh) {
       : "Don't enter passwords or card details here: they could be seen on the way.";
     let h = `<div class="si-head"><div class="big ${state}"><svg viewBox="0 0 24 24">${icon}</svg></div>
       <div><b>${esc(d.host || 'Oxide')}</b><span>${what}</span></div></div>${sub ? `<div class="muted">${sub}</div>` : ''}`;
+    if (d.containerName) h += `<div class="incontainer"><span class="cdot" style="background:var(--g-${esc(d.containerColor)})"></span>In the ${esc(d.containerName)} container</div>`;
     if (!d.internal && !d.file) {
+      if (!d.inApp && !d.private && (d.containers || []).length) {
+        h += `<div class="sep"></div><div class="crule"><span>Always open this site in</span><select id="crule">
+          <option value="">No container</option>${d.containers.map(c => `<option value="${esc(c.id)}"${c.id === d.rule ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>`;
+      }
       h += '<div class="sep"></div><div class="head">Permissions</div><div id="perms"><div class="muted">Checking…</div></div>';
       h += '<div class="sep"></div>';
       if (d.inApp) h += item('app_open_browser', 'Open in Oxide Browser', '↗');
@@ -263,7 +406,8 @@ function render(refresh) {
     };
     root.onchange = e => {
       const sel = e.target.closest('select'); if (!sel) return;
-      pm('perm_set', { kind: Number(sel.dataset.k), state: Number(sel.value) });
+      if (sel.id === 'crule') pm('container_rule', { container: sel.value });
+      else pm('perm_set', { kind: Number(sel.dataset.k), state: Number(sel.value) });
     };
   } else if (kind === 'zoom') {
     const z = Math.round((data.zoom || 1) * 100);

@@ -111,6 +111,7 @@ pub fn render(path: &str, ctx: &PageContext) -> (u16, String) {
         "permissions" => (200, permissions()),
         "apps" => (200, apps_page(ctx)),
         "taskmgr" => (200, taskmgr()),
+        "sessions" => (200, sessions_page(ctx)),
         _ => (404, page("Not found", "<h1>Page not found</h1><p><a href=\"/newtab\">Back to the new tab page</a></p>", "")),
     }
 }
@@ -387,6 +388,7 @@ fn history(ctx: &PageContext) -> String {
         .map(|h| json!({"url": h.url, "title": h.title, "time": h.time}))
         .collect();
     let body = r#"<main><h1>History</h1>
+<p class="muted" style="margin-top:-10px">Lost tabs after a crash or update? <a href="/sessions">Open Tab history</a> to get back what you had open.</p>
 <div style="display:flex; gap:10px; margin-bottom:14px">
   <input id="q" type="search" placeholder="Search history">
   <button class="danger" id="clear">Clear all history</button>
@@ -610,6 +612,7 @@ fn settings(ctx: &PageContext) -> String {
      until I click on the page</label></p>
   <p class="muted">Takes effect after restarting Oxide.</p>
 </div>
+{containers}
 <h2>Apps</h2>
 <div class="card">
   <p>Sites you've installed as apps open in their own window, with their own taskbar button and Start menu shortcut.
@@ -649,6 +652,7 @@ fn settings(ctx: &PageContext) -> String {
         mem_bal = if s.memory_saver != "off" && s.memory_saver != "maximum" { "checked" } else { "" },
         mem_max = if s.memory_saver == "maximum" { "checked" } else { "" },
         network = network_section(ctx),
+        containers = containers_section(ctx),
         ram_options = [0u32, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384]
             .iter()
             .map(|&mb| {
@@ -1568,3 +1572,182 @@ document.getElementById('list').addEventListener('click', e => {
   else if (r.classList.contains('done')) send('dl_open', { path: r.dataset.path });
 });
 </script></body></html>"##;
+
+/// Settings → Containers: the containers and the sites that always open in one.
+fn containers_section(ctx: &PageContext) -> String {
+    let s = &ctx.store.settings;
+    let list: Vec<_> = s.containers.iter().map(|c| json!({"id": c.id, "name": c.name, "color": c.color})).collect();
+    let mut rules: Vec<_> = s.container_rules.iter().map(|(h, c)| json!({"host": h, "container": c})).collect();
+    rules.sort_by(|a, b| a["host"].as_str().cmp(&b["host"].as_str()));
+    format!(
+        r#"<h2 id="containers">Containers</h2>
+<div class="card">
+  <p>Tabs in a container keep their own sign-ins, cookies and site data, apart from your other tabs. Use one to be signed in
+     to two accounts on the same site side by side, or to keep shopping and banking sites away from everything else.
+     Right-click the <b>+</b> button for a new container tab, or right-click a tab to move it into one.</p>
+  <div id="ctrs"></div>
+  <p style="margin-top:10px"><button id="ctr-add">Add container</button></p>
+  <h3 style="font-size:14px;margin:18px 0 6px">Sites that always open in a container</h3>
+  <p class="muted" style="margin-top:0">Set these from the padlock in the address bar: <b>Always open this site in</b>.</p>
+  <div id="ctr-rules"></div>
+</div>
+<style>
+  .ctr-row {{ display:flex; align-items:center; gap:10px; padding:6px 0; }}
+  .ctr-row input[type=text] {{ flex:1; max-width:260px; }}
+  .ctr-dot {{ width:14px; height:14px; border-radius:50%; flex:none; }}
+  .ctr-colors {{ display:flex; gap:4px; }}
+  .ctr-colors span {{ width:16px; height:16px; border-radius:50%; cursor:pointer; border:2px solid transparent; }}
+  .ctr-colors span.on {{ border-color:#fff; }}
+</style>
+<script>
+// Runs once the page's helpers (act, esc) further down have loaded.
+window.addEventListener('DOMContentLoaded', function () {{
+  const COLORS = {{grey:'#9aa0a6', blue:'#8ab4f8', red:'#f28b82', yellow:'#fdd663', green:'#81c995', pink:'#ff8bcb', purple:'#c58af9', cyan:'#78d9ec', orange:'#fcad70'}};
+  let list = {list};
+  const rules = {rules};
+  const box = document.getElementById('ctrs'), rbox = document.getElementById('ctr-rules');
+  const save = () => act('containers_save', {{ list }});
+  function draw() {{
+    box.innerHTML = list.length ? list.map((c, i) => `<div class="ctr-row" data-i="${{i}}">
+      <span class="ctr-dot" style="background:${{COLORS[c.color] || '#9aa0a6'}}"></span>
+      <input type="text" maxlength="40" value="${{esc(c.name)}}">
+      <span class="ctr-colors">${{Object.keys(COLORS).map(k => `<span data-c="${{k}}" title="${{k}}" class="${{k === c.color ? 'on' : ''}}" style="background:${{COLORS[k]}}"></span>`).join('')}}</span>
+      <button class="danger" data-del>Delete</button></div>`).join('') : '<p class="muted">No containers.</p>';
+    const name = id => (list.find(c => c.id === id) || {{}}).name || '(deleted container)';
+    rbox.innerHTML = rules.length ? rules.map(r => `<div class="row"><div class="grow"><div class="title">${{esc(r.host)}}</div>
+      <div class="sub">Opens in ${{esc(name(r.container))}}</div></div><button class="x" title="Remove" data-host="${{esc(r.host)}}">✕</button></div>`).join('')
+      : '<p class="muted">None yet.</p>';
+  }}
+  box.addEventListener('change', e => {{
+    const row = e.target.closest('.ctr-row'); if (!row || e.target.tagName !== 'INPUT') return;
+    const v = e.target.value.trim(); if (!v) {{ draw(); return; }}
+    list[Number(row.dataset.i)].name = v; save();
+  }});
+  box.addEventListener('click', e => {{
+    const row = e.target.closest('.ctr-row'); if (!row) return;
+    const c = list[Number(row.dataset.i)];
+    if (e.target.dataset.c) {{ c.color = e.target.dataset.c; draw(); save(); }}
+    else if (e.target.hasAttribute('data-del')) {{
+      if (!confirm(`Delete the ${{c.name}} container? Its tabs stay open but leave the container.`)) return;
+      list.splice(Number(row.dataset.i), 1); draw(); save();
+    }}
+  }});
+  document.getElementById('ctr-add').onclick = () => {{
+    const used = list.map(c => c.color);
+    const color = Object.keys(COLORS).slice(1).find(k => !used.includes(k)) || 'grey';
+    list.push({{ id: 'c' + Date.now().toString(36), name: 'Container ' + (list.length + 1), color }});
+    draw(); save();
+    const inputs = box.querySelectorAll('input'); const last = inputs[inputs.length - 1]; if (last) {{ last.focus(); last.select(); }}
+  }};
+  rbox.addEventListener('click', e => {{ const h = e.target.dataset.host; if (h) act('container_rule_remove', {{ host: h }}); }});
+  draw();
+  if (location.hash === '#containers') setTimeout(() => document.getElementById('containers').scrollIntoView(), 50);
+}});
+</script>"#,
+        list = script_json(&json!(list)),
+        rules = script_json(&json!(rules)),
+    )
+}
+
+/// Tab history: copies of the open tabs saved every few minutes, to get back tabs lost to a crash,
+/// an update or closing the wrong window.
+fn sessions_page(ctx: &PageContext) -> String {
+    let containers: std::collections::HashMap<&str, (&str, &str)> =
+        ctx.store.settings.containers.iter().map(|c| (c.id.as_str(), (c.name.as_str(), c.color.as_str()))).collect();
+    let snaps: Vec<_> = ctx
+        .store
+        .snapshot_times()
+        .into_iter()
+        .take(400)
+        .map(|time| {
+            let snap = ctx.store.load_snapshot(time);
+            let tabs: Vec<_> = snap
+                .tabs
+                .iter()
+                .enumerate()
+                .map(|(i, url)| {
+                    let c = snap.containers.get(i).cloned().flatten();
+                    let info = c.as_deref().and_then(|c| containers.get(c));
+                    json!({"url": url, "title": snap.titles.get(i).cloned().unwrap_or_default(), "container": c,
+                           "cname": info.map(|i| i.0), "ccolor": info.map(|i| i.1)})
+                })
+                .collect();
+            json!({"time": time, "tabs": tabs})
+        })
+        .collect();
+    let body = r#"<main><h1>Tab history</h1>
+<p class="muted" style="margin-top:-10px">Oxide keeps a copy of your open tabs every few minutes and whenever you close a window,
+  so tabs lost to a crash, an update or closing the wrong window can come back. Copies are kept for 60 days
+  (all from the last few hours, then one an hour, then one a day). Private tabs are never kept.</p>
+<div style="display:flex; gap:10px; margin-bottom:14px"><input id="q" type="search" placeholder="Search every saved session"></div>
+<div id="list"></div></main>
+<style>
+  .snap { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 10px; }
+  .snap-h { display:flex; align-items:center; gap:12px; padding:10px 14px; cursor:pointer; }
+  .snap-h .when { font-weight:600; min-width: 90px; }
+  .snap-h .favs { display:flex; gap:4px; flex:1; min-width:0; overflow:hidden; }
+  .snap-h .favs img { width:16px; height:16px; }
+  .snap-b { display:none; padding: 0 14px 10px; }
+  .snap.open .snap-b { display:block; }
+  .snap .chev { color: var(--dim); transition: transform .15s; }
+  .snap.open .chev { transform: rotate(90deg); }
+  .cdot { width:9px; height:9px; border-radius:50%; display:inline-block; margin-right:6px; vertical-align:middle; }
+</style>"#;
+    let script = format!(
+        r#"const snaps = {};
+const COLORS = {{grey:'#9aa0a6', blue:'#8ab4f8', red:'#f28b82', yellow:'#fdd663', green:'#81c995', pink:'#ff8bcb', purple:'#c58af9', cyan:'#78d9ec', orange:'#fcad70'}};
+const list = document.getElementById('list');
+const day = t => new Date(t * 1000).toLocaleDateString(undefined, {{weekday:'long', month:'long', day:'numeric', year:'numeric'}});
+const clock = t => new Date(t * 1000).toLocaleTimeString(undefined, {{hour:'numeric', minute:'2-digit'}});
+const OXIDE = /^(https?:\/\/oxide\.localhost|oxide:\/\/localhost)\/([\w-]*)/;
+const label = t => {{
+  if (t.title) return t.title;
+  const m = OXIDE.exec(t.url);
+  if (m) return m[2] === '' || m[2] === 'newtab' ? 'New Tab' : m[2][0].toUpperCase() + m[2].slice(1);
+  return t.url;
+}};
+const tabRow = (t, extra) => `<div class="row">
+  <img src="${{esc(fav(t.url))}}" onerror="this.style.visibility='hidden'">
+  <div class="grow"><div class="title">${{t.cname ? `<span class="cdot" title="${{esc(t.cname)}} container" style="background:${{COLORS[t.ccolor] || '#9aa0a6'}}"></span>` : ''}}${{esc(label(t))}}</div>
+  <div class="sub">${{esc(t.url)}}${{extra || ''}}</div></div>
+  <button data-open="${{esc(t.url)}}" data-c="${{esc(t.container || '')}}">Open</button></div>`;
+function draw() {{
+  const q = document.getElementById('q').value.trim().toLowerCase();
+  if (!snaps.length) {{ list.innerHTML = '<p class="muted">Nothing saved yet. Oxide saves your tabs every few minutes while it runs.</p>'; return; }}
+  if (q) {{
+    // Every tab that matches, once, with the last time it was open.
+    const seen = new Map();
+    for (const s of snaps) for (const t of s.tabs) {{
+      if (seen.has(t.url)) continue;
+      if ((t.title || '').toLowerCase().includes(q) || t.url.toLowerCase().includes(q)) seen.set(t.url, Object.assign({{when: s.time}}, t));
+    }}
+    const found = [...seen.values()].slice(0, 300);
+    list.innerHTML = found.length ? `<div class="card">${{found.map(t => tabRow(t, ` · last open ${{esc(day(t.when))}}, ${{esc(clock(t.when))}}`)).join('')}}</div>`
+      : '<p class="muted">No saved tab matches.</p>';
+    return;
+  }}
+  let lastDay = '', h = '';
+  snaps.forEach((s, i) => {{
+    const d = day(s.time);
+    if (d !== lastDay) {{ h += `<h2>${{esc(d)}}</h2>`; lastDay = d; }}
+    const favs = s.tabs.slice(0, 24).map(t => `<img src="${{esc(fav(t.url))}}" onerror="this.style.display='none'" title="${{esc(t.title || t.url)}}">`).join('');
+    h += `<div class="snap" data-i="${{i}}"><div class="snap-h"><span class="chev">▸</span><span class="when">${{esc(clock(s.time))}}</span>
+      <span class="muted" style="min-width:70px">${{s.tabs.length}} tab${{s.tabs.length === 1 ? '' : 's'}}</span><span class="favs">${{favs}}</span>
+      <button data-restore="${{s.time}}">Open all</button><button class="x" title="Forget this copy" data-del="${{s.time}}">✕</button></div>
+      <div class="snap-b">${{s.tabs.map(t => tabRow(t)).join('')}}</div></div>`;
+  }});
+  list.innerHTML = h;
+}}
+document.getElementById('q').addEventListener('input', draw);
+list.addEventListener('click', e => {{
+  const b = e.target.closest('button');
+  if (b && b.dataset.open) {{ act('session_open', {{url: b.dataset.open, container: b.dataset.c}}); return; }}
+  if (b && b.dataset.restore) {{ act('session_restore', {{time: Number(b.dataset.restore)}}); return; }}
+  if (b && b.dataset.del) {{ act('session_delete', {{time: Number(b.dataset.del)}}); return; }}
+  const head = e.target.closest('.snap-h'); if (head) head.parentElement.classList.toggle('open');
+}});
+draw();"#,
+        script_json(&json!(snaps))
+    );
+    page("Tab history", body, &script)
+}

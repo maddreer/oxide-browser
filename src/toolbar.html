@@ -180,6 +180,9 @@
     transition: left .2s, right .2s; }
   .tab.grouped.active::before { left: 0; right: 0; }
   .tab.gcollapsed { display: none; }
+  /* Container tabs: a colored line along the top and a faint tint. */
+  .tab.ctr { box-shadow: inset 0 2px 0 var(--cc) !important;
+    background-image: linear-gradient(to bottom, color-mix(in srgb, var(--cc) 14%, transparent), transparent 70%); }
   .tab.folding { transition: max-width .2s cubic-bezier(.4,0,.2,1), opacity .15s, padding .2s !important; max-width: 0 !important; min-width: 0 !important;
     padding-left: 0 !important; padding-right: 0 !important; opacity: 0; }
   #tabsearch { width: 28px; height: 26px; align-self: center; border: none; border-radius: 7px; background: none; color: #a9abb5; margin-right: 4px;
@@ -406,10 +409,13 @@ function renderTabs() {
     lastGroup = g ? t.group : null;
     const el = document.createElement('div');
     el.className = 'tab' + (t.active ? ' active' : '') + (t.private ? ' private' : '') + (t.sleeping ? ' sleeping' : '') + (t.held ? ' held' : '')
-      + (g ? ' grouped' : '') + (g && g.collapsed ? ' gcollapsed' : '') + (t.pinned ? ' pinned' : '') + (t.split ? ' split' : '');
+      + (g ? ' grouped' : '') + (g && g.collapsed ? ' gcollapsed' : '') + (t.pinned ? ' pinned' : '') + (t.split ? ' split' : '')
+      + (t.container ? ' ctr' : '');
     if (g) el.style.setProperty('--gc', `var(--g-${g.color})`);
+    if (t.container) el.style.setProperty('--cc', `var(--g-${t.container.color})`);
     el.dataset.id = t.id;
-    el.title = t.sleeping ? (t.title || t.url) + '\nSleeping to save memory. Click to wake it.' : (t.title || t.url);
+    el.title = (t.sleeping ? (t.title || t.url) + '\nSleeping to save memory. Click to wake it.' : (t.title || t.url))
+      + (t.container ? `\nContainer: ${t.container.name}` : '');
     const icon = t.loading
       ? '<span class="spin"></span>'
       : (t.fav ? `<img src="${esc(t.fav)}" onerror="this.style.visibility='hidden'">` : '<img style="visibility:hidden">');
@@ -668,6 +674,8 @@ window.addEventListener('mouseup', () => {
   }
   endTabDrag(moving);
 });
+// Right-click the + button: new private tab or a new tab in a container.
+$('newtab').addEventListener('contextmenu', e => { e.preventDefault(); e.stopPropagation(); popupAt('newmenu', $('newtab'), 240); });
 $('newtab').onclick = () => {
   const b = $('newtab');
   b.classList.remove('spin-once'); void b.offsetWidth; b.classList.add('spin-once');
@@ -755,6 +763,11 @@ window.rbEditGroup = gid => {
   }, 60);
 };
 window.rbOpenTabSearch = () => popupAt('tabsearch', $('tabsearch'), 380, {}, true);
+// The command bar (Ctrl+K): centered under the address bar.
+window.rbOpenCmd = () => {
+  const r = $('addr').getBoundingClientRect(), w = Math.min(600, innerWidth - 40);
+  send('popup', { kind: 'cmd', x: Math.max(20, r.left + r.width / 2 - w / 2), y: r.bottom + 6, w });
+};
 // Hovering a tab for a moment shows a preview of its page.
 let previewTimer = null, previewFor = null, previewShown = false;
 function hidePreview() {
@@ -890,6 +903,7 @@ function shortcut(e) {
   if (cs && k === 'b') return 'bbar';
   if (cs && k === 'delete') return 'clear';
   if (cs && k === 'a') return 'tabsearch';
+  if (c && !e.shiftKey && k === 'k') return 'cmdbar';
   if (c && !e.shiftKey && k === 't') return 'newtab';
   if (c && !e.shiftKey && k === 'n') return 'newwindow';
   if (c && (k === 'w' || k === 'f4')) return 'close';

@@ -241,6 +241,8 @@ struct Tab {
     zoom: f64,
     /// A small picture of the page for the tab hover preview (data: URL).
     thumb: Option<String>,
+    /// The container it's in (its own cookies and sign-ins), if any.
+    container: Option<String>,
 }
 
 /// A colored, named group of tabs that can be folded up.
@@ -479,6 +481,12 @@ fn data_dir() -> PathBuf {
         }
     }
     dir
+}
+
+/// The WebView2 profile a container's tabs use.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn container_profile(id: &str) -> String {
+    format!("Container-{id}")
 }
 
 fn favicon_for(url: &str) -> Option<String> {
@@ -1608,6 +1616,8 @@ impl App {
 
     /// Closes a window and its tabs. Closing the last window quits Oxide.
     fn close_window(&mut self, wid: tao::window::WindowId) {
+        // Keep a copy of everything open first, so a closed window's tabs can be found in Tab history.
+        self.snapshot_session();
         if self.others.is_empty() {
             self.quit = true;
             return;
@@ -1643,10 +1653,43 @@ impl App {
     }
 
     fn open_tab(&mut self, url: &str, private: bool) {
+        self.open_tab_in(url, private, None);
+    }
+
+    /// The container a site always opens in (Settings → Containers, or the site info menu).
+    fn container_rule_for(&self, url: &str) -> Option<String> {
+        let host = storage::host_of(url);
+        if host.is_empty() {
+            return None;
+        }
+        let store = self.shared.store.lock().unwrap();
+        let rules = &store.settings.container_rules;
+        // The site or any site it's part of (a rule for google.com covers mail.google.com).
+        let mut h = host.as_str();
+        loop {
+            if let Some(id) = rules.get(h) {
+                return store.settings.containers.iter().any(|c| &c.id == id).then(|| id.clone());
+            }
+            match h.split_once('.') {
+                Some((_, rest)) if rest.contains('.') => h = rest,
+                _ => return None,
+            }
+        }
+    }
+
+    /// Opens a tab, in a container if one is given (or if the site always opens in one).
+    fn open_tab_in(&mut self, url: &str, private: bool, container: Option<String>) {
+        let container = if private {
+            None
+        } else {
+            container
+                .filter(|c| self.shared.store.lock().unwrap().settings.containers.iter().any(|x| &x.id == c))
+                .or_else(|| self.container_rule_for(url))
+        };
         let id = self.next_id;
         self.next_id += 1;
         let blocked = Rc::new(Cell::new(0u32));
-        let Some(webview) = self.build_tab_webview(id, url, private, blocked.clone()) else { return };
+        let Some(webview) = self.build_tab_webview(id, url, private, container.as_deref(), blocked.clone()) else { return };
         self.tabs.push(Tab {
             id,
             webview,
@@ -1669,12 +1712,13 @@ impl App {
             muted: false,
             zoom: 1.0,
             thumb: None,
+            container,
         });
         self.activate(self.tabs.len() - 1);
     }
 
     /// Creates the web view for a tab (a new tab, or an unloaded tab being loaded again).
-    fn build_tab_webview(&mut self, id: u32, url: &str, private: bool, blocked: Rc<Cell<u32>>) -> Option<WebView> {
+    fn build_tab_webview(&mut self, id: u32, url: &str, private: bool, container: Option<&str>, blocked: Rc<Cell<u32>>) -> Option<WebView> {
         let rect = self.content_rect();
         let pending_main_url = Rc::new(RefCell::new(String::new()));
 
@@ -1741,6 +1785,14 @@ impl App {
             let builder = builder
                 .with_browser_extensions_enabled(true)
                 .with_additional_browser_args(self.shared.started_args.clone());
+            // A container tab gets its own WebView2 profile: its own cookies, storage and sign-ins.
+            #[cfg(windows)]
+            let builder = match container {
+                Some(c) => builder.with_profile_name(container_profile(c)),
+                None => builder,
+            };
+            #[cfg(not(windows))]
+            let _ = container;
             // On Windows downloads are tracked with live progress after the view is made (win::watch_downloads).
             #[cfg(not(windows))]
             let builder = {
@@ -1773,6 +1825,21 @@ impl App {
                 return None;
             }
         };
+
+        // Extensions are installed per profile: give a container's profile the same extensions.
+        #[cfg(windows)]
+        if let Some(c) = container {
+            let folders: Vec<PathBuf> = self
+                .shared
+                .extensions
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.enabled && e.status == "Loaded")
+                .map(|e| self.shared.ext_dir.join(&e.folder))
+                .collect();
+            win::mirror_extensions(&webview, &container_profile(c), folders);
+        }
 
         #[cfg(windows)]
         {
@@ -1849,11 +1916,11 @@ impl App {
         }
         if self.tabs[index].discarded {
             // Unloaded by the RAM limiter: build its page again.
-            let (id, url, private, blocked) = {
+            let (id, url, private, container, blocked) = {
                 let t = &self.tabs[index];
-                (t.id, t.url.clone(), t.private, t.blocked.clone())
+                (t.id, t.url.clone(), t.private, t.container.clone(), t.blocked.clone())
             };
-            if let Some(webview) = self.build_tab_webview(id, &url, private, blocked) {
+            if let Some(webview) = self.build_tab_webview(id, &url, private, container.as_deref(), blocked) {
                 let t = &mut self.tabs[index];
                 t.webview = webview; // the empty stand-in closes here
                 t.discarded = false;
@@ -1972,9 +2039,10 @@ impl App {
         if hard {
             if let Some(&i) = candidates.first() {
                 let (id, private, blocked) = (self.tabs[i].id, self.tabs[i].private, self.tabs[i].blocked.clone());
+                let container = self.tabs[i].container.clone();
                 // Swap the page for an empty stand-in; the page's process closes. It reloads when clicked.
                 self.tabs[i].discarded = true;
-                if let Some(blank) = self.build_tab_webview(id, "about:blank", private, blocked) {
+                if let Some(blank) = self.build_tab_webview(id, "about:blank", private, container.as_deref(), blocked) {
                     let _ = blank.set_visible(false);
                     self.tabs[i].webview = blank;
                 } else {
@@ -2023,13 +2091,26 @@ impl App {
 
     /// Remembers the open tabs (not private ones) so they come back next time.
     fn save_session(&self) {
+        if let Some(session) = self.build_session() {
+            self.shared.store.lock().unwrap().save_session(&session);
+        }
+    }
+
+    /// Saves a copy of the open tabs in Tab history (skipped if nothing changed since the last copy).
+    fn snapshot_session(&self) {
+        if let Some(session) = self.build_session() {
+            self.shared.store.lock().unwrap().snapshot_session(&session);
+        }
+    }
+
+    fn build_session(&self) -> Option<storage::Session> {
         // All normal windows' tabs (not site app windows); they come back together in one window. The focused
         // window's active tab stays active. With only site app windows open, the saved session is kept as it is.
         if self.app_mode.is_some() && self.others.iter().all(|w| w.app_mode.is_some()) {
-            return;
+            return None;
         }
         if self.restore_pending {
-            return; // started for a site app; the last session hasn't been reopened yet
+            return None; // started for a site app; the last session hasn't been reopened yet
         }
         let mut session = storage::Session::default();
         let focused_is_current = self.window.id() == self.focused;
@@ -2044,6 +2125,8 @@ impl App {
                 session.tabs.push(tab.url.clone());
                 session.tab_groups.push(tab.group);
                 session.pinned.push(tab.pinned);
+                session.titles.push(tab.title.clone());
+                session.containers.push(tab.container.clone());
             }
         };
         if self.app_mode.is_none() {
@@ -2053,7 +2136,7 @@ impl App {
             add(&w.tabs, w.active, w.window.id() == self.focused);
         }
         session.groups = self.groups.iter().filter_map(|g| serde_json::to_value(g).ok()).collect();
-        self.shared.store.lock().unwrap().save_session(&session);
+        Some(session)
     }
 
     fn close_tab(&mut self, id: u32) {
@@ -2233,6 +2316,29 @@ impl App {
     }
 
     fn navigate_active(&mut self, url: &str) {
+        // A site that always opens in a container: open it there (in place of an empty new tab).
+        if let Some(tab) = self.tabs.get(self.active) {
+            if !tab.private && self.app_mode.is_none() {
+                if let Some(c) = self.container_rule_for(url).filter(|c| tab.container.as_ref() != Some(c)) {
+                    let (old, blank) = (tab.id, tab.url == HOME || tab.url == "about:blank");
+                    let index = self.active;
+                    self.open_tab_in(url, false, Some(c));
+                    let new_id = self.tabs.last().map(|t| t.id);
+                    if let Some(new_id) = new_id {
+                        self.move_tab_to(new_id, index + 1);
+                    }
+                    if blank {
+                        self.close_tab(old);
+                    }
+                    if let Some(i) = new_id.and_then(|id| self.tab_index(id)) {
+                        self.activate(i);
+                    }
+                    self.sync_toolbar();
+                    self.save_session();
+                    return;
+                }
+            }
+        }
         match self.tabs.get(self.active) {
             Some(tab) => {
                 let _ = tab.webview.load_url(url);
@@ -2283,6 +2389,7 @@ impl App {
             (store.is_bookmarked(&active.url), shield)
         };
 
+        let containers = self.shared.store.lock().unwrap().settings.containers.clone();
         let tabs: Vec<Value> = self
             .tabs
             .iter()
@@ -2303,6 +2410,8 @@ impl App {
                     "audio": t.audio,
                     "muted": t.muted,
                     "split": self.split.map_or(false, |(a, b)| a == t.id || b == t.id),
+                    "container": t.container.as_ref().and_then(|c| containers.iter().find(|x| &x.id == c))
+                        .map(|c| json!({"name": c.name, "color": c.color})),
                 })
             })
             .collect();
@@ -2384,10 +2493,74 @@ impl App {
         self.window.set_title(&title);
     }
 
+    /// Runs a command chosen in the command bar (Ctrl+K).
+    fn run_command(&mut self, c: &str) {
+        let tab = self.active_tab().map(|t| t.id);
+        let page = |name: &str| format!("{INTERNAL_PREFIX}{name}");
+        let pm = |a: &str| json!({"t": "pm", "a": a, "id": tab});
+        match c {
+            "newtab" | "newwindow" | "private" | "reopen" | "close" | "tabsearch" | "bookmark" | "find" | "fullscreen"
+            | "devtools" | "bbar" | "history" | "downloads" | "taskmgr" | "clear" => self.shortcut(c),
+            c if c.starts_with("ctr:") => {
+                let id = c[4..].to_string();
+                if self.app_mode.is_some() {
+                    self.open_in_normal_window(HOME);
+                } else {
+                    self.open_tab_in(HOME, false, Some(id));
+                }
+            }
+            "duplicate" => self.handle_toolbar(pm("tab_dup")),
+            "pin" => {
+                let pinned = self.active_tab().map_or(false, |t| t.pinned);
+                self.handle_toolbar(pm(if pinned { "tab_unpin" } else { "tab_pin" }));
+            }
+            "mute" => self.handle_toolbar(pm("tab_mute")),
+            "split" => {
+                let a = if self.split.is_some() { "split_end" } else { "tab_split" };
+                self.handle_toolbar(pm(a));
+            }
+            "reload" => self.handle_toolbar(json!({"t": "reload"})),
+            "reader" => self.handle_toolbar(json!({"t": "reader"})),
+            "translate" => self.handle_toolbar(json!({"t": "translate", "lang": "en"})),
+            "shot_visible" => self.screenshot_active(false),
+            "shot_full" => self.screenshot_active(true),
+            "copylink" => {
+                if let Some(url) = self.active_tab().map(|t| t.url.clone()) {
+                    let _ = self.toolbar.evaluate_script(&format!(
+                        "(() => {{ const t = document.createElement('textarea'); t.value = {}; document.body.appendChild(t); t.select(); document.execCommand('copy'); t.remove(); }})()",
+                        json!(url)
+                    ));
+                }
+            }
+            "install_app" => self.handle_toolbar(pm("app_install")),
+            "zoom_in" | "zoom_out" | "zoom_reset" => self.handle_toolbar(pm(c)),
+            "sidebar" => self.handle_toolbar(json!({"t": "sb", "a": "toggle"})),
+            "sessions" => self.open_page(&page("sessions")),
+            "bookmarks" => self.open_page(&page("bookmarks")),
+            "passwords" => self.open_page(&page("passwords")),
+            "autofill" => self.open_page(&page("autofill")),
+            "extensions" => self.open_page(&page("extensions")),
+            "containers" => self.open_page(&page("settings#containers")),
+            "permissions" => self.open_page(&page("permissions")),
+            "apps" => self.open_page(&page("apps")),
+            "import" => self.open_page(&page("import")),
+            "settings" => self.open_page(&page("settings")),
+            "updates" => {
+                self.check_for_updates(true);
+                self.handle_toolbar(json!({"t": "sb", "a": "open"}));
+            }
+            _ => {}
+        }
+    }
+
     fn shortcut(&mut self, key: &str) {
         match key {
             "tabsearch" => {
                 let _ = self.toolbar.evaluate_script("window.rbOpenTabSearch && rbOpenTabSearch()");
+            }
+            "cmdbar" => {
+                let _ = self.toolbar.focus();
+                let _ = self.toolbar.evaluate_script("window.rbOpenCmd && rbOpenCmd()");
             }
             "newtab" if self.app_mode.is_some() => self.open_in_normal_window(HOME),
             "newtab" => self.new_tab(HOME),
@@ -2476,7 +2649,7 @@ impl App {
         }
         self.next_group = self.groups.iter().map(|g| g.id).max().unwrap_or(0) + 1;
         for (i, url) in session.tabs.iter().enumerate() {
-            self.new_tab(url);
+            self.open_tab_in(url, false, session.containers.get(i).cloned().flatten());
             let group = session.tab_groups.get(i).copied().flatten().filter(|g| self.groups.iter().any(|x| x.id == *g));
             let pinned = session.pinned.get(i).copied().unwrap_or(false);
             if let Some(tab) = self.tabs.last_mut() {
@@ -2802,17 +2975,23 @@ impl App {
             .filter(|g| self.tabs.iter().any(|t| t.group == Some(g.id)))
             .map(|g| json!({"id": g.id, "name": g.name, "color": g.color}))
             .collect();
+        let containers = self.shared.store.lock().unwrap().settings.containers.clone();
+        let container_list: Vec<Value> = containers.iter().map(|c| json!({"id": c.id, "name": c.name, "color": c.color})).collect();
         match kind {
             "tabmenu" => {
                 let tab = id.and_then(|id| self.tabs.iter().find(|t| t.id == id));
                 let in_split = self.split.map_or(false, |(a, b)| Some(a) == id || Some(b) == id);
                 json!({"id": id, "group": tab.and_then(|t| t.group), "groups": groups, "count": self.tabs.len(),
                        "pinned": tab.map_or(false, |t| t.pinned), "muted": tab.map_or(false, |t| t.muted),
-                       "audio": tab.map_or(false, |t| t.audio), "inSplit": in_split})
+                       "audio": tab.map_or(false, |t| t.audio), "inSplit": in_split,
+                       "private": tab.map_or(false, |t| t.private), "container": tab.and_then(|t| t.container.clone()),
+                       "containers": if self.app_mode.is_some() { json!([]) } else { json!(container_list) }})
             }
+            "newmenu" => json!({"containers": container_list}),
             "siteinfo" => {
                 let tab = self.active_tab();
                 let url = tab.map(|t| t.url.clone()).unwrap_or_default();
+                let current = tab.and_then(|t| t.container.as_ref()).and_then(|c| containers.iter().find(|x| &x.id == c));
                 let app_id = apps::id_for(&url);
                 json!({
                     "url": url,
@@ -2824,6 +3003,11 @@ impl App {
                     "zoom": tab.map_or(1.0, |t| t.zoom),
                     "appInstalled": app_id.map_or(false, |id| apps::find(&self.shared.data_dir, &id).is_some()),
                     "inApp": self.app_mode.is_some(),
+                    "private": tab.map_or(false, |t| t.private),
+                    "containers": container_list,
+                    "rule": self.shared.store.lock().unwrap().settings.container_rules.get(&storage::host_of(&url)).cloned(),
+                    "containerName": current.map(|c| c.name.clone()),
+                    "containerColor": current.map(|c| c.color.clone()),
                 })
             }
             "zoom" => json!({"zoom": self.active_tab().map_or(1.0, |t| t.zoom)}),
@@ -2847,7 +3031,7 @@ impl App {
                 json!({"group": g.map(|g| json!({"id": g.id, "name": g.name, "color": g.color, "collapsed": g.collapsed})),
                        "colors": GROUP_COLORS, "fresh": msg.get("fresh").and_then(Value::as_bool).unwrap_or(false)})
             }
-            "tabsearch" => {
+            "tabsearch" | "cmd" => {
                 let mut list = Vec::new();
                 let mut add = |tabs: &[Tab], active: usize, window: usize, here: bool| {
                     for (i, t) in tabs.iter().enumerate() {
@@ -2868,7 +3052,20 @@ impl App {
                 for (k, w) in self.others.iter().enumerate() {
                     add(&w.tabs, w.active, k + 2, false);
                 }
-                json!({"tabs": list, "windows": self.others.len() + 1})
+                if kind == "tabsearch" {
+                    return json!({"tabs": list, "windows": self.others.len() + 1});
+                }
+                // The command bar also searches bookmarks and recent history.
+                let store = self.shared.store.lock().unwrap();
+                let bookmarks: Vec<Value> = store.bookmarks.iter().take(2000)
+                    .map(|b| json!({"title": b.title, "url": b.url, "fav": favicon_for(&b.url)})).collect();
+                let mut seen = HashSet::new();
+                let history: Vec<Value> = store.history.iter().rev()
+                    .filter(|h| is_web_page(&h.url) && seen.insert(h.url.clone()))
+                    .take(500)
+                    .map(|h| json!({"title": h.title, "url": h.url, "fav": favicon_for(&h.url)})).collect();
+                let containers = if self.app_mode.is_some() { json!([]) } else { json!(container_list) };
+                json!({"tabs": list, "windows": self.others.len() + 1, "bookmarks": bookmarks, "history": history, "containers": containers})
             }
             "profiles" => json!({
                 "list": profiles::list(&self.shared.root_dir, &self.shared.profile),
@@ -3219,7 +3416,7 @@ impl App {
                 let gid = msg.get("group").and_then(Value::as_u64).map(|v| v as u32);
                 let a = s("a");
                 // Most choices close the menu; editing a group's name or color keeps it open.
-                let closes = !matches!(a.as_str(), "group_set" | "profile_add" | "profile_remove" | "ts_close" | "zoom_in" | "zoom_out" | "zoom_reset" | "perm_set");
+                let closes = !matches!(a.as_str(), "group_set" | "profile_add" | "profile_remove" | "ts_close" | "zoom_in" | "zoom_out" | "zoom_reset" | "perm_set" | "container_rule");
                 if closes {
                     self.hide_popup();
                 }
@@ -3243,7 +3440,8 @@ impl App {
                     "tab_dup" => {
                         if let Some(index) = id.and_then(|id| self.tab_index(id)) {
                             let (url, private, group) = (self.tabs[index].url.clone(), self.tabs[index].private, self.tabs[index].group);
-                            self.open_tab(&url, private);
+                            let container = self.tabs[index].container.clone();
+                            self.open_tab_in(&url, private, container);
                             if let Some(new_id) = self.tabs.last().map(|t| t.id) {
                                 self.move_tab_to(new_id, index + 1);
                                 if let Some(i) = self.tab_index(new_id) {
@@ -3411,6 +3609,70 @@ impl App {
                     "split_end" => {
                         self.split = None;
                         self.layout();
+                    }
+                    // Reopen a tab's page in a container (or out of one), in the tab's place.
+                    "tab_container" => {
+                        if let Some(index) = id.and_then(|id| self.tab_index(id)) {
+                            let c = s("container");
+                            let (old, url, group) = (self.tabs[index].id, self.tabs[index].url.clone(), self.tabs[index].group);
+                            let was_active = index == self.active;
+                            self.open_tab_in(&url, false, (!c.is_empty()).then_some(c));
+                            if let Some(new_id) = self.tabs.last().map(|t| t.id) {
+                                if let Some(i) = self.tab_index(new_id) {
+                                    self.tabs[i].group = group;
+                                }
+                                self.move_tab_to(new_id, index + 1);
+                                self.close_tab(old);
+                                if let Some(i) = self.tab_index(new_id) {
+                                    if was_active || self.tabs.len() == 1 {
+                                        self.activate(i);
+                                    }
+                                }
+                                self.normalize_groups();
+                            }
+                        }
+                    }
+                    "new_in_container" => self.run_command(&format!("ctr:{}", s("container"))),
+                    "newtab" => self.shortcut("newtab"),
+                    "private" => self.shortcut("private"),
+                    "containers_manage" => self.open_page(&format!("{INTERNAL_PREFIX}settings#containers")),
+                    // "Always open this site in" from the site info menu.
+                    "container_rule" => {
+                        let host = self.active_tab().map(|t| storage::host_of(&t.url)).unwrap_or_default();
+                        if !host.is_empty() {
+                            let c = s("container");
+                            {
+                                let mut st = self.shared.store.lock().unwrap();
+                                if c.is_empty() {
+                                    st.settings.container_rules.remove(&host);
+                                } else {
+                                    st.settings.container_rules.insert(host, c.clone());
+                                }
+                                st.save_settings();
+                            }
+                            // Move the page into that container now, like Firefox does.
+                            let tab = self.active_tab().map(|t| (t.id, t.container.clone(), t.private));
+                            if let Some((tid, current, false)) = tab {
+                                if !c.is_empty() && current.as_deref() != Some(c.as_str()) {
+                                    self.hide_popup();
+                                    self.handle_toolbar(json!({"t": "pm", "a": "tab_container", "id": tid, "container": c}));
+                                    return;
+                                }
+                            }
+                            self.reload_internal_pages("settings");
+                        }
+                    }
+                    "cmd" => self.run_command(&s("c")),
+                    "cmd_open" => {
+                        let search = self.shared.store.lock().unwrap().settings.search_url.clone();
+                        let url = pages::resolve_input(&s("url"), &search);
+                        if self.active_tab().map_or(false, |t| t.url == HOME) {
+                            self.navigate_active(&url);
+                        } else {
+                            let container = self.active_tab().and_then(|t| t.container.clone());
+                            let private = self.active_tab().map_or(false, |t| t.private);
+                            self.open_tab_in(&url, private, container);
+                        }
                     }
                     "zoom_in" | "zoom_out" | "zoom_reset" => {
                         if let Some(tab) = self.active_tab() {
@@ -3938,6 +4200,63 @@ impl App {
         let s = |key: &str| msg.get(key).and_then(Value::as_str).unwrap_or("").to_string();
         let store = self.shared.store.clone();
         match s("a").as_str() {
+            "containers_save" => {
+                let list: Vec<storage::Container> = msg
+                    .get("list")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|c| {
+                                let id: String = c.get("id")?.as_str()?.chars().filter(|ch| ch.is_ascii_alphanumeric()).take(24).collect();
+                                let name: String = c.get("name")?.as_str()?.trim().chars().take(40).collect();
+                                let color = c.get("color")?.as_str()?;
+                                let color = if GROUP_COLORS.contains(&color) { color } else { "grey" };
+                                (!id.is_empty() && !name.is_empty()).then(|| storage::Container { id, name, color: color.to_string() })
+                            })
+                            .take(30)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                {
+                    let mut st = self.shared.store.lock().unwrap();
+                    let ids: HashSet<String> = list.iter().map(|c| c.id.clone()).collect();
+                    st.settings.container_rules.retain(|_, c| ids.contains(c));
+                    st.settings.containers = list;
+                    st.save_settings();
+                }
+                self.for_all_windows(|app| app.sync_toolbar());
+            }
+            "container_rule_remove" => {
+                {
+                    let mut st = self.shared.store.lock().unwrap();
+                    st.settings.container_rules.remove(&s("host"));
+                    st.save_settings();
+                }
+                self.reload_internal_pages("settings");
+            }
+            "session_open" => {
+                let url = s("url");
+                if is_web_page(&url) || url.starts_with(INTERNAL_PREFIX) {
+                    let c = s("container");
+                    self.open_tab_in(&url, false, (!c.is_empty()).then_some(c));
+                }
+            }
+            "session_restore" => {
+                let time = msg.get("time").and_then(Value::as_u64).unwrap_or(0);
+                let mut snap = self.shared.store.lock().unwrap().load_snapshot(time);
+                // Back as plain tabs at the end of this window (their old groups may clash with today's).
+                snap.groups.clear();
+                snap.tab_groups.clear();
+                snap.pinned.clear();
+                snap.active = snap.tabs.len().saturating_sub(1);
+                self.restore_session_tabs(&snap);
+                self.save_session();
+            }
+            "session_delete" => {
+                let time = msg.get("time").and_then(Value::as_u64).unwrap_or(0);
+                self.shared.store.lock().unwrap().delete_snapshot(time);
+                self.reload_internal_pages("sessions");
+            }
             "af_save_address" => {
                 if let Some(a) = msg.get("address") {
                     self.shared.autofill.lock().unwrap().save_address(a);
@@ -4650,9 +4969,10 @@ impl App {
                     self.open_in_normal_window(&url);
                     return;
                 }
-                // A link opened from a private tab stays private.
+                // A link opened from a private tab stays private, and one from a container tab stays in its container.
                 let private = self.active_tab().map(|t| t.private).unwrap_or(false);
-                self.open_tab(&url, private);
+                let container = self.active_tab().and_then(|t| t.container.clone());
+                self.open_tab_in(&url, private, container);
             }
             UserEvent::Fullscreen(id, on) => {
                 if self.active_tab().map(|t| t.id) == Some(id) {
@@ -4750,6 +5070,10 @@ impl App {
                 }
                 if (n == 4 || n % 4320 == 0) && self.shared.store.lock().unwrap().settings.auto_update {
                     self.check_for_updates(false);
+                }
+                // A copy of the open tabs for Tab history every 5 minutes (only when they've changed).
+                if n % 60 == 30 {
+                    self.snapshot_session();
                 }
                 self.for_all_windows(|app| {
                     app.enforce_ram_limit();
@@ -5085,6 +5409,10 @@ fn main() -> wry::Result<()> {
         let store = app.shared.store.lock().unwrap();
         if store.settings.restore_session || restarted { store.load_session() } else { storage::Session::default() }
     };
+    // The last session goes into Tab history first, whatever happens next (crash, settings, an update).
+    {
+        app.shared.store.lock().unwrap().snapshot_last_session();
+    }
     if let Some(site) = &start_app {
         // Only the app's window; the last session comes back when a normal window is opened.
         app.setup_app_window(&site.id);

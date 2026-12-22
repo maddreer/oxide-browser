@@ -283,6 +283,39 @@ fn marker(folder: &Path, kind: &str) -> PathBuf {
 
 pub const CRASHED: &str = "Crashed: this extension crashed the browser, so Oxide turned it off";
 
+/// Extensions belong to a WebView2 profile, and each container has its own profile: install the
+/// browser's extensions into a container's profile (once per run; already-installed ones are skipped by WebView2).
+pub fn mirror_extensions(webview: &WebView, profile_name: &str, folders: Vec<PathBuf>) {
+    thread_local!(static DONE: RefCell<HashSet<String>> = RefCell::new(HashSet::new()));
+    if folders.is_empty() || !DONE.with(|d| d.borrow_mut().insert(profile_name.to_string())) {
+        return;
+    }
+    let Ok(profile) = profile(webview) else { return };
+    for folder in folders {
+        let profile = profile.clone();
+        enqueue(Box::new(move |done| {
+            let done = Rc::new(RefCell::new(Some(done)));
+            let done_cb = done.clone();
+            let result = unsafe {
+                profile.AddBrowserExtension(
+                    &HSTRING::from(folder.as_path()),
+                    &ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |_, _| {
+                        if let Some(d) = done_cb.borrow_mut().take() {
+                            d();
+                        }
+                        Ok(())
+                    })),
+                )
+            };
+            if result.is_err() {
+                if let Some(d) = done.borrow_mut().take() {
+                    d();
+                }
+            }
+        }));
+    }
+}
+
 /// Installs the unpacked extension in `folder` into the browser profile. Works while the browser runs.
 pub fn add_extension(
     webview: &WebView,
