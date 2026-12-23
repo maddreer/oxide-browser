@@ -873,6 +873,11 @@ pub fn refresh_process_labels(
 
 use crate::DownloadEvent;
 
+thread_local! {
+    /// Downloads still running, by id: held so they keep reporting after their tab closes.
+    static LIVE_DOWNLOADS: RefCell<std::collections::HashMap<u64, ICoreWebView2DownloadOperation>> = RefCell::new(Default::default());
+}
+
 /// Tracks this tab's downloads with live progress (wry only reports start and finish). WebView2's own
 /// download pop-up is hidden; Oxide shows its own indicator and panel instead.
 pub fn watch_downloads(webview: &WebView, report: impl Fn(DownloadEvent) + Clone + 'static) -> windows::core::Result<()> {
@@ -892,6 +897,9 @@ pub fn watch_downloads(webview: &WebView, report: impl Fn(DownloadEvent) + Clone
                 let Some(args) = args else { return Ok(()) };
                 let op = args.DownloadOperation()?;
                 let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                // Keep the download alive until it ends, even if the tab that started it closes
+                // (download links that open a new tab); otherwise its "finished" event can be lost.
+                LIVE_DOWNLOADS.with(|l| l.borrow_mut().insert(id, op.clone()));
                 let mut uri = PWSTR::null();
                 op.Uri(&mut uri)?;
                 let mut path = PWSTR::null();
@@ -930,9 +938,12 @@ pub fn watch_downloads(webview: &WebView, report: impl Fn(DownloadEvent) + Clone
                         if state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
                             return Ok(());
                         }
+                        // The file's final location; if that can't be read, finish anyway with the one
+                        // known from the start (an error here used to leave the panel stuck at 100%).
                         let mut path = PWSTR::null();
-                        op.ResultFilePath(&mut path)?;
-                        r(DownloadEvent::Done { id, path: take_pwstr(path), ok: state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED });
+                        let path = if op.ResultFilePath(&mut path).is_ok() { take_pwstr(path) } else { String::new() };
+                        r(DownloadEvent::Done { id, path, ok: state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED });
+                        LIVE_DOWNLOADS.with(|l| l.borrow_mut().remove(&id));
                         Ok(())
                     })),
                     &mut t2,

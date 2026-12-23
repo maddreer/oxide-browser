@@ -806,6 +806,36 @@ impl App {
         }
     }
 
+    /// Safety net: a download still shown as running whose complete file is already on disk is finished.
+    /// (WebView2 writes to a temporary ".crdownload" file and only creates the real file when done.)
+    fn finish_stuck_downloads(&mut self) {
+        let finished = {
+            let mut list = self.shared.downloads.lock().unwrap();
+            let now = storage::now();
+            let mut any = false;
+            for d in list.iter_mut().filter(|d| d.state == "Downloading" && now.saturating_sub(d.time) >= 3 && !d.path.is_empty()) {
+                let Ok(meta) = std::fs::metadata(&d.path) else { continue };
+                let size = meta.len();
+                let partial = std::path::Path::new(&format!("{}.crdownload", d.path)).exists();
+                if meta.is_file() && !partial && (d.total == 0 || size >= d.total) && (d.total > 0 || size > 0) {
+                    d.state = "Done".into();
+                    d.time = now;
+                    d.total = d.total.max(size);
+                    d.received = d.total;
+                    any = true;
+                }
+            }
+            if any {
+                self.shared.store.lock().unwrap().save_downloads(&list);
+            }
+            any
+        };
+        if finished {
+            self.reload_internal_pages("downloads");
+            self.for_all_windows(|app| app.dl_indicator("done"));
+        }
+    }
+
     /// Overall progress of downloads still running: (how many, percent or -1 when sizes aren't known).
     fn dl_progress(&self) -> (usize, i64) {
         let list = self.shared.downloads.lock().unwrap();
@@ -5179,6 +5209,7 @@ impl App {
                 if (n == 4 || n % 4320 == 0) && self.shared.store.lock().unwrap().settings.auto_update {
                     self.check_for_updates(false);
                 }
+                self.finish_stuck_downloads();
                 // A copy of the open tabs for Tab history every 5 minutes (only when they've changed).
                 if n % 60 == 30 {
                     self.snapshot_session();
