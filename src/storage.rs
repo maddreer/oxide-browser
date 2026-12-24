@@ -86,6 +86,9 @@ pub struct Settings {
     pub glass_clear: u8,
     /// Glass: dark-mode backgrounds (near-black) turn into glass too, not just white ones.
     pub glass_dark: bool,
+    /// Dark mode for every site: sites are told you prefer dark, and light sites without a dark theme get
+    /// repainted dark.
+    pub dark_all: bool,
 }
 
 /// A container: tabs in it have their own cookies and sign-ins, separate from other tabs.
@@ -148,6 +151,7 @@ impl Default for Settings {
             glass_text: "light".into(),
             glass_clear: 100,
             glass_dark: true,
+            dark_all: false,
         }
     }
 }

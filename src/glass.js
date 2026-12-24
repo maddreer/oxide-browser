@@ -1,4 +1,6 @@
 // Oxide Browser's Glass mode: the white on web pages turns into clear glass, so the desktop shows through.
+// It also does Oxide's dark mode for every site: light sites without a dark theme of their own get their white
+// turned dark grey and their dark text turned light (darkAll).
 //
 // Oxide's window and the page's background are already see-through when Glass is on; this script does the
 // rest. Near-white backgrounds the page paints itself (the page, cards, boxes, menus) are made see-through,
@@ -13,7 +15,7 @@
   window.__oxideGlassInit = true;
   if (location.hostname === 'oxide.localhost' || location.protocol === 'oxide:') return;
 
-  let cfg = Object.assign({ mode: 'off', clear: 100, text: 'light', dark: true }, window.__oxideGlassCfg || {});
+  let cfg = Object.assign({ mode: 'off', clear: 100, text: 'light', dark: true, darkAll: false }, window.__oxideGlassCfg || {});
   const on = () => cfg.mode === 'clear' || cfg.mode === 'frosted';
 
   // ---- The page itself ----
@@ -21,9 +23,19 @@
   // Is this a dark site (dark mode)? Then its black turns into glass and white stays (white buttons on dark
   // sites are things to click); on a light site it's the other way round. Worked out once the page has styles.
   let pageDark = null;
-  const wanted = () => on() && pageDark !== null && (!pageDark || cfg.dark);
+  // What this page gets: "glass", "dark" (dark mode on a light site, Glass off) or nothing.
+  const active = () => pageDark === null ? null
+    : on() && (!pageDark || cfg.dark) ? 'glass'
+    : cfg.darkAll && !pageDark ? 'dark' : null;
+  const wanted = () => active() !== null;
   function writeSheet() {
-    if (!wanted()) { sheet.replaceSync(''); return; }
+    const a = active();
+    if (!a) { sheet.replaceSync(''); return; }
+    if (a === 'dark') {
+      sheet.replaceSync('html,body{background-color:#1c1d22!important;color-scheme:dark}'
+        + '[data-oxgt]{color:#e3e5ea!important}a[data-oxgt],[data-oxgt] a{color:#8ab4f8!important}');
+      return;
+    }
     let t = 'html,body{background-color:transparent!important}';
     if (cfg.text === 'glow') {
       t += '[data-oxgt]{text-shadow:0 0 1px #fff,0 0 2px #fff,0 0 4px rgba(255,255,255,.95),0 0 9px rgba(255,255,255,.85),0 0 16px rgba(255,255,255,.6)!important}';
@@ -53,6 +65,14 @@
 
   // How much of the white is left: clear 100 -> none, clear 0 -> all of it.
   const keep = () => Math.max(0, Math.min(1, 1 - cfg.clear / 100));
+  // Dark mode: a near-white turns into a dark grey (lighter greys get a little lighter dark grey, so boxes on a
+  // page still stand apart), keeping a hint of its tint.
+  const darkOf = c => {
+    const m = Math.min(c.r, c.g, c.b), v = 28 + (255 - m) * 0.8;
+    const t = x => Math.round(Math.min(255, v + (x - m) * 0.25));
+    return `rgba(${t(c.r)},${t(c.g)},${t(c.b)},${c.a})`;
+  };
+  const paint = (r, g, b, a) => active() === 'dark' ? darkOf({ r, g, b, a }) : `rgba(${r},${g},${b},${(a * keep()).toFixed(3)})`;
 
   function glassify(el, cs) {
     if (el.dataset.oxg) return true;
@@ -65,7 +85,7 @@
     if (dark && el.querySelector(':scope > video, :scope > * > video, :scope > * > * > video')) return false;
     el.dataset.oxg = `${bg.r},${bg.g},${bg.b},${bg.a}`;
     el.dataset.oxgi = el.style.getPropertyValue('background-color') + '|' + el.style.getPropertyPriority('background-color');
-    el.style.setProperty('background-color', `rgba(${bg.r},${bg.g},${bg.b},${(bg.a * keep()).toFixed(3)})`, 'important');
+    el.style.setProperty('background-color', paint(bg.r, bg.g, bg.b, bg.a), 'important');
     return true;
   }
 
@@ -151,14 +171,15 @@
     for (const el of document.querySelectorAll('[data-oxgt]')) delete el.dataset.oxgt;
   }
   window.__oxideGlass = c => {
-    const was = on(), wasDark = cfg.dark;
+    const before = active(), wasDark = cfg.dark;
     cfg = Object.assign(cfg, c || {});
     writeSheet();
-    if (!on()) { restoreAll(); return; }
-    if (!was || wasDark !== cfg.dark) { restoreAll(); if (pageDark !== null) enqueue(document.documentElement); return; }
+    const now = active();
+    if (!now) { restoreAll(); return; }
+    if (now !== before || wasDark !== cfg.dark) { restoreAll(); enqueue(document.documentElement); return; }
     for (const el of document.querySelectorAll('[data-oxg]')) {
       const [r, g, b, a] = el.dataset.oxg.split(',').map(Number);
-      el.style.setProperty('background-color', `rgba(${r},${g},${b},${(a * keep()).toFixed(3)})`, 'important');
+      el.style.setProperty('background-color', paint(r, g, b, a), 'important');
     }
   };
 })();

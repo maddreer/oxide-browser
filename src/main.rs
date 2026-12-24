@@ -500,15 +500,26 @@ fn is_youtube(url: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The Glass settings: (mode, text, clear, dark).
-type GlassCfg = (String, String, u8, bool);
+/// The Glass settings: (mode, text, clear, dark, dark mode for every site).
+type GlassCfg = (String, String, u8, bool, bool);
 
 fn glass_cfg(s: &storage::Settings) -> GlassCfg {
-    (s.glass_mode.clone(), s.glass_text.clone(), s.glass_clear, s.glass_dark)
+    (s.glass_mode.clone(), s.glass_text.clone(), s.glass_clear, s.glass_dark, s.dark_all)
 }
 
 fn glass_json(g: &GlassCfg) -> Value {
-    json!({"mode": g.0, "text": g.1, "clear": g.2, "dark": g.3})
+    json!({"mode": g.0, "text": g.1, "clear": g.2, "dark": g.3, "darkAll": g.4})
+}
+
+/// Dark mode for every site: web pages are told you prefer dark, so sites with a dark theme use it.
+fn apply_page_theme(view: &WebView, dark: bool) {
+    #[cfg(windows)]
+    {
+        use wry::WebViewExtWindows;
+        let _ = view.set_theme(if dark { wry::Theme::Dark } else { wry::Theme::Auto });
+    }
+    #[cfg(not(windows))]
+    let _ = (view, dark);
 }
 
 /// Sets the Glass settings before a page's own scripts run.
@@ -648,7 +659,7 @@ fn serve_internal(shared: &Shared, request: Request<Vec<u8>>) -> Response<Cow<'s
             },
             "theme": s.theme,
             "themes": themes,
-            "glass": {"mode": s.glass_mode, "text": s.glass_text, "clear": s.glass_clear, "dark": s.glass_dark},
+            "glass": {"mode": s.glass_mode, "text": s.glass_text, "clear": s.glass_clear, "dark": s.glass_dark, "darkAll": s.dark_all},
         });
         return Response::builder()
             .header("Content-Type", "application/json")
@@ -1944,6 +1955,9 @@ impl App {
                 return None;
             }
         };
+        if glass.4 {
+            apply_page_theme(&webview, true);
+        }
 
         // With autoplay blocking on, video sites still play their next video by themselves (YouTube Shorts).
         #[cfg(windows)]
@@ -4956,6 +4970,7 @@ impl App {
             }
             if let Some(c) = msg.get("clear").and_then(Value::as_u64) { st.settings.glass_clear = c.min(100) as u8; }
             if let Some(d) = msg.get("dark").and_then(Value::as_bool) { st.settings.glass_dark = d; }
+            if let Some(d) = msg.get("darkAll").and_then(Value::as_bool) { st.settings.dark_all = d; }
             st.save_settings();
             glass_cfg(&st.settings)
         };
@@ -4972,6 +4987,7 @@ impl App {
         self.for_all_windows(|app| {
             for tab in &app.tabs {
                 let _ = tab.webview.set_background_color(bg);
+                apply_page_theme(&tab.webview, g.4);
                 let _ = tab.webview.evaluate_script(&js);
             }
         });
