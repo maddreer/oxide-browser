@@ -84,6 +84,8 @@ pub struct Settings {
     pub glass_text: String,
     /// Glass: how clear the white becomes, 0 (stays white) to 100 (fully clear).
     pub glass_clear: u8,
+    /// Glass: dark-mode backgrounds (near-black) turn into glass too, not just white ones.
+    pub glass_dark: bool,
 }
 
 /// A container: tabs in it have their own cookies and sign-ins, separate from other tabs.
@@ -145,6 +147,7 @@ impl Default for Settings {
             glass_mode: "off".into(),
             glass_text: "light".into(),
             glass_clear: 100,
+            glass_dark: true,
         }
     }
 }

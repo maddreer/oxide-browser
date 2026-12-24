@@ -306,8 +306,8 @@ function movePill() {
 function renderGlass() {
   const g = data.glass;
   const modes = [['off', 'Off'], ['clear', 'Clear'], ['frosted', 'Frosted']];
-  const desc = { off: 'Web pages look as they normally do.', clear: 'The white on web pages turns into clear glass: your desktop shows straight through.',
-    frosted: 'The white on web pages turns into frosted glass: your desktop shows through, blurred.' };
+  const desc = { off: 'Web pages look as they normally do.', clear: 'Web pages\' backgrounds turn into clear glass: your desktop shows straight through.',
+    frosted: 'Web pages\' backgrounds turn into frosted glass: your desktop shows through, blurred.' };
   const texts = [['light', 'Light text'], ['glow', 'Dark text, glow']];
   const dis = g.mode === 'off' ? 'disabled' : '';
   setTimeout(movePill, 0);
@@ -316,6 +316,8 @@ function renderGlass() {
     <h2>🪟 Glass</h2>
     <div class="seg" id="glassmode" style="margin-top:10px"><div class="pill"></div>${modes.map(([v, n]) => `<button data-v="${v}" class="${g.mode === v ? 'on' : ''}">${n}</button>`).join('')}</div>
     <div class="sub" style="margin-top:8px">${desc[g.mode] || desc.off}</div>
+    <div class="row" style="margin-top:14px; ${g.mode === 'off' ? 'opacity:.5' : ''}"><div class="grow"><b>Dark pages too</b><div class="sub">Black and dark-grey backgrounds (dark mode on YouTube, Discord, Reddit…) turn into glass as well. Video players stay black.</div></div>
+      <label class="sw"><input type="checkbox" id="glassdark" ${g.dark ? 'checked' : ''} ${dis}><span></span></label></div>
   </div>
   <div class="card" style="${g.mode === 'off' ? 'opacity:.5' : ''}">
     <h2>🔤 Text on glass</h2>
@@ -422,6 +424,7 @@ function wire() {
   });
   on('glassclear', 'input', () => { $('glassval').textContent = $('glassclear').value + '%'; act('set_glass', { clear: +$('glassclear').value }); });
   on('glassclear', 'change', () => setTimeout(load, 250));
+  on('glassdark', 'change', e => { act('set_glass', { dark: e.target.checked }); setTimeout(load, 250); });
   // Network
   document.querySelectorAll('.mode').forEach(m => m.onclick = () => {
     document.querySelectorAll('.mode').forEach(x => x.classList.toggle('on', x === m));

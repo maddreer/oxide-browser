@@ -44,11 +44,13 @@ unknown publisher because the installer isn't code-signed.
   red when YouTube ads are blocked, gold when YouTube ad blocking is off (Premium, or the ad blocker switched off for
   YouTube), fading into green when SponsorBlock skips sponsors. Click it for YouTube settings: "I pay for YouTube
   Premium", SponsorBlock on or off, and what it skips.
-- **Glass**: the white on web pages turns into glass, so your desktop wallpaper shows through. Pick **Clear** (sharp)
+- **Glass**: web pages' backgrounds turn into glass, so your desktop wallpaper shows through. Pick **Clear** (sharp)
   or **Frosted** (blurred) in the Glass panel of the side bar. Oxide draws your wallpaper behind its pages, lined up
   with where it sits on your desktop: each monitor's Windows wallpaper, or what Wallpaper Engine shows (video
   wallpapers play; scenes show their preview picture). Dark text on glass turns light with a soft shadow, or stays
-  dark with a white glow; a slider sets how clear the glass is. Pictures, videos and coloured parts of pages stay as
+  dark with a white glow; a slider sets how clear the glass is. With **Dark pages too** on, dark-mode sites (YouTube,
+  Discord, Reddit…) turn their black into glass instead of their white, so their white buttons keep their shape, and
+  video players stay black. Pictures, videos and coloured parts of pages stay as
   they are. Switches on and off instantly.
 - **Netflix helper** (for the ads plan): a Netflix chip appears next to the address bar on Netflix. While Netflix's
   ad countdown shows, Oxide plays the ad muted, hidden and at 3× speed (ads are part of Netflix's video stream, so

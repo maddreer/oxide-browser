@@ -500,15 +500,15 @@ fn is_youtube(url: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The Glass settings: (mode, text, clear).
-type GlassCfg = (String, String, u8);
+/// The Glass settings: (mode, text, clear, dark).
+type GlassCfg = (String, String, u8, bool);
 
 fn glass_cfg(s: &storage::Settings) -> GlassCfg {
-    (s.glass_mode.clone(), s.glass_text.clone(), s.glass_clear)
+    (s.glass_mode.clone(), s.glass_text.clone(), s.glass_clear, s.glass_dark)
 }
 
 fn glass_json(g: &GlassCfg) -> Value {
-    json!({"mode": g.0, "text": g.1, "clear": g.2})
+    json!({"mode": g.0, "text": g.1, "clear": g.2, "dark": g.3})
 }
 
 /// Sets the Glass settings before a page's own scripts run.
@@ -648,7 +648,7 @@ fn serve_internal(shared: &Shared, request: Request<Vec<u8>>) -> Response<Cow<'s
             },
             "theme": s.theme,
             "themes": themes,
-            "glass": {"mode": s.glass_mode, "text": s.glass_text, "clear": s.glass_clear},
+            "glass": {"mode": s.glass_mode, "text": s.glass_text, "clear": s.glass_clear, "dark": s.glass_dark},
         });
         return Response::builder()
             .header("Content-Type", "application/json")
@@ -4955,6 +4955,7 @@ impl App {
                 if ["light", "glow"].contains(&t) { st.settings.glass_text = t.into(); }
             }
             if let Some(c) = msg.get("clear").and_then(Value::as_u64) { st.settings.glass_clear = c.min(100) as u8; }
+            if let Some(d) = msg.get("dark").and_then(Value::as_bool) { st.settings.glass_dark = d; }
             st.save_settings();
             glass_cfg(&st.settings)
         };
