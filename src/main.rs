@@ -57,6 +57,7 @@ const TOOLBAR_HTML: &str = include_str!("toolbar.html");
 const CONTENT_JS: &str = include_str!("content.js");
 const YOUTUBE_JS: &str = include_str!("youtube.js");
 const SPONSORBLOCK_JS: &str = include_str!("sponsorblock.js");
+const NETFLIX_JS: &str = include_str!("netflix.js");
 const PASSWORDS_JS: &str = include_str!("passwords.js");
 const AUTOFILL_JS: &str = include_str!("autofill.js");
 const READER_JS: &str = include_str!("reader.js");
@@ -494,6 +495,22 @@ fn is_youtube(url: &str) -> bool {
         .ok()
         .and_then(|u| u.host_str().map(|h| h == "youtube.com" || h.ends_with(".youtube.com")))
         .unwrap_or(false)
+}
+
+/// netflix.com and its subdomains.
+fn is_netflix(url: &str) -> bool {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h == "netflix.com" || h.ends_with(".netflix.com")))
+        .unwrap_or(false)
+}
+
+/// The Netflix settings, as netflix.js reads them.
+fn netflix_settings_js(s: &storage::Settings) -> String {
+    format!(
+        "window.__oxideNfSettings && __oxideNfSettings({})",
+        json!({"ads": s.netflix_skip_ads, "intros": s.netflix_skip_intros, "still": s.netflix_still_watching})
+    )
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1785,6 +1802,7 @@ impl App {
                 .with_initialization_script_for_main_only(youtube_flag_js(youtube_off), true)
                 .with_initialization_script_for_main_only(YOUTUBE_JS, true)
                 .with_initialization_script_for_main_only(SPONSORBLOCK_JS, true)
+                .with_initialization_script_for_main_only(NETFLIX_JS, true)
                 .with_initialization_script_for_main_only(PASSWORDS_JS, true)
                 .with_initialization_script_for_main_only(AUTOFILL_JS, true)
 
@@ -2527,6 +2545,10 @@ impl App {
                 json!({"premium": store.settings.youtube_premium, "blocking": !store.youtube_blocking_off(),
                        "sb": store.settings.sponsorblock})
             }),
+            "netflix": is_netflix(&active.url).then(|| {
+                let st = &self.shared.store.lock().unwrap().settings;
+                json!({"ads": st.netflix_skip_ads, "intros": st.netflix_skip_intros, "still": st.netflix_still_watching})
+            }),
             "splitOn": self.split_visible(),
             "app": self.app_mode.as_ref().map(|id| {
                 let a = apps::find(&self.shared.data_dir, id);
@@ -3076,6 +3098,10 @@ impl App {
                        "siteAllowed": !store.adblock_active_for("https://www.youtube.com/"),
                        "sb": store.settings.sponsorblock, "sbCats": store.settings.sb_categories,
                        "sbAll": sponsorblock::CATEGORIES.iter().map(|c| json!({"id": c.0, "name": c.1, "color": c.2})).collect::<Vec<_>>()})
+            }
+            "netflix" => {
+                let st = &self.shared.store.lock().unwrap().settings;
+                json!({"ads": st.netflix_skip_ads, "intros": st.netflix_skip_intros, "still": st.netflix_still_watching})
             }
             "share" => {
                 let tab = self.active_tab();
@@ -3731,6 +3757,8 @@ impl App {
                     "cmd" => self.run_command(&s("c")),
                     // The YouTube chip next to the address bar: "I pay for YouTube Premium".
                     "yt_premium" => self.set_youtube_premium(msg.get("on").and_then(Value::as_bool).unwrap_or(false)),
+                    // The Netflix chip's menu: skip ads, skip intros, answer "Are you still watching?".
+                    "nf_set" => self.set_netflix(&msg),
                     // SponsorBlock on/off and which kinds of segment to skip (YouTube chip menu).
                     "sb_set" => {
                         let on = msg.get("on").and_then(Value::as_bool).unwrap_or(true);
@@ -4240,6 +4268,11 @@ impl App {
                 }
             }
             "pw_query" => self.send_password_accounts(tab_id, source),
+            // Netflix: a Netflix page asks for the current settings.
+            "nf_query" => {
+                let js = netflix_settings_js(&self.shared.store.lock().unwrap().settings);
+                self.eval_in_tab(tab_id, &js);
+            }
             // SponsorBlock: a YouTube page asks for a video's segments (and gets the current settings).
             "sb_query" => {
                 let id = s("id");
@@ -4767,6 +4800,25 @@ impl App {
         let js = format!("window.__oxideSbSettings && __oxideSbSettings({on}, {})", json!(cats));
         self.for_all_windows(|app| {
             for tab in app.tabs.iter().filter(|t| is_youtube(&t.url)) {
+                let _ = tab.webview.evaluate_script(&js);
+            }
+            app.sync_toolbar();
+        });
+    }
+
+    /// Changes the Netflix settings (any of "ads", "intros", "still" in the message), applies them to open
+    /// Netflix pages straight away, and updates the chips in every window.
+    fn set_netflix(&mut self, msg: &Value) {
+        let js = {
+            let mut st = self.shared.store.lock().unwrap();
+            if let Some(v) = msg.get("ads").and_then(Value::as_bool) { st.settings.netflix_skip_ads = v; }
+            if let Some(v) = msg.get("intros").and_then(Value::as_bool) { st.settings.netflix_skip_intros = v; }
+            if let Some(v) = msg.get("still").and_then(Value::as_bool) { st.settings.netflix_still_watching = v; }
+            st.save_settings();
+            netflix_settings_js(&st.settings)
+        };
+        self.for_all_windows(|app| {
+            for tab in app.tabs.iter().filter(|t| is_netflix(&t.url)) {
                 let _ = tab.webview.evaluate_script(&js);
             }
             app.sync_toolbar();

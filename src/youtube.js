@@ -159,6 +159,45 @@
       if (video && video.paused) video.play().catch(() => {});
     }
   }
+  // 4. Shorts self-repair (always on, ad blocking or not). Now and then a Short comes up black and won't
+  //    play, often the first one after Oxide starts; a reload fixes it. If the Short on screen still hasn't
+  //    started a few seconds after it came up, and you haven't touched the page since, press play for it;
+  //    if that doesn't help, reload once (never twice for the same Short).
+  let shortKey = '', shortSince = 0, shortTouched = false, shortNudged = false;
+  const shortId = () => { const m = /^\/shorts\/([\w-]{11})/.exec(location.pathname); return m ? m[1] : ''; };
+  ['pointerdown', 'keydown', 'wheel'].forEach(ev => addEventListener(ev, e => {
+    // Scrolling to the next Short is not "touching" the current one.
+    if (ev === 'wheel' || (ev === 'keydown' && /Arrow(Up|Down)|Page(Up|Down)/.test(e.key))) return;
+    shortTouched = true;
+  }, true));
+  // A Short in a background tab gets a fresh few seconds once you look at it.
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { shortSince = Date.now(); shortNudged = false; } });
+  function shortsRepair() {
+    const id = shortId();
+    if (!id) { shortKey = ''; return; }
+    if (id !== shortKey) { shortKey = id; shortSince = Date.now(); shortTouched = false; shortNudged = false; return; }
+    if (shortTouched || document.hidden) return;
+    const age = Date.now() - shortSince;
+    if (age < 3500) return;
+    const v = document.querySelector('ytd-reel-video-renderer[is-active] video') || document.querySelector('#shorts-player video');
+    if (v && v.closest('.ad-showing')) return;
+    const stuck = !v || (v.currentTime < 0.05 && (v.paused || v.readyState < 2));
+    if (!stuck) { shortTouched = true; return; } // it's playing: leave it alone from now on
+    if (!shortNudged) {
+      shortNudged = true;
+      if (v) v.play().catch(() => {});
+      return;
+    }
+    if (age < 8000) return;
+    const key = '__oxideShortFix:' + id;
+    try {
+      if (sessionStorage.getItem(key)) { shortTouched = true; return; }
+      sessionStorage.setItem(key, '1');
+    } catch (e) { shortTouched = true; return; }
+    location.reload();
+  }
+  setInterval(shortsRepair, 1000);
+
   setInterval(watchdog, 300);
   document.addEventListener('DOMContentLoaded', watchdog);
 })();

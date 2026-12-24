@@ -343,6 +343,17 @@ function render(refresh) {
     };
     $('sbon').onchange = sbSave;
     root.querySelectorAll('.sbc input').forEach(i => i.onchange = sbSave);
+  } else if (kind === 'netflix') {
+    const d = data;
+    const row = (id, title, text, on) => `<label class="ytrow"><span><b>${title}</b><small>${text}</small></span>
+        <input type="checkbox" id="${id}" ${on ? 'checked' : ''}><i class="sw"></i></label>`;
+    root.innerHTML = `<div class="head">Netflix settings</div>
+      ${row('nfads', 'Skip ads', 'Fast-forwards ads on the ads plan, muted and hidden, and closes the ad shown when you pause. At 3× speed an ad takes about a third of its normal length.', d.ads)}
+      ${row('nfintro', 'Skip intros and recaps', 'Presses "Skip intro" and "Skip recap" for you.', d.intros)}
+      ${row('nfstill', 'Keep watching', 'Answers "Are you still watching?" so the next episode keeps playing.', d.still)}`;
+    $('nfads').onchange = e => pm('nf_set', { ads: e.target.checked });
+    $('nfintro').onchange = e => pm('nf_set', { intros: e.target.checked });
+    $('nfstill').onchange = e => pm('nf_set', { still: e.target.checked });
   } else if (kind === 'cmd') {
     renderCmd(refresh);
   } else if (kind === 'groupmenu') {

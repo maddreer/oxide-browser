@@ -72,6 +72,12 @@ pub struct Settings {
     /// SponsorBlock: skip marked segments in YouTube videos, and which kinds.
     pub sponsorblock: bool,
     pub sb_categories: Vec<String>,
+    /// Netflix (ads plan): fast-forward ads muted and dimmed, and close the ad shown when paused.
+    pub netflix_skip_ads: bool,
+    /// Netflix: press "Skip intro" / "Skip recap" automatically.
+    pub netflix_skip_intros: bool,
+    /// Netflix: answer "Are you still watching?" automatically.
+    pub netflix_still_watching: bool,
 }
 
 /// A container: tabs in it have their own cookies and sign-ins, separate from other tabs.
@@ -127,6 +133,9 @@ impl Default for Settings {
             container_rules: Default::default(),
             sponsorblock: true,
             sb_categories: crate::sponsorblock::default_categories(),
+            netflix_skip_ads: true,
+            netflix_skip_intros: false,
+            netflix_still_watching: true,
         }
     }
 }

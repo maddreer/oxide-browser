@@ -19,6 +19,8 @@ unknown publisher because the installer isn't code-signed.
 - **[SponsorBlock](https://sponsor.ajay.app)**: skip segments for YouTube videos. Its data is CC BY-NC-SA 4.0. Oxide's lookup
   is adapted from [Stream Tube Desktop](https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop) by Avaneesh Inamdar
   (MIT License; its copyright and license notice is kept in `src/sponsorblock.rs`)
+- **Netflix ad skipping** uses the same approach as [Streaming Enhanced](https://github.com/Dreamlinerm/Netflix-Prime-Auto-Skip)
+  by Dreamliner (watch Netflix's ad countdown, then mute and speed up). Oxide's code is its own (`src/netflix.js`).
 
 ## Features
 
@@ -42,6 +44,12 @@ unknown publisher because the installer isn't code-signed.
   red when YouTube ads are blocked, gold when YouTube ad blocking is off (Premium, or the ad blocker switched off for
   YouTube), fading into green when SponsorBlock skips sponsors. Click it for YouTube settings: "I pay for YouTube
   Premium", SponsorBlock on or off, and what it skips.
+- **Netflix helper** (for the ads plan): a Netflix chip appears next to the address bar on Netflix. While Netflix's
+  ad countdown shows, Oxide plays the ad muted, hidden and at 3× speed (ads are part of Netflix's video stream, so
+  they can't be blocked outright), then puts sound, speed and picture back. It also closes the ad shown when you
+  pause, can press "Skip intro" / "Skip recap" for you, and answers "Are you still watching?".
+- **Black YouTube Shorts fix themselves**: if a Short is still black a few seconds after it comes up, Oxide presses
+  play for it, and if that doesn't help, reloads it once.
 - **SponsorBlock built in**: jumps past sponsor reads and self-promotion in YouTube videos (and, if you choose, intros,
   endcards, "like and subscribe" reminders, recaps, filler and non-music parts of music videos), using the
   [SponsorBlock](https://sponsor.ajay.app) community database. A note says what was skipped, with **Undo**, and the
@@ -159,6 +167,7 @@ Edit `filters\my-filters.txt` (Adblock Plus / uBlock syntax), then click "Update
 - `src/passwords.rs` / `src/passwords.js`: password vault and the in-page save/fill part
 - `src/youtube.js`: the YouTube ad blocker
 - `src/sponsorblock.rs`, `src/sponsorblock.js`: SponsorBlock lookup (from Stream Tube, MIT) and skipping on YouTube pages
+- `src/netflix.js`: Netflix ad skipping, pause-ad closing, intro skipping and "still watching" answers
 - `src/pages.rs`: built-in `oxide://` pages
 - `src/storage.rs`: settings, bookmarks, history (JSON)
 - `src/toolbar.html`: the tab strip and address bar
