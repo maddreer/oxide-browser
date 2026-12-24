@@ -78,6 +78,12 @@ pub struct Settings {
     pub netflix_skip_intros: bool,
     /// Netflix: answer "Are you still watching?" automatically.
     pub netflix_still_watching: bool,
+    /// Glass: "off", "clear" (see the desktop through the white on pages) or "frosted" (blurred).
+    pub glass_mode: String,
+    /// Glass: text on glass is made "light" (with a dark shadow) or kept dark with a white "glow".
+    pub glass_text: String,
+    /// Glass: how clear the white becomes, 0 (stays white) to 100 (fully clear).
+    pub glass_clear: u8,
 }
 
 /// A container: tabs in it have their own cookies and sign-ins, separate from other tabs.
@@ -136,6 +142,9 @@ impl Default for Settings {
             netflix_skip_ads: true,
             netflix_skip_intros: false,
             netflix_still_watching: true,
+            glass_mode: "off".into(),
+            glass_text: "light".into(),
+            glass_clear: 100,
         }
     }
 }

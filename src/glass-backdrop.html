@@ -1,0 +1,61 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Glass</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  #wall { position: fixed; inset: 0; transition: filter .25s; }
+  #wall.frosted { filter: blur(26px) saturate(1.25) brightness(.92); }
+  /* Frosted: a faint tint over the blur keeps it from washing out. */
+  #tint { position: fixed; inset: 0; background: rgba(16, 18, 24, .22); opacity: 0; transition: opacity .25s; pointer-events: none; }
+  #tint.on { opacity: 1; }
+  .mon { position: fixed; background-color: #000; }
+</style></head>
+<body><div id="wall"></div><div id="tint"></div>
+<script>
+// Oxide's Glass: this page sits behind the web pages and shows your wallpaper exactly where it is on your
+// desktop, so pages turned to glass look straight through to it. Oxide calls __wp() whenever the window
+// moves or changes size, with: x, y (where this layer is on screen, physical pixels), frosted, and every
+// monitor's rectangle, wallpaper and how Windows fits it (0 center, 1 tile, 2 stretch, 3 fit, 4 fill, 5 span).
+const wall = document.getElementById('wall');
+const fits = {
+  0: ['auto', 'center', 'no-repeat'],
+  1: ['auto', 'left top', 'repeat'],
+  2: ['100% 100%', 'center', 'no-repeat'],
+  3: ['contain', 'center', 'no-repeat'],
+  4: ['cover', 'center', 'no-repeat'],
+};
+window.__wp = s => {
+  const dpr = window.devicePixelRatio || 1;
+  let mons = s.mons || [];
+  // "Span": one picture across all monitors, as one big rectangle.
+  if (mons.length && mons[0].pos === 5) {
+    const l = Math.min(...mons.map(m => m.l)), t = Math.min(...mons.map(m => m.t));
+    const r = Math.max(...mons.map(m => m.l + m.w)), b = Math.max(...mons.map(m => m.t + m.h));
+    mons = [{ l, t, w: r - l, h: b - t, pos: 4, url: mons[0].url }];
+  }
+  while (wall.children.length > mons.length) wall.lastChild.remove();
+  mons.forEach((m, i) => {
+    let d = wall.children[i];
+    if (!d) { d = document.createElement('div'); d.className = 'mon'; wall.appendChild(d); }
+    const [size, pos, rep] = fits[m.pos] || fits[4];
+    if (m.video) {
+      // A Wallpaper Engine video wallpaper: play it, muted and looping, filling the monitor.
+      let v = d.querySelector('video');
+      if (!v) { d.style.backgroundImage = ''; d.dataset.img = ''; v = document.createElement('video'); v.muted = true; v.loop = true; v.autoplay = true; v.playsInline = true;
+        v.style.cssText = 'width:100%;height:100%;object-fit:cover;display:block'; d.appendChild(v); }
+      if (v.dataset.src !== m.url) { v.dataset.src = m.url; v.src = m.url; v.play().catch(() => {}); }
+    } else {
+      const old = d.querySelector('video'); if (old) old.remove();
+      const img = `url("${m.url}")`;
+      if (d.dataset.img !== img) { d.dataset.img = img; d.style.backgroundImage = img; }
+    }
+    d.style.backgroundSize = size; d.style.backgroundPosition = pos; d.style.backgroundRepeat = rep;
+    d.style.left = (m.l - s.x) / dpr + 'px';
+    d.style.top = (m.t - s.y) / dpr + 'px';
+    d.style.width = m.w / dpr + 'px';
+    d.style.height = m.h / dpr + 'px';
+  });
+  wall.classList.toggle('frosted', !!s.frosted);
+  document.getElementById('tint').classList.toggle('on', !!s.frosted);
+};
+try { window.ipc.postMessage(JSON.stringify({ t: 'glass_ready' })); } catch (e) {}
+</script>
+</body></html>

@@ -58,6 +58,7 @@ const CONTENT_JS: &str = include_str!("content.js");
 const YOUTUBE_JS: &str = include_str!("youtube.js");
 const SPONSORBLOCK_JS: &str = include_str!("sponsorblock.js");
 const NETFLIX_JS: &str = include_str!("netflix.js");
+const GLASS_JS: &str = include_str!("glass.js");
 const PASSWORDS_JS: &str = include_str!("passwords.js");
 const AUTOFILL_JS: &str = include_str!("autofill.js");
 const READER_JS: &str = include_str!("reader.js");
@@ -290,6 +291,8 @@ struct App {
     drawer_open: bool,
     /// When a download panel last closed (clicking the button that closed it shouldn't reopen it).
     dl_panel_closed: Option<std::time::Instant>,
+    /// Glass: each window's wallpaper layer, drawn behind its pages (only while Glass is on).
+    glass_backdrops: std::collections::HashMap<tao::window::WindowId, WebView>,
     /// Oxide's other windows. The fields above (window, toolbar, tabs…) belong to the window being worked on;
     /// `make_current_*` swaps another window's state in.
     others: Vec<WinState>,
@@ -497,6 +500,27 @@ fn is_youtube(url: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The Glass settings: (mode, text, clear).
+type GlassCfg = (String, String, u8);
+
+fn glass_cfg(s: &storage::Settings) -> GlassCfg {
+    (s.glass_mode.clone(), s.glass_text.clone(), s.glass_clear)
+}
+
+fn glass_json(g: &GlassCfg) -> Value {
+    json!({"mode": g.0, "text": g.1, "clear": g.2})
+}
+
+/// Sets the Glass settings before a page's own scripts run.
+fn glass_cfg_js(g: &GlassCfg) -> String {
+    format!("window.__oxideGlassCfg = {};", glass_json(g))
+}
+
+/// A page's default background: see-through with Glass on, white otherwise.
+fn glass_page_background(mode: &str) -> (u8, u8, u8, u8) {
+    if mode == "off" { (255, 255, 255, 255) } else { (0, 0, 0, 0) }
+}
+
 /// netflix.com and its subdomains.
 fn is_netflix(url: &str) -> bool {
     url::Url::parse(url)
@@ -553,6 +577,33 @@ fn serve_internal(shared: &Shared, request: Request<Vec<u8>>) -> Response<Cow<'s
             .body(Cow::Borrowed(TOOLBAR_HTML.as_bytes()))
             .unwrap();
     }
+    // Glass: the wallpaper layer behind the pages, and the wallpaper pictures it shows.
+    if path == "/glass-backdrop" {
+        return Response::builder()
+            .header("Content-Type", "text/html; charset=utf-8")
+            .body(Cow::Borrowed(pages::GLASS_BACKDROP_HTML.as_bytes()))
+            .unwrap();
+    }
+    #[cfg(windows)]
+    if path == "/wallpaper" {
+        let i: usize = request.uri().query().unwrap_or("").split('&')
+            .find_map(|kv| kv.strip_prefix("i=")).and_then(|v| v.parse().ok()).unwrap_or(0);
+        if let Some(w) = win::wallpapers().get(i) {
+            if let Ok(bytes) = std::fs::read(&w.path) {
+                let ext = std::path::Path::new(&w.path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                let ct = match ext.as_str() {
+                    "png" => "image/png", "bmp" => "image/bmp", "webp" => "image/webp", "gif" => "image/gif",
+                    "mp4" | "m4v" => "video/mp4", "webm" => "video/webm", "mov" => "video/quicktime",
+                    _ => "image/jpeg",
+                };
+                return Response::builder()
+                    .header("Content-Type", ct)
+                    .header("Cache-Control", "max-age=31536000")
+                    .body(Cow::Owned(bytes))
+                    .unwrap();
+            }
+        }
+    }
     // The side bar and the numbers and settings it shows.
     if path == "/sidebar" {
         return Response::builder()
@@ -597,6 +648,7 @@ fn serve_internal(shared: &Shared, request: Request<Vec<u8>>) -> Response<Cow<'s
             },
             "theme": s.theme,
             "themes": themes,
+            "glass": {"mode": s.glass_mode, "text": s.glass_text, "clear": s.glass_clear},
         });
         return Response::builder()
             .header("Content-Type", "application/json")
@@ -1173,6 +1225,7 @@ impl App {
             }
         }
         self.show_tabs();
+        self.position_glass_backdrop();
     }
 
     // ---- Windows -------------------------------------------------------------------------------
@@ -1684,6 +1737,7 @@ impl App {
         if !self.make_current_window(wid) {
             return;
         }
+        self.glass_backdrops.remove(&wid);
         for tab in &self.tabs {
             if !tab.private && tab.url != HOME {
                 self.closed_tabs.push(tab.url.clone());
@@ -1782,6 +1836,7 @@ impl App {
         let pending_main_url = Rc::new(RefCell::new(String::new()));
 
         let youtube_off = self.shared.store.lock().unwrap().youtube_blocking_off();
+        let glass = glass_cfg(&self.shared.store.lock().unwrap().settings);
         let skip_protocol = cfg!(target_os = "linux") && self.context.is_custom_protocol_registered("oxide");
         let builder = {
             let p_ipc = self.proxy.clone();
@@ -1803,6 +1858,9 @@ impl App {
                 .with_initialization_script_for_main_only(YOUTUBE_JS, true)
                 .with_initialization_script_for_main_only(SPONSORBLOCK_JS, true)
                 .with_initialization_script_for_main_only(NETFLIX_JS, true)
+                .with_initialization_script_for_main_only(glass_cfg_js(&glass), true)
+                .with_initialization_script_for_main_only(GLASS_JS, true)
+                .with_background_color(glass_page_background(&glass.0))
                 .with_initialization_script_for_main_only(PASSWORDS_JS, true)
                 .with_initialization_script_for_main_only(AUTOFILL_JS, true)
 
@@ -3759,6 +3817,8 @@ impl App {
                     "yt_premium" => self.set_youtube_premium(msg.get("on").and_then(Value::as_bool).unwrap_or(false)),
                     // The Netflix chip's menu: skip ads, skip intros, answer "Are you still watching?".
                     "nf_set" => self.set_netflix(&msg),
+                    // Glass: the wallpaper layer has loaded and wants to know where it is.
+                    "glass_ready" => self.position_glass_backdrop(),
                     // SponsorBlock on/off and which kinds of segment to skip (YouTube chip menu).
                     "sb_set" => {
                         let on = msg.get("on").and_then(Value::as_bool).unwrap_or(true);
@@ -4606,6 +4666,7 @@ impl App {
                 st.settings.ram_hard_limit = msg.get("hard").and_then(Value::as_bool).unwrap_or(false);
                 st.save_settings();
             }
+            "set_glass" => self.set_glass(&msg),
             "set_memory_saver" => {
                 let mode = s("mode");
                 if ["off", "balanced", "maximum"].contains(&mode.as_str()) {
@@ -4803,6 +4864,115 @@ impl App {
                 let _ = tab.webview.evaluate_script(&js);
             }
             app.sync_toolbar();
+        });
+    }
+
+    /// Glass: makes (or removes) the current window's wallpaper layer, behind its pages, and lines it up.
+    fn ensure_glass_backdrop(&mut self) {
+        let wid = self.window.id();
+        let on = self.shared.store.lock().unwrap().settings.glass_mode != "off";
+        if !on {
+            self.glass_backdrops.remove(&wid);
+            return;
+        }
+        if !self.glass_backdrops.contains_key(&wid) {
+            let skip_protocol = cfg!(target_os = "linux") && self.context.is_custom_protocol_registered("oxide");
+            let shared = self.shared.clone();
+            let rect = self.content_rect();
+            let p = self.proxy.clone();
+            let builder = WebViewBuilder::new_with_web_context(&mut self.context)
+                .with_url(format!("{INTERNAL_PREFIX}glass-backdrop"))
+                .with_bounds(rect)
+                .with_background_color((0, 0, 0, 255))
+                .with_ipc_handler(move |request: Request<String>| {
+                    let _ = p.send_event(UserEvent::Toolbar(wid, request.body().clone()));
+                });
+            let builder = if skip_protocol {
+                builder
+            } else {
+                builder.with_custom_protocol("oxide".into(), move |_id, request| serve_internal(&shared, request))
+            };
+            // Every web view in Oxide must be made with the same engine options, or WebView2 refuses to make it.
+            #[cfg(windows)]
+            let builder = builder
+                .with_browser_extensions_enabled(true)
+                .with_additional_browser_args(self.shared.started_args.clone());
+            match builder.build_as_child(&self.window) {
+                Ok(view) => {
+                    // Below every page, so the pages are drawn over it.
+                    #[cfg(windows)]
+                    win::send_to_back(&view);
+                    self.glass_backdrops.insert(wid, view);
+                }
+                Err(e) => {
+                    eprintln!("could not make the glass layer: {e}");
+                    return;
+                }
+            }
+        }
+        self.position_glass_backdrop();
+    }
+
+    /// Glass: lines the current window's wallpaper layer up with the desktop: where the window is on screen,
+    /// which wallpaper each monitor shows and how, and clear or frosted.
+    fn position_glass_backdrop(&self) {
+        let Some(view) = self.glass_backdrops.get(&self.window.id()) else { return };
+        let hide = self.is_fullscreen();
+        let _ = view.set_visible(!hide);
+        if hide {
+            return;
+        }
+        let rect = self.content_rect();
+        let _ = view.set_bounds(rect);
+        let sf = self.window.scale_factor();
+        let at = rect.position.to_physical::<f64>(sf);
+        let origin = self.window.inner_position().unwrap_or_default();
+        let mode = self.shared.store.lock().unwrap().settings.glass_mode.clone();
+        #[cfg(windows)]
+        let monitors: Vec<Value> = win::wallpapers()
+            .iter()
+            .enumerate()
+            .map(|(i, w)| json!({"l": w.left, "t": w.top, "w": w.width, "h": w.height, "pos": w.position, "video": w.video,
+                "url": format!("{INTERNAL_PREFIX}wallpaper?i={i}&v={}", w.stamp)}))
+            .collect();
+        #[cfg(not(windows))]
+        let monitors: Vec<Value> = Vec::new();
+        let js = format!(
+            "window.__wp && __wp({})",
+            json!({"x": origin.x as f64 + at.x, "y": origin.y as f64 + at.y, "frosted": mode == "frosted", "mons": monitors})
+        );
+        let _ = view.evaluate_script(&js);
+    }
+
+    /// Changes the Glass settings (any of "mode", "text", "clear") and applies them to every window and tab.
+    fn set_glass(&mut self, msg: &Value) {
+        let g = {
+            let mut st = self.shared.store.lock().unwrap();
+            if let Some(m) = msg.get("mode").and_then(Value::as_str) {
+                if ["off", "clear", "frosted"].contains(&m) { st.settings.glass_mode = m.into(); }
+            }
+            if let Some(t) = msg.get("text").and_then(Value::as_str) {
+                if ["light", "glow"].contains(&t) { st.settings.glass_text = t.into(); }
+            }
+            if let Some(c) = msg.get("clear").and_then(Value::as_u64) { st.settings.glass_clear = c.min(100) as u8; }
+            st.save_settings();
+            glass_cfg(&st.settings)
+        };
+        let js = format!("window.__oxideGlass && __oxideGlass({})", glass_json(&g));
+        let bg = glass_page_background(&g.0);
+        let wids: Vec<_> = std::iter::once(self.window.id()).chain(self.others.iter().map(|w| w.window.id())).collect();
+        let current = self.window.id();
+        for wid in wids {
+            if self.make_current_window(wid) {
+                self.ensure_glass_backdrop();
+            }
+        }
+        self.make_current_window(current);
+        self.for_all_windows(|app| {
+            for tab in &app.tabs {
+                let _ = tab.webview.set_background_color(bg);
+                let _ = tab.webview.evaluate_script(&js);
+            }
         });
     }
 
@@ -5555,6 +5725,7 @@ fn main() -> wry::Result<()> {
         sidebar: None,
         drawer_open: false,
         dl_panel_closed: None,
+        glass_backdrops: Default::default(),
         others: Vec::new(),
         focused: window_id,
         pending_window: None,
@@ -5637,8 +5808,14 @@ fn main() -> wry::Result<()> {
                 }
                 match event {
                     WindowEvent::CloseRequested => app.close_window(window_id),
-                    WindowEvent::Focused(true) => app.focused = window_id,
+                    WindowEvent::Focused(true) => {
+                        app.focused = window_id;
+                        // The wallpaper may have changed while Oxide was in the background.
+                        app.ensure_glass_backdrop();
+                    }
+                    WindowEvent::Moved(_) => app.position_glass_backdrop(),
                     WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                        app.ensure_glass_backdrop();
                         app.layout();
                         app.sync_toolbar(); // maximize / restore icon
                     }

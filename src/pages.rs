@@ -1394,6 +1394,9 @@ mod tests {
 /// The side bar and its drawer (served at /sidebar).
 pub const SIDEBAR_HTML: &str = include_str!("sidebar.html");
 
+/// Glass: the wallpaper layer behind the pages (served at /glass-backdrop).
+pub const GLASS_BACKDROP_HTML: &str = include_str!("glass-backdrop.html");
+
 /// The download panel that drops down under the toolbar's download button (served at /downloads-panel).
 pub const DOWNLOAD_PANEL_HTML: &str = r##"<!doctype html>
 <html><head><meta charset="utf-8"><style>

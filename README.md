@@ -44,6 +44,12 @@ unknown publisher because the installer isn't code-signed.
   red when YouTube ads are blocked, gold when YouTube ad blocking is off (Premium, or the ad blocker switched off for
   YouTube), fading into green when SponsorBlock skips sponsors. Click it for YouTube settings: "I pay for YouTube
   Premium", SponsorBlock on or off, and what it skips.
+- **Glass**: the white on web pages turns into glass, so your desktop wallpaper shows through. Pick **Clear** (sharp)
+  or **Frosted** (blurred) in the Glass panel of the side bar. Oxide draws your wallpaper behind its pages, lined up
+  with where it sits on your desktop: each monitor's Windows wallpaper, or what Wallpaper Engine shows (video
+  wallpapers play; scenes show their preview picture). Dark text on glass turns light with a soft shadow, or stays
+  dark with a white glow; a slider sets how clear the glass is. Pictures, videos and coloured parts of pages stay as
+  they are. Switches on and off instantly.
 - **Netflix helper** (for the ads plan): a Netflix chip appears next to the address bar on Netflix. While Netflix's
   ad countdown shows, Oxide plays the ad muted, hidden and at 3× speed (ads are part of Netflix's video stream, so
   they can't be blocked outright), then puts sound, speed and picture back. It also closes the ad shown when you
@@ -167,6 +173,8 @@ Edit `filters\my-filters.txt` (Adblock Plus / uBlock syntax), then click "Update
 - `src/passwords.rs` / `src/passwords.js`: password vault and the in-page save/fill part
 - `src/youtube.js`: the YouTube ad blocker
 - `src/sponsorblock.rs`, `src/sponsorblock.js`: SponsorBlock lookup (from Stream Tube, MIT) and skipping on YouTube pages
+- `src/glass.js`, `src/glass-backdrop.html`: Glass mode (see-through page backgrounds and readable text on glass; the
+  wallpaper layer drawn behind the pages)
 - `src/netflix.js`: Netflix ad skipping, pause-ad closing, intro skipping and "still watching" answers
 - `src/pages.rs`: built-in `oxide://` pages
 - `src/storage.rs`: settings, bookmarks, history (JSON)

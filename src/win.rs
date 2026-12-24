@@ -1361,3 +1361,191 @@ pub fn create_shortcut(lnk: &Path, exe: &Path, args: &str, icon: &Path, app_id: 
     }
     Ok(())
 }
+
+/// A monitor's wallpaper: where the monitor is (physical pixels), the picture, and how Windows fits it
+/// (0 center, 1 tile, 2 stretch, 3 fit, 4 fill, 5 span). `stamp` changes when the picture file changes.
+pub struct Wallpaper {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    pub path: String,
+    pub position: i32,
+    pub stamp: u64,
+    /// A video (a Wallpaper Engine video wallpaper), played on a loop.
+    pub video: bool,
+}
+
+/// Every monitor's wallpaper, from Windows' desktop wallpaper settings.
+pub fn wallpapers() -> Vec<Wallpaper> {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+    use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper};
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(dw) = CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL) else { return out };
+        let position = dw.GetPosition().map(|p| p.0).unwrap_or(4);
+        let engine = WallpaperEngine::current();
+        let count = dw.GetMonitorDevicePathCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(id) = dw.GetMonitorDevicePathAt(i) else { continue };
+            let rect = dw.GetMonitorRECT(windows::core::PCWSTR(id.0));
+            let path = dw.GetWallpaper(windows::core::PCWSTR(id.0)).map(take_pwstr).unwrap_or_default();
+            let id_str = take_pwstr(id);
+            let Ok(r) = rect else { continue };
+            if (path.is_empty() && engine.is_none()) || r.right <= r.left {
+                continue;
+            }
+            // Wallpaper Engine draws over Windows' wallpaper: use what it shows on this monitor, if it's running.
+            let (path, position, video) = match engine.as_ref().and_then(|e| e.for_monitor(&id_str, i as usize)) {
+                Some((p, v)) => (p, 4, v),
+                None => (path, position, false),
+            };
+            let stamp = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if path.is_empty() {
+                continue;
+            }
+            out.push(Wallpaper { left: r.left, top: r.top, width: r.right - r.left, height: r.bottom - r.top, path, position, stamp, video });
+        }
+    }
+    out
+}
+
+/// What Wallpaper Engine (Steam app 431960) is showing, when it's running: for each monitor (by Windows'
+/// monitor id, or "Monitor0"-style index), the wallpaper's video, or for scenes and web wallpapers, its preview
+/// picture (Wallpaper Engine's 3D scenes can't be played anywhere else).
+struct WallpaperEngine {
+    monitors: Vec<(String, String, bool)>,
+}
+
+impl WallpaperEngine {
+    fn current() -> Option<Self> {
+        if !process_running(&["wallpaper64.exe", "wallpaper32.exe"]) {
+            return None;
+        }
+        let config = steam_libraries()
+            .into_iter()
+            .map(|lib| lib.join("steamapps").join("common").join("wallpaper_engine").join("config.json"))
+            .find(|p| p.is_file())?;
+        let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(config).ok()?).ok()?;
+        let mut monitors = Vec::new();
+        fn walk(v: &serde_json::Value, out: &mut Vec<(String, String, bool)>) {
+            if let Some(obj) = v.as_object() {
+                for (k, val) in obj {
+                    if k == "selectedwallpapers" {
+                        if let Some(sel) = val.as_object() {
+                            for (mon, w) in sel {
+                                let file = w.get("file").and_then(|f| f.as_str()).unwrap_or("");
+                                if let Some((pic, video)) = WallpaperEngine::picture(file) {
+                                    out.push((mon.clone(), pic, video));
+                                }
+                            }
+                        }
+                    } else {
+                        walk(val, out);
+                    }
+                }
+            }
+        }
+        walk(&json, &mut monitors);
+        (!monitors.is_empty()).then_some(WallpaperEngine { monitors })
+    }
+
+    /// From a selected wallpaper's file: its video, or its preview picture.
+    fn picture(file: &str) -> Option<(String, bool)> {
+        let path = std::path::PathBuf::from(file.replace('/', "\\"));
+        let dir = if path.is_dir() { path.clone() } else { path.parent()?.to_path_buf() };
+        let project: serde_json::Value = std::fs::read_to_string(dir.join("project.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        let kind = project.get("type").and_then(|t| t.as_str()).unwrap_or("").to_ascii_lowercase();
+        if kind == "video" {
+            if let Some(f) = project.get("file").and_then(|f| f.as_str()) {
+                let p = dir.join(f);
+                if p.is_file() {
+                    return Some((p.to_string_lossy().into_owned(), true));
+                }
+            }
+        }
+        let preview = project.get("preview").and_then(|f| f.as_str()).map(|f| dir.join(f));
+        for p in preview.into_iter().chain(["preview.jpg", "preview.png", "preview.gif"].map(|n| dir.join(n))) {
+            if p.is_file() {
+                return Some((p.to_string_lossy().into_owned(), false));
+            }
+        }
+        None
+    }
+
+    fn for_monitor(&self, id: &str, index: usize) -> Option<(String, bool)> {
+        let by_id = self.monitors.iter().find(|(k, _, _)| k.eq_ignore_ascii_case(id));
+        let by_index = self.monitors.iter().find(|(k, _, _)| k.eq_ignore_ascii_case(&format!("Monitor{index}")));
+        by_id.or(by_index).or(self.monitors.first()).map(|(_, p, v)| (p.clone(), *v))
+    }
+}
+
+/// Is any of these programs running?
+fn process_running(names: &[&str]) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut found = false;
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
+/// Steam's game libraries (Steam's own folder, and the others listed in its libraryfolders.vdf).
+fn steam_libraries() -> Vec<std::path::PathBuf> {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let mut libs = Vec::new();
+    let mut buf = [0u16; 520];
+    let mut size = (buf.len() * 2) as u32;
+    let steam = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Valve\\Steam"), w!("SteamPath"), RRF_RT_REG_SZ, None,
+            Some(buf.as_mut_ptr() as *mut _), Some(&mut size))
+    };
+    if steam.is_ok() {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        let root = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len]).replace('/', "\\"));
+        if let Ok(vdf) = std::fs::read_to_string(root.join("steamapps").join("libraryfolders.vdf")) {
+            for line in vdf.lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("\"path\"") {
+                    let p = rest.trim().trim_matches('"').replace("\\\\", "\\");
+                    libs.push(std::path::PathBuf::from(p));
+                }
+            }
+        }
+        libs.push(root);
+    }
+    libs
+}
+
+/// Puts a web view behind all the others in its window (Glass's wallpaper layer goes under the pages).
+pub fn send_to_back(view: &WebView) {
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
+    unsafe {
+        let _ = SetWindowPos(view.hwnd(), Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+    }
+}

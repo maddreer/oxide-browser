@@ -157,6 +157,7 @@
   <button class="ri" data-p="network"><svg viewBox="0 0 24 24"><path d="M12 3l7.5 3v5.5c0 4.8-3.2 8.3-7.5 9.5-4.3-1.2-7.5-4.7-7.5-9.5V6z"/><path d="M9 12.5l2 2 4-4.5"/></svg><span class="tip">Proxy &amp; VPN</span></button>
   <button class="ri" data-p="perf"><svg viewBox="0 0 24 24"><path d="M4.5 17a8.5 8.5 0 1 1 15 0"/><path d="M12 14l4.5-4.5"/><circle cx="12" cy="14" r="1.3"/></svg><span class="tip">Performance</span></button>
   <div id="ram">…</div>
+  <button class="ri" data-p="glass"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 14l5-5M10.5 17l6.5-6.5"/></svg><span class="tip">Glass</span></button>
   <button class="ri" data-p="themes"><svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18c1.2 0 1.8-.8 1.8-1.7 0-1.1-.9-1.4-.9-2.4 0-.9.7-1.6 1.6-1.6H17a4 4 0 0 0 4-4C21 6.6 17 3 12 3z"/><circle cx="7.5" cy="11" r="1.1"/><circle cx="10" cy="7" r="1.1"/><circle cx="14.5" cy="7" r="1.1"/></svg><span class="tip">Themes</span></button>
   <button class="ri" data-p="updates"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4v4.5h-4.5"/><path d="M12 8v4.5l3 1.8"/></svg><span class="dot"></span><span class="tip">Updates</span></button>
   <div class="spacer"></div>
@@ -180,6 +181,7 @@ let data = null, panel = null, isOpen = false, openedAt = 0, poll = null, sig = 
 const PANELS = {
   network: { title: 'Proxy & VPN', sub: 'Choose how Oxide connects to the internet', render: renderNetwork },
   perf: { title: 'Performance', sub: 'Memory saver and RAM limiter', render: renderPerf, live: livePerf },
+  glass: { title: 'Glass', sub: 'See your desktop through web pages', render: renderGlass },
   themes: { title: 'Themes', sub: 'Make Oxide yours', render: renderThemes },
   updates: { title: 'Updates', sub: 'Oxide Browser keeps itself up to date', render: renderUpdates, live: liveUpdates },
 };
@@ -203,6 +205,7 @@ function signature(p) {
   if (p === 'network') return JSON.stringify(d.network);
   if (p === 'perf') return JSON.stringify([d.perf.saver, d.perf.limitMb, d.perf.hard]);
   if (p === 'themes') return JSON.stringify([d.theme, d.themes]);
+  if (p === 'glass') return JSON.stringify(d.glass);
   if (p === 'updates') return JSON.stringify([d.update.phase, d.autoUpdate, d.update.version, d.update.error]);
   return '';
 }
@@ -292,10 +295,37 @@ function livePerf() {
   movePill();
 }
 function movePill() {
-  const seg = $('saver'); if (!seg) return;
-  const on = seg.querySelector('button.on') || seg.querySelector('button[data-v=balanced]');
-  const pill = seg.querySelector('.pill');
-  pill.style.left = on.offsetLeft + 'px'; pill.style.width = on.offsetWidth + 'px';
+  document.querySelectorAll('.seg').forEach(seg => {
+    const on = seg.querySelector('button.on') || seg.querySelector('button');
+    const pill = seg.querySelector('.pill');
+    if (on && pill) { pill.style.left = on.offsetLeft + 'px'; pill.style.width = on.offsetWidth + 'px'; }
+  });
+}
+
+// ---------- Glass ----------
+function renderGlass() {
+  const g = data.glass;
+  const modes = [['off', 'Off'], ['clear', 'Clear'], ['frosted', 'Frosted']];
+  const desc = { off: 'Web pages look as they normally do.', clear: 'The white on web pages turns into clear glass: your desktop shows straight through.',
+    frosted: 'The white on web pages turns into frosted glass: your desktop shows through, blurred.' };
+  const texts = [['light', 'Light text'], ['glow', 'Dark text, glow']];
+  const dis = g.mode === 'off' ? 'disabled' : '';
+  setTimeout(movePill, 0);
+  return `
+  <div class="card">
+    <h2>🪟 Glass</h2>
+    <div class="seg" id="glassmode" style="margin-top:10px"><div class="pill"></div>${modes.map(([v, n]) => `<button data-v="${v}" class="${g.mode === v ? 'on' : ''}">${n}</button>`).join('')}</div>
+    <div class="sub" style="margin-top:8px">${desc[g.mode] || desc.off}</div>
+  </div>
+  <div class="card" style="${g.mode === 'off' ? 'opacity:.5' : ''}">
+    <h2>🔤 Text on glass</h2>
+    <div class="seg" id="glasstext" style="margin-top:10px"><div class="pill"></div>${texts.map(([v, n]) => `<button data-v="${v}" class="${g.text === v ? 'on' : ''}" ${dis}>${n}</button>`).join('')}</div>
+    <div class="sub" style="margin-top:8px">${g.text === 'glow' ? 'Text stays dark, with a white glow. Best on light wallpapers.' : 'Dark text turns light, with a soft shadow. Best on dark wallpapers.'}</div>
+    <div class="row" style="margin-top:14px"><span class="muted grow">How clear</span><span class="big-val" id="glassval">${g.clear}%</span></div>
+    <input type="range" id="glassclear" min="0" max="100" step="5" value="${g.clear}" ${dis}>
+    <div class="ticks"><span>White</span><span>Clear</span></div>
+  </div>
+  <p class="sub" style="text-align:center">Pictures, videos and coloured parts of pages stay as they are. Some sites draw their white in ways Glass can't change.</p>`;
 }
 
 // ---------- Proxy & VPN ----------
@@ -381,6 +411,17 @@ function wire() {
   on('limon', 'change', ramSave); on('hard', 'change', ramSave); on('lim', 'change', ramSave);
   on('lim', 'input', () => { $('limval').textContent = mbLabel(LIMITS[+$('lim').value]); });
   on('sleepall', 'click', () => { act('sleep_all'); const b = $('sleepall'); b.textContent = '✓ Background tabs are asleep'; setTimeout(load, 600); });
+  // Glass
+  document.querySelectorAll('#glassmode button').forEach(b => b.onclick = () => {
+    document.querySelectorAll('#glassmode button').forEach(x => x.classList.toggle('on', x === b));
+    movePill(); act('set_glass', { mode: b.dataset.v }); setTimeout(load, 250);
+  });
+  document.querySelectorAll('#glasstext button').forEach(b => b.onclick = () => {
+    document.querySelectorAll('#glasstext button').forEach(x => x.classList.toggle('on', x === b));
+    movePill(); act('set_glass', { text: b.dataset.v }); setTimeout(load, 250);
+  });
+  on('glassclear', 'input', () => { $('glassval').textContent = $('glassclear').value + '%'; act('set_glass', { clear: +$('glassclear').value }); });
+  on('glassclear', 'change', () => setTimeout(load, 250));
   // Network
   document.querySelectorAll('.mode').forEach(m => m.onclick = () => {
     document.querySelectorAll('.mode').forEach(x => x.classList.toggle('on', x === m));
