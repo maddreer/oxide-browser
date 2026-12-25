@@ -10,36 +10,42 @@
   // The top frame's messages reach Oxide like its other page messages; an iframe's reach it as that frame's.
   const send = msg => { try { webview.postMessage(JSON.stringify(msg)); } catch (e) { /* no Oxide */ } };
   const tell = (msg, transfer) => window.postMessage(Object.assign({ type: 'oxide-ai' }, msg), '*', transfer || []);
-  let buf = null, info = null, busy = 0, ctx = null;
+  // Two frame slots: the next frame goes in while Oxide still has the last one on its way.
+  let buf = null, info = null, ctx = null;
+  const sent = [0, 0];
+  let rt = 0; // average time from sending a frame to Oxide having copied it (ms)
+  const free = () => tell({ op: 'free' });
 
   // Oxide answers through here.
   Object.defineProperty(window, '__oxideAiHost', {
     value: m => {
       if (!m) return;
       if (m.op === 'state') { tell({ op: 'state', state: m.state, text: m.text }); return; }
+      if (m.op === 'took') {
+        const s = m.slot & 1;
+        if (sent[s]) { const d = performance.now() - sent[s]; rt = rt ? rt * .9 + d * .1 : d; }
+        sent[s] = 0; free(); return;
+      }
       if (m.op === 'flow' && buf && info) {
-        // The motion map can be smaller than the frame (half size at large sizes).
-        const fw = info.fw || info.w, fh = info.fh || info.h, n = fw * fh;
-        const flow = new Uint16Array(buf.slice(info.flow, info.flow + n * 8));
-        const mask = new Uint16Array(buf.slice(info.mask, info.mask + n * 2));
-        busy = 0;
+        // The motion map can be smaller than the frame (half size at large sizes); answers alternate between two places.
+        const s = m.slot & 1, fw = info.fw || info.w, fh = info.fh || info.h, n = fw * fh;
+        const fo = info.flow[s], mo = info.mask[s];
+        const flow = new Uint16Array(buf.slice(fo, fo + n * 8));
+        const mask = new Uint16Array(buf.slice(mo, mo + n * 2));
         tell({ op: 'flow', id: m.id, w: fw, h: fh, flow, mask, ms: m.ms }, [flow.buffer, mask.buffer]);
         return;
       }
-      if (m.op === 'took') { busy = 0; tell({ op: 'took', id: m.id }); return; }
-      if (m.op === 'skip' || m.op === 'cut') { busy = 0; tell({ op: m.op, id: m.id }); }
+      if (m.op === 'skip' || m.op === 'cut') tell({ op: m.op, id: m.id });
     },
   });
 
-  {
-    webview.addEventListener('sharedbufferreceived', e => {
-      let data = e.additionalData;
-      if (typeof data === 'string') { try { data = JSON.parse(data); } catch (err) { return; } }
-      if (!data || data.oxideAi !== 1) return;
-      buf = e.getBuffer(); info = data; busy = 0; ctx = null;
-      tell({ op: 'native', w: data.w, h: data.h, backend: data.backend, ms: data.ms });
-    });
-  }
+  webview.addEventListener('sharedbufferreceived', e => {
+    let data = e.additionalData;
+    if (typeof data === 'string') { try { data = JSON.parse(data); } catch (err) { return; } }
+    if (!data || data.oxideAi !== 2) return;
+    buf = e.getBuffer(); info = data; ctx = null; sent[0] = sent[1] = 0;
+    tell({ op: 'native', w: data.w, h: data.h, backend: data.backend, ms: data.ms });
+  });
 
   window.addEventListener('message', e => {
     const m = e.data;
@@ -50,16 +56,19 @@
   });
 
   function frame(id, bmp, vw, vh, fps) {
-    // One frame at a time; a stuck one is given up after a second.
-    if (!buf || !info || (busy && performance.now() - busy < 1000)) { if (bmp && bmp.close) bmp.close(); tell({ op: 'skip', id }); return; }
+    const now = performance.now();
+    // A slot whose frame was never taken is given up after a second.
+    for (const s of [0, 1]) if (sent[s] && now - sent[s] > 1000) sent[s] = 0;
+    const s = !sent[id & 1] ? id & 1 : !sent[(id + 1) & 1] ? (id + 1) & 1 : -1;
+    if (!buf || !info || s < 0) { if (bmp && bmp.close) bmp.close(); tell({ op: 'skip', id }); free(); return; }
     try {
       if (!ctx) ctx = new OffscreenCanvas(info.w, info.h).getContext('2d', { willReadFrequently: true });
       ctx.drawImage(bmp, 0, 0, info.w, info.h);
       bmp.close();
       const px = ctx.getImageData(0, 0, info.w, info.h).data;
-      new Uint8Array(buf, info.input, px.length).set(px);
-    } catch (err) { tell({ op: 'skip', id }); return; }
-    busy = performance.now();
-    send({ t: 'ai', a: 'frame', id, vw: vw | 0, vh: vh | 0, fps: +fps || 0 });
+      new Uint8Array(buf, info.input[s], px.length).set(px);
+    } catch (err) { tell({ op: 'skip', id }); free(); return; }
+    sent[s] = performance.now();
+    send({ t: 'ai', a: 'frame', id, slot: s, vw: vw | 0, vh: vh | 0, fps: +fps || 0, rt: Math.round(rt * 10) / 10, cp: Math.round((sent[s] - now) * 10) / 10 });
   }
 })();

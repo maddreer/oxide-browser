@@ -400,13 +400,18 @@ function render(refresh) {
       <div class="resnote">Working at <b>${d.size ? d.size[0] + '×' + d.size[1] : '–'}</b>${d.res === 'auto' ? ` · Auto chose <b>${esc(d.level)}</b>` : ''}${d.target ? ` · compiling ${d.target[0]}×${d.target[1]} (the current size keeps working meanwhile)` : ''}${d.srcFps ? ` · video ${d.video ? d.video[0] + '×' + d.video[1] + ' ' : ''}at ${f1(d.srcFps)} fps` : ''}${d.resizable === false ? ' · this engine has its size built in' : ''}</div>
       ${(() => { const s = d.live; if (!s || !d.srcFps) return '';
         const need = 1000 / d.srcFps, pairs = s.frames + s.skips, behind = s.total > need * 1.02 || (pairs > 4 && s.skips / pairs > .15);
-        return behind ? `<div class="resnote warn">⚠ This size can't keep up: ${f1(s.total)} ms a frame, and the video brings one every ${f1(need)} ms${pairs ? ` (${Math.round(100 * s.skips / pairs)}% of pairs missed)` : ''}. WideGlide's own smoothing fills in the frames the AI misses. ${d.res === 'auto' ? 'Auto is stepping down.' : 'Try a lower resolution or Auto.'}</div>` : ''; })()}
+        if (!behind) return '';
+        const missed = pairs ? ` (${Math.round(100 * s.skips / pairs)}% of pairs missed)` : '';
+        return s.total > need * 1.02
+          ? `<div class="resnote warn">⚠ This size can't keep up: ${f1(s.total)} ms a frame, and the video brings one every ${f1(need)} ms${missed}. WideGlide's own smoothing fills in the frames the AI misses. ${d.res === 'auto' ? 'Auto is stepping down.' : 'Try a lower resolution or Auto.'}</div>`
+          : `<div class="resnote warn">⚠ The AI is fast enough (${f1(s.total)} ms of ${f1(need)} ms), but frames reach it late${missed}: the page takes ${f1(d.pageCopy)} ms to copy one and ${f1(d.handoff)} ms to hand it to Oxide. WideGlide's own smoothing fills in meanwhile.</div>`; })()}
       <div class="sec">${live ? 'Right now' : 'Last seen (not running now)'}</div>
       <table>
         ${row('Per frame', total ? `<b>${f1(total)} ms</b>` : '–')}
       </table>${bar}
       <table>
-        ${row('Maps a second', live ? f1(st.fps) : '–')}
+        ${row('Maps a second', live ? f1(st.fps) + (d.srcFps ? ` of ${f1(d.srcFps)} frames a second` : '') : '–')}
+        ${row('Page side', live ? `copy ${f1(d.pageCopy)} ms · hand-off to Oxide ${f1(d.handoff)} ms` : '–')}
         ${row('Last 2 seconds', live ? `${st.frames} made · ${st.skips} skipped · ${st.cuts} scene cuts` : '–')}
         ${row('GPU busy', st.load == null ? '–' : `${st.load}% · memory traffic ${st.memLoad}%`)}
         ${row('Video memory', st.vramUsed == null ? '–' : `${gb(st.vramUsed)} of ${gb(st.vramTotal)}`)}

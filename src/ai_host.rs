@@ -51,6 +51,8 @@ pub struct AiState {
     /// The playing video's size and frame rate (from the page that sent the latest frame).
     pub video: Option<(u32, u32)>,
     pub src_fps: f32,
+    /// From the page: ms from sending a frame to Oxide having copied it, and ms the page spends copying one.
+    pub handoff: (f32, f32),
     /// Auto: the level it's at, when it last changed, and a level it stepped down from (not tried again for a minute).
     pub auto_level: Option<Level>,
     pub auto_changed: Option<std::time::Instant>,
@@ -106,11 +108,33 @@ impl Reply {
     }
 }
 
-/// Bytes a page's shared buffer holds at a size: the frame (RGBA), then the motion map (RGBA half floats), then
-/// the mask (half floats).
-fn layout((w, h): (usize, usize)) -> (usize, usize, usize) {
+/// Where things sit in a page's shared buffer. Two of everything: the page fills one frame slot while Oxide still
+/// has the other on its way, and Oxide writes one answer while the page may still be reading the one before, so
+/// a hand-off that takes longer than a video frame never costs a frame.
+struct Layout {
+    input: usize,
+    flow: usize,
+    mask: usize,
+}
+
+impl Layout {
+    fn input_at(&self, slot: usize) -> usize {
+        (slot & 1) * self.input
+    }
+    fn flow_at(&self, slot: usize) -> usize {
+        2 * self.input + (slot & 1) * (self.flow + self.mask)
+    }
+    fn mask_at(&self, slot: usize) -> usize {
+        self.flow_at(slot) + self.flow
+    }
+    fn total(&self) -> usize {
+        2 * (self.input + self.flow + self.mask)
+    }
+}
+
+fn layout((w, h): (usize, usize)) -> Layout {
     let (fw, fh) = ai_native::flow_size((w, h));
-    (w * h * 4, fw * fh * 8, fw * fh * 2)
+    Layout { input: w * h * 4, flow: fw * fh * 8, mask: fw * fh * 2 }
 }
 
 impl App {
@@ -144,25 +168,30 @@ impl App {
                     if let Some(fps) = msg.get("fps").and_then(Value::as_f64).filter(|f| *f > 1.0 && *f < 500.0) {
                         ai.src_fps = fps as f32;
                     }
+                    let num = |k: &str| msg.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                    ai.handoff = (num("rt"), num("cp"));
                     ai.jobs.clone()
                 };
                 // On Full, a video of another size needs RIFE at another size.
                 if video_changed {
                     self.ai_apply_level();
                 }
+                let slot = msg.get("slot").and_then(Value::as_u64).unwrap_or(0) as usize;
                 #[cfg(windows)]
                 if let (Some((buf, size)), Some(jobs)) = (self.tabs[index].ai_bufs.get(&frame), jobs.as_ref()) {
-                    let rgba = buf.bytes()[..layout(*size).0].to_vec();
+                    let l = layout(*size);
+                    let at = l.input_at(slot);
+                    let rgba = ai_native::par_to_vec(&buf.bytes()[at..at + l.input]);
                     if jobs.send(Job::Frame { key: key(tab, frame), id, rgba }).is_ok() {
-                        // The page's input memory is free again (the frame was copied): it can send the next one
-                        // right away, so pairs of neighbouring frames keep coming even when RIFE takes longer than
-                        // a frame. The pill stays up while frames come, even when the AI is behind or resizing.
-                        self.ai_tell(index, frame, json!({"op": "took", "id": id}));
+                        // The page's frame slot is free again (the frame was copied). The pill stays up while
+                        // frames come, even when the AI is behind or resizing.
+                        self.ai_tell(index, frame, json!({"op": "took", "id": id, "slot": slot}));
                         self.ai_mark_live(index, None);
                         return;
                     }
                 }
                 let _ = jobs;
+                self.ai_tell(index, frame, json!({"op": "took", "id": id, "slot": slot}));
                 self.ai_tell(index, frame, json!({"op": "skip", "id": id}));
             }
             _ => {}
@@ -334,7 +363,8 @@ impl App {
                     due
                 };
                 if write {
-                    builtin::log(&self.shared.data_dir, &format!("AI motion: {}", stats.line()));
+                    let (rt, cp) = self.shared.ai.lock().unwrap().handoff;
+                    builtin::log(&self.shared.data_dir, &format!("AI motion: {}; page: copy {cp:.1} ms, hand-off to Oxide {rt:.1} ms", stats.line()));
                 }
                 self.ai_push_details();
             }
@@ -381,14 +411,16 @@ impl App {
                 let Some(index) = self.tab_index(tab) else { return };
                 #[cfg(windows)]
                 if let Some((buf, size)) = self.tabs[index].ai_bufs.get_mut(&frame) {
-                    let (fb, lb, mb) = layout(*size);
+                    let l = layout(*size);
+                    let slot = (id & 1) as usize;
+                    let (fb, mb) = (l.flow_at(slot), l.mask_at(slot));
                     let bytes = buf.bytes_mut();
                     // Half floats as the page reads them (little-endian, as on every Windows PC): a straight copy.
                     let as_bytes = |v: &[u16]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) };
-                    if flow.len() * 2 == lb && mask.len() * 2 == mb {
-                        bytes[fb..fb + lb].copy_from_slice(as_bytes(&flow));
-                        bytes[fb + lb..fb + lb + mb].copy_from_slice(as_bytes(&mask));
-                        self.ai_tell(index, frame, json!({"op": "flow", "id": id, "ms": (ms * 10.0).round() / 10.0}));
+                    if flow.len() * 2 == l.flow && mask.len() * 2 == l.mask {
+                        ai_native::par_copy(&mut bytes[fb..fb + l.flow], as_bytes(&flow));
+                        ai_native::par_copy(&mut bytes[mb..mb + l.mask], as_bytes(&mask));
+                        self.ai_tell(index, frame, json!({"op": "flow", "id": id, "slot": slot, "ms": (ms * 10.0).round() / 10.0}));
                         self.ai_mark_live(index, Some(ms));
                         return;
                     }
@@ -423,15 +455,15 @@ impl App {
             #[cfg(windows)]
             {
                 let dims = self.shared.ai.lock().unwrap().size;
-                let (fb, lb, mb) = layout(dims);
+                let l = layout(dims);
                 let (fw, fh) = ai_native::flow_size(dims);
                 let info = json!({
-                    "oxideAi": 1, "w": dims.0, "h": dims.1, "fw": fw, "fh": fh,
-                    "input": 0, "flow": fb, "mask": fb + lb,
+                    "oxideAi": 2, "w": dims.0, "h": dims.1, "fw": fw, "fh": fh,
+                    "input": [l.input_at(0), l.input_at(1)], "flow": [l.flow_at(0), l.flow_at(1)], "mask": [l.mask_at(0), l.mask_at(1)],
                     "backend": engine, "ms": ms,
                 });
                 self.ai_drop_frame(index, frame);
-                let size = fb + lb + mb;
+                let size = l.total();
                 let tab = &self.tabs[index];
                 let made = if frame == 0 {
                     crate::win::post_shared_buffer(&tab.webview, size, &info.to_string())
@@ -682,8 +714,7 @@ impl App {
             .chain(self.others.iter().flat_map(|w| w.tabs.iter()))
             .flat_map(|t| t.ai_bufs.values())
             .fold((0, 0), |(n, b), (_, size)| {
-                let (fb, lb, mb) = layout(*size);
-                (n + 1, b + fb + lb + mb)
+                (n + 1, b + layout(*size).total())
             });
         #[cfg(not(windows))]
         let (frames, shared) = (0usize, 0usize);
@@ -715,6 +746,7 @@ impl App {
             "target": ai.target.map(|(w, h)| vec![w, h]),
             "resizable": ai.resizable,
             "srcFps": ai.src_fps,
+            "handoff": ai.handoff.0, "pageCopy": ai.handoff.1,
             "video": ai.video.map(|(w, h)| vec![w, h]),
             "levels": Level::ALL.iter().map(|l| { let (w, h) = l.size(ai.video); json!({"name": l.name(), "w": w, "h": h}) }).collect::<Vec<_>>(),
             "pack": ai_native::pack_dir(&self.shared.root_dir).to_string_lossy(),

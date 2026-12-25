@@ -776,8 +776,8 @@ impl Engine {
                 return Err("RIFE returned the wrong size".into());
             }
             use half::slice::HalfFloatSliceExt;
-            let flow = f[..4 * plane].reinterpret_cast().to_vec();
-            let mask = m[..plane].reinterpret_cast().to_vec();
+            let flow = par_to_vec::<u16>(f[..4 * plane].reinterpret_cast());
+            let mask = par_to_vec::<u16>(m[..plane].reinterpret_cast());
             self.stats[3] += t2.elapsed().as_secs_f64() * 1000.0;
             return Ok((flow, mask));
         } else {
@@ -793,11 +793,44 @@ impl Engine {
             return Err("RIFE returned the wrong size".into());
         }
         use half::slice::HalfFloatSliceExt;
-        let flow = f[..4 * plane].reinterpret_cast().to_vec();
-        let mask = m[..plane].reinterpret_cast().to_vec();
+        let flow = par_to_vec::<u16>(f[..4 * plane].reinterpret_cast());
+        let mask = par_to_vec::<u16>(m[..plane].reinterpret_cast());
         self.stats[3] += t2.elapsed().as_secs_f64() * 1000.0;
         Ok((flow, mask))
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Copies on several cores
+
+/// How many cores a big copy is spread over (up to 8; the 5950X has 16).
+fn cores() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8))
+}
+
+/// Copies `src` into `dst` (same length), spread over several cores when it's big (frames and motion maps are
+/// megabytes; one core moves them noticeably slower, and new memory is faulted in on every core at once).
+pub fn par_copy<T: Copy + Send + Sync>(dst: &mut [T], src: &[T]) {
+    let bytes = std::mem::size_of_val(src);
+    let n = cores();
+    if bytes < (2 << 20) || n < 2 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let chunk = src.len().div_ceil(n);
+    std::thread::scope(|s| {
+        for (d, c) in dst.chunks_mut(chunk).zip(src.chunks(chunk)) {
+            s.spawn(move || d.copy_from_slice(c));
+        }
+    });
+}
+
+/// A copy of `src` in new memory, made by [`par_copy`].
+pub fn par_to_vec<T: Copy + Send + Sync + Default>(src: &[T]) -> Vec<T> {
+    let mut v = vec![T::default(); src.len()];
+    par_copy(&mut v, src);
+    v
 }
 
 // ---------------------------------------------------------------------------------------------------------
