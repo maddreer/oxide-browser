@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "WideGlide",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyMurZUUdLiY4T992vYQtIZShBJuS20Y5jPsLY/RV4cviLRndtqESG/FMeNNcD2imqnC+PQBxUaZrOWvhTwDmOAx4GoYW0zVUfImrUjX+5H7dVa19HYRVEwLNAolCPC7lsUlw/0hw74ZHaNOt0heHZvqr46bVg94NTmmjCwFeeZqOtYnAnMCUOTAABtIppK2MdHS0p16gD3niXGE2peJUovWRkgHYZD3pekAx9/BdThzS2L1uJl6AjMPUX7HH8eaf/7lCB+qZUUbN9uEa5d3c0R9+WZchzWJvbphac5x2T10UPGb7gzNmWXxHG2DUPikQf25S8AVRWKqCQCs49XFAKwIDAQAB",
   "description": "Free video fill, elastic stretch, motion smoothing, glow and picture controls. No account, no tracking.",
   "minimum_chrome_version": "111",

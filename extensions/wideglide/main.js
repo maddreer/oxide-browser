@@ -19,9 +19,25 @@
 
   // ---------- settings ----------
   let saveT = 0;
-  const save = () => { clearTimeout(saveT); saveT = setTimeout(() => { try { chrome.storage.local.set({ [KEY]: S }); } catch (e) { /* extension was reloaded */ } }, 250); };
-  chrome.storage.local.get(['default', KEY]).then(r => { S = { ...DEF, ...r.default, ...r[KEY] }; refresh(); tick(); });
-  function set(patch) { Object.assign(S, patch); save(); refresh(); tick(); }
+  // The saved settings can arrive late (right after WideGlide is installed or updated). Changes made before
+  // they arrive are kept on top of them, and nothing is saved until they have arrived, so neither undoes the other.
+  let loaded = false; const early = {};
+  const save = () => { if (!loaded) return; clearTimeout(saveT); saveT = setTimeout(() => { try { chrome.storage.local.set({ [KEY]: S }); } catch (e) { /* extension was reloaded */ } }, 250); };
+  chrome.storage.local.get(['default', KEY]).then(r => {
+    S = { ...DEF, ...r.default, ...r[KEY], ...early }; loaded = true;
+    if (Object.keys(early).length) save();
+    refresh(); tick();
+  }).catch(() => {});
+  function set(patch) { Object.assign(S, patch); if (!loaded) Object.assign(early, patch); save(); refresh(); tick(); }
+  // When WideGlide is updated or removed, this copy of its script is cut off from it (and a new copy may be
+  // running): it puts the page back and stops, so there are never two panels on top of each other.
+  let dead = false;
+  const alive = () => { try { return !!chrome.runtime.id; } catch (e) { return false; } };
+  function retire() {
+    dead = true; clearInterval(ticker);
+    try { detach(); } catch (e) { /* already gone */ }
+    if (host) host.remove();
+  }
 
   // ---------- choosing the video ----------
   const area = v => { const r = v.getBoundingClientRect(); return Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0)) * Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.top, 0)); };
@@ -273,6 +289,8 @@
 
   // ---------- main loop ----------
   function tick() {
+    if (dead) return;
+    if (!alive()) { retire(); return; }
     attach(pick()); if (!video) { geo = null; hidePill(); syncHost(); return; }
     detectBars(); layout(); if (!geo) return;
     const blocked = glBlocked();
@@ -289,7 +307,7 @@
     raf = requestAnimationFrame(loop);
     try { if (engine) drawGL(now); if (glow) drawGlow(now); } catch (e) { glWhy = 'The GPU effects failed: ' + e.message; killGL(); }
   }
-  setInterval(tick, 500); addEventListener('resize', tick); document.addEventListener('fullscreenchange', () => { tick(); setTimeout(tick, 150); });
+  const ticker = setInterval(tick, 500); addEventListener('resize', tick); document.addEventListener('fullscreenchange', () => { tick(); setTimeout(tick, 150); });
   document.addEventListener('play', () => setTimeout(tick, 30), true);
 
   // ---------- panel ----------
@@ -314,7 +332,11 @@
     const root = host.attachShadow({ mode: 'open' }), sheet = new CSSStyleSheet(); sheet.replaceSync(CSS); root.adoptedStyleSheets = [sheet];
     const bind = (el, f) => { controls.push(f); return el; };
     const choice = (key, items) => h('div', { className: 'row' }, ...items.map(([v, name, tip]) => { const b = h('button', { textContent: name, title: tip || '', onclick: () => set({ [key]: v }) }); return bind(b, () => b.setAttribute('aria-pressed', S[key] === v)); }));
-    const check = (key, name) => { const i = h('input', { type: 'checkbox', onchange: () => set({ [key]: i.checked }) }); controls.push(() => { i.checked = S[key]; }); return h('label', { className: 'c' }, i, name); };
+    // The box is flipped by WideGlide itself (not left to the browser), so a click another script cancels can't
+    // leave the box and the setting disagreeing.
+    const check = (key, name) => {
+      const i = h('input', { type: 'checkbox', onclick: e => { e.preventDefault(); const v = !S[key]; setTimeout(() => set({ [key]: v }), 0); } });
+      controls.push(() => { i.checked = S[key]; }); return h('label', { className: 'c' }, i, name); };
     const slide = (key, name, min, max) => { const o = h('output'), i = h('input', { type: 'range', min, max, oninput: () => set({ [key]: +i.value }), title: 'Double-click to reset' }); i.ondblclick = () => set({ [key]: DEF[key] });
       controls.push(() => { i.value = S[key]; o.textContent = S[key]; }); return h('label', {}, name, i, o); };
     const shape = h('select', { onchange: () => set({ shape: shape.value }) }, ...[['auto', 'Automatic'], ['1.3333', '4:3'], ['1.6', '16:10'], ['1.7778', '16:9'], ['2', '18:9'], ['2.3704', '21:9'], ['3.5556', '32:9']].map(([value, textContent]) => h('option', { value, textContent })));
@@ -372,11 +394,11 @@
   }
   function hidePill() { if (!wrap) return; wrap.classList.remove('on'); if (tab) { tab = null; drop.classList.remove('on'); refresh(); } }
   const over = e => { const T = geo && geo.T; return T && e.clientX >= T.x && e.clientX <= T.x + T.w && e.clientY >= T.y && e.clientY <= T.y + T.h; };
-  addEventListener('mousemove', e => { if (video && video.offsetWidth >= 320 && over(e)) wake(); }, { passive: true, capture: true });
+  addEventListener('mousemove', e => { if (dead) return; if (video && video.offsetWidth >= 320 && over(e)) wake(); }, { passive: true, capture: true });
   // A click on the video while a menu is open just closes the menu; it does not pause the video.
-  addEventListener('click', e => { if (!open() || e.composedPath().includes(host)) return; if (over(e)) { e.preventDefault(); e.stopImmediatePropagation(); } show(null); }, true);
+  addEventListener('click', e => { if (dead || !open() || e.composedPath().includes(host)) return; if (over(e)) { e.preventDefault(); e.stopImmediatePropagation(); } show(null); }, true);
   addEventListener('keydown', e => {
-    if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey || !video) return;
+    if (dead || !e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey || !video) return;
     const f = { KeyZ: () => set({ mode: S.mode === 'fill' ? 'off' : 'fill' }), KeyX: toggle, KeyF: () => set({ fluid: !S.fluid }), KeyG: () => set({ glow: !S.glow }) }[e.code];
     if (f) { e.preventDefault(); e.stopImmediatePropagation(); f(); }
   }, true);
