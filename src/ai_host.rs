@@ -53,8 +53,6 @@ pub struct AiState {
     pub src_fps: f32,
     /// From the page: ms from sending a frame to Oxide having copied it, and ms the page spends copying one.
     pub handoff: (f32, f32),
-    /// How the page copies frames (webgl, videoframe or canvas).
-    pub copy_path: String,
     /// Auto: the level it's at, when it last changed, and a level it stepped down from (not tried again for a minute).
     pub auto_level: Option<Level>,
     pub auto_changed: Option<std::time::Instant>,
@@ -172,9 +170,6 @@ impl App {
                     }
                     let num = |k: &str| msg.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32;
                     ai.handoff = (num("rt"), num("cp"));
-                    if let Some(p) = msg.get("path").and_then(Value::as_str).filter(|p| *p != ai.copy_path) {
-                        ai.copy_path = p.to_string();
-                    }
                     ai.jobs.clone()
                 };
                 // On Full, a video of another size needs RIFE at another size.
@@ -368,8 +363,8 @@ impl App {
                     due
                 };
                 if write {
-                    let ((rt, cp), how) = { let ai = self.shared.ai.lock().unwrap(); (ai.handoff, ai.copy_path.clone()) };
-                    builtin::log(&self.shared.data_dir, &format!("AI motion: {}; page: copy {cp:.1} ms ({how}), hand-off to Oxide {rt:.1} ms", stats.line()));
+                    let (rt, cp) = self.shared.ai.lock().unwrap().handoff;
+                    builtin::log(&self.shared.data_dir, &format!("AI motion: {}; page: copy {cp:.1} ms, hand-off to Oxide {rt:.1} ms", stats.line()));
                 }
                 self.ai_push_details();
             }
@@ -593,9 +588,7 @@ impl App {
                 "title": format!("Preparing TensorRT for RTX on your {gpu}. The first time takes a little while."),
             }),
             AiStatus::Ready(engine, _, _) if live.is_some() => {
-                let (run_ms, mapping) = live.unwrap_or((0.0, false));
-                // What a map really costs (pairs overlap on the card), once the engine has measured it.
-                let ms = ai.stats.as_ref().filter(|(t, _)| t.elapsed().as_secs() < 5).map_or(run_ms, |(_, s)| s.per_map());
+                let (ms, mapping) = live.unwrap_or((0.0, false));
                 if mapping {
                     json!({
                         "text": format!("AI motion \u{25CF} {ms:.0} ms"), "pct": -1, "kind": "live",
@@ -634,8 +627,7 @@ impl App {
             }
             let cur = ai.auto_level.unwrap_or(Level::High);
             let fps = if ai.src_fps > 1.0 { ai.src_fps } else { 30.0 };
-            // What a map costs has to fit between video frames, with a little room to spare.
-            let budget = 1000.0 / fps * 0.85;
+            let budget = 1000.0 / fps * 0.7;
             let skipped = st.skips as f32 / (st.frames + st.skips).max(1) as f32;
             let px = |l: Level| { let (w, h) = l.size(ai.video); (w * h) as f32 };
             // The ladder Auto climbs: smallest to largest, never larger than the video itself (Full), and no two
@@ -649,12 +641,12 @@ impl App {
                 // Larger than the video (High for a small video): down to the video's own size.
                 None => next = ladder.last().copied(),
                 Some(idx) => {
-                    if (st.per_map() > budget || skipped > 0.15) && idx > 0 {
+                    if (st.total() > budget || skipped > 0.15) && idx > 0 {
                         ai.auto_no_up = Some((cur, now));
                         next = Some(ladder[idx - 1]);
                     } else if idx + 1 < ladder.len() {
                         let up = ladder[idx + 1];
-                        let cost = st.per_map() * px(up) / px(cur).max(1.0);
+                        let cost = st.total() * px(up) / px(cur).max(1.0);
                         if cost < budget * 0.75 && !blocked(up, &ai) {
                             next = Some(up);
                         }
@@ -668,7 +660,7 @@ impl App {
             next
         };
         if let Some(l) = next {
-            builtin::log(&self.shared.data_dir, &format!("AI motion: Auto picks {} ({:.1} ms a map now)", l.name(), st.per_map()));
+            builtin::log(&self.shared.data_dir, &format!("AI motion: Auto picks {} ({:.1} ms a frame now)", l.name(), st.total()));
             self.ai_apply_level();
         }
     }
@@ -729,7 +721,7 @@ impl App {
         let setting = self.shared.store.lock().unwrap().settings.ai_res.clone();
         let level = ai.level(&setting);
         let stats = |s: &ai_native::Stats| json!({
-            "prep": s.prep, "inputs": s.inputs, "model": s.model, "out": s.out, "total": s.per_map(), "run": s.total(), "runners": s.runners,
+            "prep": s.prep, "inputs": s.inputs, "model": s.model, "out": s.out, "total": s.total(),
             "fps": s.fps, "frames": s.frames, "skips": s.skips, "cuts": s.cuts,
             "load": s.load.map(|(g, _)| g), "memLoad": s.load.map(|(_, m)| m),
             "vramUsed": s.vram.map(|(u, _)| u), "vramTotal": s.vram.map(|(_, t)| t),
@@ -741,11 +733,7 @@ impl App {
             "gpu": gpu.map(|g| g.name.clone()),
             "cc": gpu.map(|g| format!("{}.{}", g.cc.0, g.cc.1)),
             "cuda": gpu.map(|g| format!("{}.{}", g.cuda_driver / 1000, (g.cuda_driver % 1000) / 10)),
-            "model": format!(
-                "RIFE 4.25 lite, half precision, {}x{}{}, two TensorRT engines (two pairs at once)",
-                ai.size.0, ai.size.1,
-                if ai.size.0 * ai.size.1 > 1920 * 1152 { ", coarse grid (scale ½) as players use for 1440p and 4K, half-size motion map" } else if ai.size.0 * ai.size.1 > 1280 * 768 { ", half-size motion map" } else { "" }
-            ),
+            "model": format!("RIFE 4.25 lite, half precision, {}x{}, one TensorRT engine", ai.size.0, ai.size.1),
             "placement": ai.placement.clone(),
             "warm": ai.warm_ms,
             "live": fresh.as_ref().map(stats),
@@ -758,7 +746,7 @@ impl App {
             "target": ai.target.map(|(w, h)| vec![w, h]),
             "resizable": ai.resizable,
             "srcFps": ai.src_fps,
-            "handoff": ai.handoff.0, "pageCopy": ai.handoff.1, "copyPath": ai.copy_path,
+            "handoff": ai.handoff.0, "pageCopy": ai.handoff.1,
             "video": ai.video.map(|(w, h)| vec![w, h]),
             "levels": Level::ALL.iter().map(|l| { let (w, h) = l.size(ai.video); json!({"name": l.name(), "w": w, "h": h}) }).collect::<Vec<_>>(),
             "pack": ai_native::pack_dir(&self.shared.root_dir).to_string_lossy(),

@@ -383,8 +383,7 @@ function render(refresh) {
     const row = (k, v) => `<tr><td>${k}</td><td>${v}</td></tr>`;
     const parts = [['prep', '#6aa0ff', 'frame in (CPU)'], ['inputs', '#9b7bff', 'inputs (CPU)'], ['model', '#7ee2a1', 'model (GPU)'], ['out', '#e6c27a', 'answer out (CPU)']];
     const total = st.total || 0;
-    const run = st.run || total;
-    const bar = run ? `<div class="bar">${parts.map(([k, c]) => `<i style="width:${(100 * (st[k] || 0) / run).toFixed(1)}%;background:${c}"></i>`).join('')}</div>
+    const bar = total ? `<div class="bar">${parts.map(([k, c]) => `<i style="width:${(100 * (st[k] || 0) / total).toFixed(1)}%;background:${c}"></i>`).join('')}</div>
       <div class="legend">${parts.map(([k, c, n]) => `<b style="background:${c}"></b>${n} ${f1(st[k])}`).join('')}</div>` : '';
     root.innerHTML = `<div class="head">AI motion · stats for nerds</div><div class="ai">
       <div class="st ${d.state === 'ready' ? 'ok' : d.state === 'webgpu' ? 'webgpu' : ''}">${esc(d.status)}</div>
@@ -408,11 +407,11 @@ function render(refresh) {
           : `<div class="resnote warn">⚠ The AI is fast enough (${f1(s.total)} ms of ${f1(need)} ms), but frames reach it late${missed}: the page takes ${f1(d.pageCopy)} ms to copy one and ${f1(d.handoff)} ms to hand it to Oxide. WideGlide's own smoothing fills in meanwhile.</div>`; })()}
       <div class="sec">${live ? 'Right now' : 'Last seen (not running now)'}</div>
       <table>
-        ${row('Per map', total ? `<b>${f1(total)} ms</b>${st.runners > 1 ? ` · ${st.runners} pairs on the card at once, each run ${f1(run)} ms:` : ''}` : '–')}
+        ${row('Per frame', total ? `<b>${f1(total)} ms</b>` : '–')}
       </table>${bar}
       <table>
         ${row('Maps a second', live ? f1(st.fps) + (d.srcFps ? ` of ${f1(d.srcFps)} frames a second` : '') : '–')}
-        ${row('Page side', live ? `copy ${f1(d.pageCopy)} ms${d.copyPath ? ` (${esc(d.copyPath)})` : ''} · hand-off to Oxide ${f1(d.handoff)} ms` : '–')}
+        ${row('Page side', live ? `copy ${f1(d.pageCopy)} ms · hand-off to Oxide ${f1(d.handoff)} ms` : '–')}
         ${row('Last 2 seconds', live ? `${st.frames} made · ${st.skips} skipped · ${st.cuts} scene cuts` : '–')}
         ${row('GPU busy', st.load == null ? '–' : `${st.load}% · memory traffic ${st.memLoad}%`)}
         ${row('Video memory', st.vramUsed == null ? '–' : `${gb(st.vramUsed)} of ${gb(st.vramTotal)}`)}

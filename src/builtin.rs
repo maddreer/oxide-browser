@@ -34,7 +34,6 @@ const WIDEGLIDE_FILES: &[(&str, &[u8])] = &[
     // The same model in half precision for Oxide's native engine (TensorRT for RTX), for any size: it takes the two
     // frames as bytes and gives back the motion map as half floats, doing the conversions on the GPU.
     ("ai/rife_native_any.onnx", include_bytes!("../extensions/wideglide/ai/rife_native_any.onnx")),
-    ("ai/rife_native_any_half.onnx", include_bytes!("../extensions/wideglide/ai/rife_native_any_half.onnx")),
     // The same with 1280 x 768 built in: the fallback if TensorRT refuses the one for every size.
     ("ai/rife_native.onnx", include_bytes!("../extensions/wideglide/ai/rife_native.onnx")),
 ];
@@ -107,7 +106,7 @@ mod tests {
 
     #[test]
     fn version_comes_from_the_manifest() {
-        assert_eq!(wideglide_version(), "1.2.15");
+        assert_eq!(wideglide_version(), "1.2.16");
     }
 
     #[test]
@@ -115,7 +114,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("oxide-builtin-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let dir = ensure_wideglide(&root).unwrap();
-        assert!(dir.ends_with("builtin/wideglide/1.2.15") || dir.ends_with("builtin\\wideglide\\1.2.15"));
+        assert!(dir.ends_with("builtin/wideglide/1.2.16") || dir.ends_with("builtin\\wideglide\\1.2.16"));
         assert!(dir.join("main.js").is_file());
         assert!(dir.join("ai").join("rife_flow.onnx").is_file());
         // The two halves come back as one file, byte for byte.
