@@ -109,7 +109,8 @@ impl Reply {
 /// Bytes a page's shared buffer holds at a size: the frame (RGBA), then the motion map (RGBA half floats), then
 /// the mask (half floats).
 fn layout((w, h): (usize, usize)) -> (usize, usize, usize) {
-    (w * h * 4, w * h * 8, w * h * 2)
+    let (fw, fh) = ai_native::flow_size((w, h));
+    (w * h * 4, fw * fh * 8, fw * fh * 2)
 }
 
 impl App {
@@ -418,8 +419,9 @@ impl App {
             {
                 let dims = self.shared.ai.lock().unwrap().size;
                 let (fb, lb, mb) = layout(dims);
+                let (fw, fh) = ai_native::flow_size(dims);
                 let info = json!({
-                    "oxideAi": 1, "w": dims.0, "h": dims.1,
+                    "oxideAi": 1, "w": dims.0, "h": dims.1, "fw": fw, "fh": fh,
                     "input": 0, "flow": fb, "mask": fb + lb,
                     "backend": engine, "ms": ms,
                 });

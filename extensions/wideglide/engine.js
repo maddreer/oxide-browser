@@ -138,7 +138,7 @@ void main(){ vec2 p=vec2(uv.x,1.-uv.y); vec2 q;
     // pair on screen is frames[0] -> frames[1] while RIFE works on frames[1] -> frames[2].
     setAI(ai) {
       if (ai === this.ai) return;
-      this.ai = ai; this.count = 0; this.size = [0, 0]; this.freeFlow(); this.freeAI();
+      this.ai = ai; this.count = 0; this.size = [0, 0]; this.freeFlow(); this.freeAI(); this.fbFor = 0;
       this.frames.forEach(t => this.gl.deleteTexture(t));
       this.frames = ai ? [this.tex(), this.tex(), this.tex()] : [this.tex(), this.tex()];
       this.times = ai ? [0, 0, 0] : [0, 0]; this.ids = [0, 0, 0]; this.seq = 0; this.flowReady = false;
@@ -168,9 +168,22 @@ void main(){ vec2 p=vec2(uv.x,1.-uv.y); vec2 q;
       const d = this.times[1] - this.times[0];
       return this.count >= 3 && d > 0.004 && d < 0.13;
     }
+    // WideGlide's own motion for the pair on screen, made once per pair and only when the AI has no map for it.
+    fallbackFlow() {
+      const want = this.ids[1]; if (this.fbFor === want) return this.fbOk;
+      this.fbFor = want; this.fbOk = false;
+      const dt = this.times[1] - this.times[0]; if (!(dt > .004 && dt < .13) || !this.hasFloat) return false;
+      if (!this.all) { this.allocFlow(...this.size); this.lumaIds = [0, 0]; }
+      // The older frame's luma is usually the one made for the newer frame of the previous pair.
+      if (this.lumaIds[1] === this.ids[0]) { this.luma.reverse(); this.lumaIds = [this.ids[0], 0]; }
+      if (this.lumaIds[0] !== this.ids[0]) { this.makeLuma(0); this.lumaIds[0] = this.ids[0]; }
+      this.makeLuma(1); this.lumaIds[1] = this.ids[1];
+      this.flow(this.luma[0], this.luma[1], 'f'); this.flow(this.luma[1], this.luma[0], 'g');
+      return (this.fbOk = true);
+    }
     pushAI(source, w, h, mediaTime, wantFlow) {
       const gl = this.gl;
-      if (w !== this.size[0] || h !== this.size[1]) { this.size = [w, h]; this.count = 0; this.freeAI(); this.freeFlow(); }
+      if (w !== this.size[0] || h !== this.size[1]) { this.size = [w, h]; this.count = 0; this.freeAI(); this.freeFlow(); this.fbFor = 0; }
       this.frames.push(this.frames.shift()); this.times.push(this.times.shift()); this.ids.push(this.ids.shift());
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.frames[2]);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
@@ -200,9 +213,15 @@ void main(){ vec2 p=vec2(uv.x,1.-uv.y); vec2 q;
       if (this.ai) {
         src = this.frames[t >= 1.5 || this.count < 3 ? 2 : t < .5 ? 0 : 1];
         const r = this.aiTex.get(this.ids[1]);
-        if (r && t < 1.5 && this.count >= 3) {
-          this.draw('interpai', INTERP_AI, this.mid || (this.mid = this.tex(...this.size, gl.RGBA8)), ...this.size, { A: this.frames[0], B: this.frames[1], F: r.f, M: r.m, t: Math.max(0, Math.min(1, t)) });
-          src = this.mid;
+        if (t < 1.5 && this.count >= 3) {
+          if (r) {
+            this.draw('interpai', INTERP_AI, this.mid || (this.mid = this.tex(...this.size, gl.RGBA8)), ...this.size, { A: this.frames[0], B: this.frames[1], F: r.f, M: r.m, t: Math.max(0, Math.min(1, t)) });
+            src = this.mid;
+          } else if (this.fallbackFlow()) {
+            // No AI map for this pair (the AI fell behind, or a size change): WideGlide's own motion instead of a jump.
+            this.draw('interp', INTERP, this.mid, ...this.size, { A: this.frames[0], B: this.frames[1], F: this.lv[0].f, G: this.lv[0].g, fs: this.fs, t: Math.max(0, Math.min(1, t)) });
+            src = this.mid;
+          }
         }
         this.draw('final', FINAL, null, c.width, c.height, { A: src, res: [c.width, c.height], spx: [1 / this.size[0], 1 / this.size[1]], ...v });
         return;

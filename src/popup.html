@@ -39,6 +39,7 @@
   .ai .seg button.now:not([aria-pressed="true"]) { border-color: #4f8a64; }
   .ai .seg button:disabled { opacity: .4; cursor: default; }
   .ai .resnote { color: #8f92a0; font-size: 11.5px; line-height: 1.35; }
+  .ai .resnote.warn { color: #f0b45a; margin-top: 4px; }
   .head { color: #8f92a0; font-size: 11px; padding: 6px 10px 3px; text-transform: uppercase; letter-spacing: .05em; }
   .dot { width: 12px; height: 12px; border-radius: 50%; flex: none; }
   input[type=text] { width: 100%; height: 34px; background: #121317; color: #e7e8ec; border: 1px solid #3a3d48; border-radius: 8px;
@@ -397,6 +398,9 @@ function render(refresh) {
       <div class="seg">${[['auto', 'Auto', 'adapts']].concat((d.levels || []).slice().reverse().map(l => [l.name, l.name[0].toUpperCase() + l.name.slice(1), `${l.w}×${l.h}`])).map(([v, n, sub]) =>
         `<button data-res="${v}" aria-pressed="${d.res === v}" class="${v === d.level && d.res === 'auto' ? 'now' : ''}" ${d.resizable === false && v !== 'auto' && v !== 'high' ? 'disabled' : ''}>${n}<small>${sub}</small></button>`).join('')}</div>
       <div class="resnote">Working at <b>${d.size ? d.size[0] + '×' + d.size[1] : '–'}</b>${d.res === 'auto' ? ` · Auto chose <b>${esc(d.level)}</b>` : ''}${d.target ? ` · compiling ${d.target[0]}×${d.target[1]} (the current size keeps working meanwhile)` : ''}${d.srcFps ? ` · video ${d.video ? d.video[0] + '×' + d.video[1] + ' ' : ''}at ${f1(d.srcFps)} fps` : ''}${d.resizable === false ? ' · this engine has its size built in' : ''}</div>
+      ${(() => { const s = d.live; if (!s || !d.srcFps) return '';
+        const need = 1000 / d.srcFps, pairs = s.frames + s.skips, behind = s.total > need * 1.02 || (pairs > 4 && s.skips / pairs > .15);
+        return behind ? `<div class="resnote warn">⚠ This size can't keep up: ${f1(s.total)} ms a frame, and the video brings one every ${f1(need)} ms${pairs ? ` (${Math.round(100 * s.skips / pairs)}% of pairs missed)` : ''}. WideGlide's own smoothing fills in the frames the AI misses. ${d.res === 'auto' ? 'Auto is stepping down.' : 'Try a lower resolution or Auto.'}</div>` : ''; })()}
       <div class="sec">${live ? 'Right now' : 'Last seen (not running now)'}</div>
       <table>
         ${row('Per frame', total ? `<b>${f1(total)} ms</b>` : '–')}

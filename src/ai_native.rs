@@ -298,6 +298,12 @@ pub fn gpu_load() -> Option<(u32, u32)> {
 // ---------------------------------------------------------------------------------------------------------
 // Sizes
 
+/// The size of the motion map RIFE sends back for a working size: above High it comes back at half size (four
+/// times less to move; RIFE's motion is smooth, so it differs from the full-size map by about 0.01 pixel).
+pub fn flow_size((w, h): (usize, usize)) -> (usize, usize) {
+    if w * h > W * H { (w / 2, h / 2) } else { (w, h) }
+}
+
 /// How large a picture RIFE works at. Larger finds finer motion and costs more GPU time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
@@ -680,7 +686,7 @@ impl Engine {
 
     /// A new frame from page `key`: `rgba` is w x h x 4 bytes, top row first. Frames must be numbered in order;
     /// a frame that doesn't follow the previous one (or is another size) only starts a new pair.
-    pub fn frame(&mut self, key: u64, id: u32, rgba: &[u8]) -> Result<Outcome, String> {
+    pub fn frame(&mut self, key: u64, id: u32, rgba: Vec<u8>) -> Result<Outcome, String> {
         let t_prep = Instant::now();
         let bytes = self.w * self.h * 4;
         if rgba.len() != bytes {
@@ -689,13 +695,13 @@ impl Engine {
             self.skips += 1;
             return Ok(Outcome::Skip);
         }
-        let cur = rgba.to_vec();
+        let cur = rgba;
         let Some((prev_id, prev)) = self.prev.remove(&key) else {
             self.prev.insert(key, (id, cur));
             self.skips += 1;
             return Ok(Outcome::Skip);
         };
-        if prev_id.wrapping_add(1) != id {
+        if prev_id.wrapping_add(1) != id || prev.len() != bytes {
             self.prev.insert(key, (id, cur));
             self.skips += 1;
             return Ok(Outcome::Skip);
@@ -726,7 +732,9 @@ impl Engine {
     /// both made on the GPU in the form WideGlide draws from.
     fn run(&mut self, a: &[u8], b: &[u8]) -> Result<(Vec<u16>, Vec<u16>), String> {
         let (w, h) = (self.w, self.h);
-        let plane = w * h;
+        let (fw, fh) = if self.resizable { flow_size((w, h)) } else { (w, h) };
+        let plane = fw * fh;
+        let (flow_name, mask_name) = if (fw, fh) == (w, h) { ("flow16", "mask16") } else { ("flowh16", "maskh16") };
         let e = |e: ort::Error| e.to_string();
         let t0 = Instant::now();
         let shape = [1usize, h, w, 4];
@@ -739,8 +747,25 @@ impl Engine {
             let gy = ort::value::TensorRef::from_array_view(([1usize, 1, h, 1], &g.gy[..])).map_err(e)?;
             let px = ort::value::TensorRef::from_array_view(([1usize, 1, 1, 1], &g.px[..])).map_err(e)?;
             let py = ort::value::TensorRef::from_array_view(([1usize, 1, 1, 1], &g.py[..])).map_err(e)?;
+            // Only the outputs used are fetched from the GPU.
+            let options = ort::session::RunOptions::new()
+                .map_err(e)?
+                .with_outputs(ort::session::OutputSelector::no_default().with(flow_name).with(mask_name));
             t1 = Instant::now();
-            self.session.run(ort::inputs!["a" => ta, "b" => tb, "gx" => gx, "gy" => gy, "px" => px, "py" => py]).map_err(e)?
+            let out = self.session.run_with_options(ort::inputs!["a" => ta, "b" => tb, "gx" => gx, "gy" => gy, "px" => px, "py" => py], &options).map_err(e)?;
+            let t2 = Instant::now();
+            self.stats[1] += (t1 - t0).as_secs_f64() * 1000.0;
+            self.stats[2] += (t2 - t1).as_secs_f64() * 1000.0;
+            let (_, f) = out[flow_name].try_extract_tensor::<half::f16>().map_err(e)?;
+            let (_, m) = out[mask_name].try_extract_tensor::<half::f16>().map_err(e)?;
+            if f.len() < 4 * plane || m.len() < plane {
+                return Err("RIFE returned the wrong size".into());
+            }
+            use half::slice::HalfFloatSliceExt;
+            let flow = f[..4 * plane].reinterpret_cast().to_vec();
+            let mask = m[..plane].reinterpret_cast().to_vec();
+            self.stats[3] += t2.elapsed().as_secs_f64() * 1000.0;
+            return Ok((flow, mask));
         } else {
             t1 = Instant::now();
             self.session.run(ort::inputs!["a" => ta, "b" => tb]).map_err(e)?
@@ -854,7 +879,7 @@ pub fn spawn(pack: PathBuf, model: PathBuf, fallback: PathBuf, cache: PathBuf, s
                     }
                 }
                 for (key, (id, rgba)) in latest {
-                    match engine.frame(key, id, &rgba) {
+                    match engine.frame(key, id, rgba) {
                         Ok(Outcome::Flow { flow, mask, ms }) => send(Reply::Flow { key, id, flow, mask, ms }),
                         Ok(Outcome::Skip) => send(Reply::Skip { key, id }),
                         Ok(Outcome::Cut) => send(Reply::Cut { key, id }),
@@ -919,15 +944,15 @@ mod tests {
         let (w, h) = Level::Medium.size(None);
         let mut e = Engine::new(rt.clone(), &dir.join("rife_native_any.onnx"), None, w, h).unwrap();
         assert!(e.resizable);
-        assert!(matches!(e.frame(1, 1, &pic(w, h, 0, 0)).unwrap(), Outcome::Skip));
-        let Outcome::Flow { flow, mask, .. } = e.frame(1, 2, &pic(w, h, 8, 4)).unwrap() else { panic!("no flow") };
+        assert!(matches!(e.frame(1, 1, pic(w, h, 0, 0)).unwrap(), Outcome::Skip));
+        let Outcome::Flow { flow, mask, .. } = e.frame(1, 2, pic(w, h, 8, 4)).unwrap() else { panic!("no flow") };
         assert_eq!((flow.len(), mask.len()), (w * h * 4, w * h));
         let avg = average_motion(&flow, w, h);
         eprintln!("medium: {avg:?}");
         assert!((avg[0] + 4.0).abs() < 1.0 && (avg[1] + 2.0).abs() < 1.0 && (avg[2] - 4.0).abs() < 1.0 && (avg[3] - 2.0).abs() < 1.0, "{avg:?}");
         // A cut is spotted.
         let noise: Vec<u8> = (0..w * h * 4).map(|i| ((i * 2654435761usize) >> 13) as u8).collect();
-        assert!(matches!(e.frame(1, 3, &noise).unwrap(), Outcome::Cut));
+        assert!(matches!(e.frame(1, 3, noise).unwrap(), Outcome::Cut));
         // Another size, compiled in the background while the current one keeps working.
         let (lw, lh) = Level::Low.size(None);
         assert!(e.start_resize(lw, lh));
@@ -939,18 +964,35 @@ mod tests {
         };
         assert_eq!(done.unwrap(), (lw, lh));
         // A frame at the old size is only skipped.
-        assert!(matches!(e.frame(1, 4, &pic(w, h, 0, 0)).unwrap(), Outcome::Skip));
-        assert!(matches!(e.frame(1, 5, &pic(lw, lh, 0, 0)).unwrap(), Outcome::Skip));
-        let Outcome::Flow { flow, .. } = e.frame(1, 6, &pic(lw, lh, 8, 4)).unwrap() else { panic!("no flow at low") };
+        assert!(matches!(e.frame(1, 4, pic(w, h, 0, 0)).unwrap(), Outcome::Skip));
+        assert!(matches!(e.frame(1, 5, pic(lw, lh, 0, 0)).unwrap(), Outcome::Skip));
+        let Outcome::Flow { flow, .. } = e.frame(1, 6, pic(lw, lh, 8, 4)).unwrap() else { panic!("no flow at low") };
         let avg = average_motion(&flow, lw, lh);
         eprintln!("low: {avg:?}");
         assert!((avg[0] + 4.0).abs() < 1.5 && (avg[2] - 4.0).abs() < 1.5, "{avg:?}");
+        // Above High the motion map comes back at half size, in half-size pixels.
+        let (bw, bh) = (1536, 896);
+        assert!(e.start_resize(bw, bh));
+        let done = loop {
+            if let Some(d) = e.poll_resize() {
+                break d;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(done.unwrap(), (bw, bh));
+        assert_eq!(flow_size((bw, bh)), (768, 448));
+        let _ = e.frame(1, 7, pic(bw, bh, 0, 0)).unwrap();
+        let Outcome::Flow { flow, mask, .. } = e.frame(1, 8, pic(bw, bh, 8, 4)).unwrap() else { panic!("no flow at 1536x896") };
+        assert_eq!((flow.len(), mask.len()), (768 * 448 * 4, 768 * 448));
+        let avg = average_motion(&flow, 768, 448);
+        eprintln!("1536x896, half-size map: {avg:?}");
+        assert!((avg[0] + 2.0).abs() < 1.0 && (avg[2] - 2.0).abs() < 1.0, "{avg:?}");
         // The fixed-size model (the fallback) still works.
         let mut f = Engine::new(rt, &dir.join("rife_native.onnx"), None, W, H).unwrap();
         f.resizable = false;
         assert!(!f.start_resize(640, 384));
-        let _ = f.frame(2, 1, &pic(W, H, 0, 0)).unwrap();
-        assert!(matches!(f.frame(2, 2, &pic(W, H, 8, 4)).unwrap(), Outcome::Flow { .. }));
+        let _ = f.frame(2, 1, pic(W, H, 0, 0)).unwrap();
+        assert!(matches!(f.frame(2, 2, pic(W, H, 8, 4)).unwrap(), Outcome::Flow { .. }));
     }
 
     #[test]

@@ -18,11 +18,12 @@
       if (!m) return;
       if (m.op === 'state') { tell({ op: 'state', state: m.state, text: m.text }); return; }
       if (m.op === 'flow' && buf && info) {
-        const n = info.w * info.h;
+        // The motion map can be smaller than the frame (half size at large sizes).
+        const fw = info.fw || info.w, fh = info.fh || info.h, n = fw * fh;
         const flow = new Uint16Array(buf.slice(info.flow, info.flow + n * 8));
         const mask = new Uint16Array(buf.slice(info.mask, info.mask + n * 2));
         busy = 0;
-        tell({ op: 'flow', id: m.id, w: info.w, h: info.h, flow, mask, ms: m.ms }, [flow.buffer, mask.buffer]);
+        tell({ op: 'flow', id: m.id, w: fw, h: fh, flow, mask, ms: m.ms }, [flow.buffer, mask.buffer]);
         return;
       }
       if (m.op === 'skip' || m.op === 'cut') { busy = 0; tell({ op: m.op, id: m.id }); }
