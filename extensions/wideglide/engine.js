@@ -44,6 +44,15 @@ void main(){
  vec4 m=(texture(A,a)*wa+texture(B,b)*wb)/(wa+wb);
  vec4 still=mix(texture(A,uv),texture(B,uv),t);
  o=vec4(mix(still,m,smoothstep(.02,.25,max(ca,cb))).rgb,1.); }`;
+  // AI motion (experimental): RIFE's motion map at the halfway point (F: motion to the earlier frame in .xy and to
+  // the later one in .zw, in pixels of the map) and blend mask (M), stretched to any moment t, as in RIFE.
+  const INTERP_AI = H + `uniform sampler2D A,B,F,M; uniform float t;
+void main(){
+ if(t<=.001){o=texture(A,uv);return;} if(t>=.999){o=texture(B,uv);return;}
+ vec2 s=1./vec2(textureSize(F,0)); vec4 f=texture(F,uv);
+ vec2 a=uv+f.xy*s*(2.*t), b=uv+f.zw*s*(2.*(1.-t));
+ float m=texture(M,uv).r, wa=(1.-t)*m+1e-4*(1.-t), wb=t*(1.-m)+1e-4*t;
+ o=vec4(((texture(A,a)*wa+texture(B,b)*wb)/(wa+wb)).rgb,1.); }`;
   // out: canvas pixels -> picture. rect = where the whole frame lands, act = visible part of the frame (uv).
   const FINAL = H + `uniform sampler2D A; uniform vec2 res,spx; uniform vec4 rect,act; uniform vec2 bend; uniform int elastic;
 uniform float light,shadows,contrast,vib,sharp,pop;
@@ -72,6 +81,7 @@ void main(){ vec2 p=vec2(uv.x,1.-uv.y); vec2 q;
       this.vao = gl.createVertexArray(); gl.bindVertexArray(this.vao);
       this.fb = gl.createFramebuffer(); this.progs = {};
       this.frames = [this.tex(), this.tex()]; this.times = [0, 0]; this.count = 0; this.size = [0, 0]; this.flowReady = false;
+      this.ai = null; this.aiTex = new Map(); this.ids = [0, 0, 0]; this.seq = 0;
     }
     prog(name, src) {
       if (this.progs[name]) return this.progs[name];
@@ -106,7 +116,7 @@ void main(){ vec2 p=vec2(uv.x,1.-uv.y); vec2 q;
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
     mip(t) { const gl = this.gl; gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, t); gl.generateMipmap(gl.TEXTURE_2D); }
-    freeFlow() { if (this.all) for (const t of this.all) this.gl.deleteTexture(t); this.all = null; this.mid = null; }
+    freeFlow() { if (this.all) for (const t of this.all) this.gl.deleteTexture(t); else if (this.mid) this.gl.deleteTexture(this.mid); this.all = null; this.mid = null; }
     allocFlow(w, h) {
       const gl = this.gl; this.freeFlow();
       const fw = Math.min(480, w), fh = Math.max(32, Math.round(fw * h / w)); this.fs = [fw, fh];
@@ -123,9 +133,52 @@ void main(){ vec2 p=vec2(uv.x,1.-uv.y); vec2 q;
         this.draw('median', MEDIAN, L[key], L.w, L.h, { P: L.raw }); }
       this.mip(this.lv[0][key]);
     }
+    // ---- AI motion (experimental) ----
+    // With an AI helper attached, three frames are kept and the picture runs one more source frame late: the
+    // pair on screen is frames[0] -> frames[1] while RIFE works on frames[1] -> frames[2].
+    setAI(ai) {
+      if (ai === this.ai) return;
+      this.ai = ai; this.count = 0; this.size = [0, 0]; this.freeFlow(); this.freeAI();
+      this.frames.forEach(t => this.gl.deleteTexture(t));
+      this.frames = ai ? [this.tex(), this.tex(), this.tex()] : [this.tex(), this.tex()];
+      this.times = ai ? [0, 0, 0] : [0, 0]; this.ids = [0, 0, 0]; this.seq = 0; this.flowReady = false;
+    }
+    freeAI() { if (this.aiTex) for (const r of this.aiTex.values()) { this.gl.deleteTexture(r.f); this.gl.deleteTexture(r.m); } this.aiTex = new Map(); }
+    // RIFE's answer for the pair that ends with frame `id`.
+    aiResult(id, w, h, flow, mask) {
+      const gl = this.gl; if (!this.ai) return;
+      let r = this.aiTex.get(id);
+      if (!r) {
+        // Reuse the textures of the oldest answer once there are three.
+        if (this.aiTex.size >= 3) { const [old, tex] = this.aiTex.entries().next().value; this.aiTex.delete(old); r = tex; }
+        else r = { f: this.tex(w, h, gl.RGBA16F), m: this.tex(w, h, gl.R16F), w, h };
+        if (r.w !== w || r.h !== h) { gl.deleteTexture(r.f); gl.deleteTexture(r.m); r = { f: this.tex(w, h, gl.RGBA16F), m: this.tex(w, h, gl.R16F), w, h }; }
+        this.aiTex.set(id, r);
+      }
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, r.f); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.FLOAT, flow);
+      gl.bindTexture(gl.TEXTURE_2D, r.m); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RED, gl.FLOAT, mask);
+    }
+    // Times for the clock in main.js: the pair a -> b goes on screen at `start` (the newest frame's time).
+    timing() { const n = this.times.length; return this.ai ? { a: this.times[0], b: this.times[1], start: this.times[2] } : { a: this.times[0], b: this.times[1], start: this.times[n - 1] }; }
+    canInterp() {
+      if (!this.ai) return this.flowReady;
+      const d = this.times[1] - this.times[0];
+      return this.count >= 3 && d > 0.004 && d < 0.13;
+    }
+    pushAI(source, w, h, mediaTime, wantFlow) {
+      const gl = this.gl;
+      if (w !== this.size[0] || h !== this.size[1]) { this.size = [w, h]; this.count = 0; this.freeAI(); this.freeFlow(); }
+      this.frames.push(this.frames.shift()); this.times.push(this.times.shift()); this.ids.push(this.ids.shift());
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.frames[2]);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      this.times[2] = mediaTime; this.ids[2] = ++this.seq; this.count++;
+      if (wantFlow) this.ai.send(source, this.seq);
+    }
     // source: video/canvas. mediaTime in seconds. Throws SecurityError when the site forbids reading the video.
     push(source, w, h, mediaTime, wantFlow) {
       const gl = this.gl; wantFlow = wantFlow && this.hasFloat;
+      if (this.ai) return this.pushAI(source, w, h, mediaTime, wantFlow);
       if (w !== this.size[0] || h !== this.size[1]) { this.size = [w, h]; this.count = 0; this.freeFlow(); }
       this.frames.reverse(); this.times.reverse(); if (this.all) this.luma.reverse();
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.frames[1]);
@@ -138,9 +191,20 @@ void main(){ vec2 p=vec2(uv.x,1.-uv.y); vec2 q;
       if (this.count > 1 && dt > 0.004 && dt < 0.13) { if (!had || !this.lumaOk) this.makeLuma(0); this.flow(this.luma[0], this.luma[1], 'f'); this.flow(this.luma[1], this.luma[0], 'g'); this.flowReady = true; }
       this.lumaOk = true;
     }
-    // t: 0 = previous frame, 1 = newest frame
+    // t: 0 = previous frame, 1 = newest frame. With AI motion: 0..1 runs frames[0] -> frames[1], and 2 means the
+    // newest frame (paused or seeking: show what's really there).
     render(t, v) {
       if (!this.count) return; const gl = this.gl, c = this.canvas; let src = this.frames[1];
+      if (this.ai) {
+        src = this.frames[t >= 1.5 || this.count < 3 ? 2 : t < .5 ? 0 : 1];
+        const r = this.aiTex.get(this.ids[1]);
+        if (r && t < 1.5 && this.count >= 3) {
+          this.draw('interpai', INTERP_AI, this.mid || (this.mid = this.tex(...this.size, gl.RGBA8)), ...this.size, { A: this.frames[0], B: this.frames[1], F: r.f, M: r.m, t: Math.max(0, Math.min(1, t)) });
+          src = this.mid;
+        }
+        this.draw('final', FINAL, null, c.width, c.height, { A: src, res: [c.width, c.height], spx: [1 / this.size[0], 1 / this.size[1]], ...v });
+        return;
+      }
       if (this.flowReady && t < .999) {
         this.draw('interp', INTERP, this.mid, ...this.size, { A: this.frames[0], B: this.frames[1], F: this.lv[0].f, G: this.lv[0].g, fs: this.fs, t: Math.max(0, t) });
         src = this.mid;

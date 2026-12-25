@@ -49,6 +49,12 @@ unknown publisher because the installer isn't code-signed.
   Comes with Oxide, nothing to install; switch it off in Settings > Video enhancer (that disables it and keeps its
   settings). Each version is written once to its own folder (`builtin\wideglide\<version>` in Oxide's data folder)
   and loaded at startup; an update loads the new folder and removes the old copy. Problems go to `oxide.log`.
+- **Experimental: AI motion**: Settings > Experimental > AI motion (WideGlide), off by default. Smooth motion's
+  in-between frames come from RIFE, an AI frame-interpolation model, running on the graphics card through WebGPU,
+  for less ghosting. The picture runs one more video frame behind than normal smooth motion. If the card can't run
+  it, WideGlide falls back to its normal smooth motion. RIFE (MIT) is by hzwer (github.com/hzwer/ECCV2022-RIFE),
+  the ONNX export is from vs-mlrt, and it runs in ONNX Runtime Web (MIT, Microsoft); see
+  `extensions/wideglide/ai/NOTICE.txt`.
 - **Dark mode for every site**: one switch in the side bar's Glass & Dark panel. Sites with a dark theme of their own
   switch to it; light sites without one get their white turned dark grey and their text made light (pictures and
   colours stay as they are).

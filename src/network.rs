@@ -76,7 +76,7 @@ mod tests {
     #[test]
     fn default_is_system_proxy_with_smartscreen() {
         let s = Settings::default();
-        assert_eq!(browser_args(&s), "--disable-features=msWebOOUI,msPdfOOUI");
+        assert_eq!(browser_args(&s), "--disable-features=msWebOOUI,msPdfOOUI --autoplay-policy=document-user-activation-required");
     }
 
     #[test]

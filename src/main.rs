@@ -113,6 +113,14 @@ fn youtube_flag_js(off: bool) -> String {
     format!("window.__oxideYtOff = {off};")
 }
 
+/// Tells WideGlide (in every frame of a page) whether the experimental AI motion is on. WideGlide's content
+/// script reads `data-oxide-ai-motion` on the page's root element.
+fn ai_motion_js(on: bool) -> String {
+    format!(
+        "(function f(){{var d=document.documentElement;if(!d){{return setTimeout(f,0);}}if({on})d.dataset.oxideAiMotion='1';else delete d.dataset.oxideAiMotion;}})();"
+    )
+}
+
 enum UserEvent {
     /// A message from a window's toolbar (tabs, address bar, buttons).
     Toolbar(tao::window::WindowId, String),
@@ -1874,6 +1882,7 @@ impl App {
 
         let youtube_off = self.shared.store.lock().unwrap().youtube_blocking_off();
         let glass = glass_cfg(&self.shared.store.lock().unwrap().settings);
+        let ai_motion = self.shared.store.lock().unwrap().settings.ai_motion;
         let skip_protocol = cfg!(target_os = "linux") && self.context.is_custom_protocol_registered("oxide");
         let builder = {
             let p_ipc = self.proxy.clone();
@@ -1897,6 +1906,7 @@ impl App {
                 .with_initialization_script_for_main_only(NETFLIX_JS, true)
                 .with_initialization_script_for_main_only(glass_cfg_js(&glass), true)
                 .with_initialization_script_for_main_only(GLASS_JS, true)
+                .with_initialization_script_for_main_only(ai_motion_js(ai_motion), false)
                 .with_background_color(glass_page_background(&glass.0))
                 .with_initialization_script_for_main_only(PASSWORDS_JS, true)
                 .with_initialization_script_for_main_only(AUTOFILL_JS, true)
@@ -4754,6 +4764,21 @@ impl App {
                 sync_wideglide(&self.toolbar, &self.shared.data_dir, on);
                 self.reload_internal_pages("settings");
             }
+            "set_ai_motion" => {
+                let on = msg.get("on").and_then(Value::as_bool).unwrap_or(false);
+                {
+                    let mut st = store.lock().unwrap();
+                    st.settings.ai_motion = on;
+                    st.save_settings();
+                }
+                // Open pages switch straight away (their main frame; embedded players on their next load).
+                let js = ai_motion_js(on);
+                self.for_all_windows(|app| {
+                    for tab in &app.tabs {
+                        let _ = tab.webview.evaluate_script(&js);
+                    }
+                });
+            }
             "set_autoplay" => {
                 {
                     let mut st = store.lock().unwrap();
@@ -5330,6 +5355,12 @@ impl App {
                 }
                 if !started && !self.tabs[index].private {
                     self.save_session();
+                }
+                // A tab's start-up scripts keep the AI motion setting from when the tab was made, so tell each
+                // loaded page the current one.
+                if !started && is_web_page(&url) {
+                    let on = self.shared.store.lock().unwrap().settings.ai_motion;
+                    let _ = self.tabs[index].webview.evaluate_script(&ai_motion_js(on));
                 }
                 // The site's remembered zoom (or 100% for sites without one).
                 if !started && is_web_page(&url) {

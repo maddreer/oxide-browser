@@ -21,6 +21,16 @@ const WIDEGLIDE_FILES: &[(&str, &[u8])] = &[
     ("icon48.png", include_bytes!("../extensions/wideglide/icon48.png")),
     ("icon128.png", include_bytes!("../extensions/wideglide/icon128.png")),
     ("README.txt", include_bytes!("../extensions/wideglide/README.txt")),
+    // Experimental AI motion: RIFE (MIT, by hzwer) running in ONNX Runtime Web (MIT, Microsoft).
+    ("ai/ai.html", include_bytes!("../extensions/wideglide/ai/ai.html")),
+    ("ai/ai.js", include_bytes!("../extensions/wideglide/ai/ai.js")),
+    ("ai/NOTICE.txt", include_bytes!("../extensions/wideglide/ai/NOTICE.txt")),
+    ("ai/ort.all.min.js", include_bytes!("../extensions/wideglide/ai/ort.all.min.js")),
+    ("ai/ort-wasm-simd-threaded.jsep.mjs", include_bytes!("../extensions/wideglide/ai/ort-wasm-simd-threaded.jsep.mjs")),
+    // Stored in two halves (each under 25 MB); joined back into one file when the folder is written.
+    ("ai/ort-wasm-simd-threaded.jsep.wasm.part1", include_bytes!("../extensions/wideglide/ai/ort-wasm-simd-threaded.jsep.wasm.part1")),
+    ("ai/ort-wasm-simd-threaded.jsep.wasm.part2", include_bytes!("../extensions/wideglide/ai/ort-wasm-simd-threaded.jsep.wasm.part2")),
+    ("ai/rife_flow.onnx", include_bytes!("../extensions/wideglide/ai/rife_flow.onnx")),
 ];
 
 /// The name WideGlide's manifest gives, as WebView2 reports it.
@@ -51,7 +61,20 @@ pub fn ensure_wideglide(data_dir: &Path) -> std::io::Result<PathBuf> {
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp)?;
     for (name, bytes) in WIDEGLIDE_FILES {
-        fs::write(tmp.join(name), bytes)?;
+        // "x.part1", "x.part2", ... are written one after another into "x".
+        let (name, append) = match name.rsplit_once(".part") {
+            Some((whole, n)) if n.parse::<u32>().is_ok() => (whole, n != "1"),
+            _ => (*name, false),
+        };
+        let path = tmp.join(name);
+        if let Some(sub) = path.parent() {
+            fs::create_dir_all(sub)?;
+        }
+        if append {
+            fs::OpenOptions::new().append(true).open(&path)?.write_all(bytes)?;
+        } else {
+            fs::write(path, bytes)?;
+        }
     }
     fs::rename(&tmp, &dir)?;
     Ok(dir)
@@ -78,7 +101,7 @@ mod tests {
 
     #[test]
     fn version_comes_from_the_manifest() {
-        assert_eq!(wideglide_version(), "1.1.0");
+        assert_eq!(wideglide_version(), "1.2.0");
     }
 
     #[test]
@@ -86,8 +109,15 @@ mod tests {
         let root = std::env::temp_dir().join(format!("oxide-builtin-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let dir = ensure_wideglide(&root).unwrap();
-        assert!(dir.ends_with("builtin/wideglide/1.1.0") || dir.ends_with("builtin\\wideglide\\1.1.0"));
+        assert!(dir.ends_with("builtin/wideglide/1.2.0") || dir.ends_with("builtin\\wideglide\\1.2.0"));
         assert!(dir.join("main.js").is_file());
+        assert!(dir.join("ai").join("rife_flow.onnx").is_file());
+        // The two halves come back as one file, byte for byte.
+        let wasm = fs::read(dir.join("ai").join("ort-wasm-simd-threaded.jsep.wasm")).unwrap();
+        let mut whole = include_bytes!("../extensions/wideglide/ai/ort-wasm-simd-threaded.jsep.wasm.part1").to_vec();
+        whole.extend_from_slice(include_bytes!("../extensions/wideglide/ai/ort-wasm-simd-threaded.jsep.wasm.part2"));
+        assert_eq!(wasm, whole);
+        assert!(!dir.join("ai").join("ort-wasm-simd-threaded.jsep.wasm.part1").exists());
         // A file changed after loading must not be rewritten (WebView2 would drop the extension).
         fs::write(dir.join("main.js"), b"changed").unwrap();
         ensure_wideglide(&root).unwrap();

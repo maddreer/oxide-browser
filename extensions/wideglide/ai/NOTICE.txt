@@ -1,0 +1,7 @@
+WideGlide AI motion (experimental) uses:
+
+- RIFE (Real-Time Intermediate Flow Estimation), model v4.25 lite, by Zhewei Huang (hzwer) and contributors,
+  MIT License: https://github.com/hzwer/Practical-RIFE
+  ONNX export from vs-mlrt (https://github.com/AmusementClub/vs-mlrt, external-models release), trimmed by
+  WideGlide to output only the motion map ("flow") and blend mask ("mask").
+- ONNX Runtime Web 1.31.1 by Microsoft, MIT License: https://github.com/microsoft/onnxruntime

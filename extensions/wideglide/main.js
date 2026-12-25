@@ -110,7 +110,42 @@
   const layerCSS = 'position:absolute;left:0;top:0;margin:0;padding:0;border:0;max-width:none;max-height:none;min-width:0;min-height:0;pointer-events:none;transform:none;';
 
   // ---------- GPU picture ----------
-  function killGL() { if (engine) { engine.destroy(); engine = null; } }
+  function killGL() { if (engine) { engine.destroy(); engine = null; } killAI(); }
+
+  // ---------- AI motion (experimental; switched on in Oxide's Settings > Experimental) ----------
+  // RIFE runs on the GPU in a hidden WideGlide page (ai/ai.html); it gets each new frame and sends back the
+  // motion map that the engine draws the in-between frames from. Oxide marks pages with data-oxide-ai-motion.
+  let ai = null, aiFailed = '';
+  const aiWanted = () => document.documentElement.dataset.oxideAiMotion === '1' && S.fluid && S.fluidAmt > 0;
+  function killAI() { if (ai) { if (engine) engine.setAI(null); ai.destroy(); ai = null; } }
+  function makeAI() {
+    const frame = document.createElement('iframe'), ch = new MessageChannel();
+    frame.src = chrome.runtime.getURL('ai/ai.html');
+    frame.setAttribute('aria-hidden', 'true'); frame.tabIndex = -1;
+    frame.style.cssText = 'position:fixed;left:-20px;top:-20px;width:1px;height:1px;opacity:0;pointer-events:none;border:0;';
+    const h = { ready: false, state: 'AI motion: starting…', ms: 0, frame,
+      send(src, id) {
+        if (!h.ready) return;
+        createImageBitmap(src, { resizeWidth: 640, resizeHeight: 384, resizeQuality: 'low' })
+          .then(bmp => ch.port1.postMessage({ type: 'frame', id, bmp }, [bmp])).catch(() => {});
+      },
+      destroy() { try { ch.port1.close(); } catch (e) { /* already closed */ } frame.remove(); } };
+    ch.port1.onmessage = e => {
+      const m = e.data; if (!m || ai !== h) return;
+      if (m.type === 'ready') { h.ready = true; h.state = 'AI motion on'; }
+      else if (m.type === 'flow') { h.ms = h.ms ? h.ms * .9 + m.ms * .1 : m.ms; if (engine && engine.ai === h) engine.aiResult(m.id, m.w, m.h, m.flow, m.mask); }
+      else if (m.type === 'error') { aiFailed = 'AI motion could not run: ' + m.message; killAI(); }
+    };
+    frame.addEventListener('load', () => { try { frame.contentWindow.postMessage({ type: 'wideglide-ai' }, '*', [ch.port2]); } catch (e) { aiFailed = 'AI motion could not start.'; killAI(); } });
+    (document.body || document.documentElement).appendChild(frame);
+    return h;
+  }
+  function syncAI() {
+    if (!engine) return;
+    const want = aiWanted() && !aiFailed && engine.hasFloat;
+    if (want && (!ai || !ai.frame.isConnected)) { if (ai) killAI(); ai = makeAI(); engine.setAI(ai); }
+    else if (!want && ai) killAI();
+  }
   function ensureGL() {
     if (engine) { if (engine.canvas.previousElementSibling !== video) video.after(engine.canvas); return true; }
     const c = document.createElement('canvas'); c.style.cssText = layerCSS + 'display:block;visibility:hidden;';
@@ -135,10 +170,12 @@
   function drawGL(now) {
     const c = engine.canvas, g = geo, w = Math.round(g.T.w * g.dpr), h = Math.round(g.T.h * g.dpr);
     if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
-    let t = 1;
-    if (engine.flowReady && !video.paused && clockOff !== null) {   // shown one source frame late, so the in-between is known
-      const rate = video.playbackRate || 1, [a, b] = engine.times;
-      t = clamp((now - clockOff - b * 1000 / rate) / ((b - a) * 1000 / rate), 0, 1) * S.fluidAmt / 100;
+    syncAI();
+    let t = engine.ai ? 2 : 1;
+    // Shown one source frame late (two with AI motion), so the in-between is known.
+    if (engine.canInterp() && !video.paused && clockOff !== null) {
+      const rate = video.playbackRate || 1, { a, b, start } = engine.timing();
+      t = clamp((now - clockOff - start * 1000 / rate) / ((b - a) * 1000 / rate), 0, 1) * S.fluidAmt / 100;
     }
     engine.render(t, { rect: g.rect, act: g.act, bend: g.bend, elastic: g.elastic, light: S.light / 200, contrast: S.contrast / 200,
       shadows: S.shadows / 100, vib: S.vib / 100, sharp: S.sharp / 100, pop: S.pop / 100 });
@@ -289,7 +326,9 @@
   function status(blocked) {
     if (!open()) return; let s = `${video.videoWidth}\u00d7${video.videoHeight}`, warn = false;
     if (blocked && needsGL()) { s = blocked; warn = true; }
-    else if (S.fluid) { const f = srcDt ? Math.round(1 / srcDt * (video.playbackRate || 1)) : 0; if (engine && !engine.hasFloat) { s = 'This graphics card cannot run smooth motion.'; warn = true; } else if (f) s += f >= hz * .9 ? `, already ${f} fps on a ${hz} Hz screen` : `, ${f} fps smoothed to ${hz} Hz`; }
+    else if (S.fluid) { const f = srcDt ? Math.round(1 / srcDt * (video.playbackRate || 1)) : 0; if (engine && !engine.hasFloat) { s = 'This graphics card cannot run smooth motion.'; warn = true; } else if (f) s += f >= hz * .9 ? `, already ${f} fps on a ${hz} Hz screen` : `, ${f} fps smoothed to ${hz} Hz`;
+      if (ai) s += `. ${ai.state}${ai.ms ? ` (RIFE, ${Math.round(ai.ms)} ms a frame)` : ''}`;
+      else if (aiFailed && document.documentElement.dataset.oxideAiMotion === '1') { s += '. ' + aiFailed; warn = true; } }
     if (S.mode !== 'off' && zoomMode() === 'off') s += '. Screen mode starts in full screen.';
     stat.textContent = s; stat.classList.toggle('warn', warn);
   }

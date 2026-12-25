@@ -91,6 +91,8 @@ pub struct Settings {
     pub dark_all: bool,
     /// The built-in video enhancer, WideGlide (off disables the extension; it stays installed).
     pub wideglide: bool,
+    /// Experimental: WideGlide's smooth motion draws its in-between frames with RIFE, an AI model, on the GPU.
+    pub ai_motion: bool,
 }
 
 /// A container: tabs in it have their own cookies and sign-ins, separate from other tabs.
@@ -155,6 +157,7 @@ impl Default for Settings {
             glass_dark: true,
             dark_all: false,
             wideglide: true,
+            ai_motion: false,
         }
     }
 }

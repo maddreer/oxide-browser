@@ -554,6 +554,15 @@ fn settings(ctx: &PageContext) -> String {
      Shortcuts: Alt+Shift+Z fill, Alt+Shift+X settings, Alt+Shift+F smooth motion, Alt+Shift+G glow.
      Turning it off keeps your WideGlide settings for when you turn it back on. Reload open video pages after switching.</p>
 </div>
+<h2>Experimental</h2>
+<div class="card">
+  <label><input type="checkbox" id="aimotion" {ai_motion}> AI motion (WideGlide)</label>
+  <p class="muted">WideGlide's smooth motion draws its in-between frames with RIFE, an AI frame-interpolation model, on your
+     graphics card (WebGPU), instead of its quick built-in guesswork. Less ghosting around moving things, but it uses
+     the GPU harder and the picture runs one more frame behind the sound's timing than usual. Turn on Motion in
+     WideGlide's bar (Alt+Shift+F); its settings show whether AI motion is running and how long each frame takes.
+     If the card can't run it, WideGlide quietly goes back to normal smooth motion. Off by default.</p>
+</div>
 <h2>On startup</h2>
 <div class="card">
   <label style="display:block; margin:4px 0"><input type="radio" name="startup" value="restore" {restore_on}> Continue where you left off</label>
@@ -720,11 +729,13 @@ fn settings(ctx: &PageContext) -> String {
         yt_state = if ctx.store.youtube_blocking_off() { "<b>off</b>" } else { "<span class=\"ok\">on</span>" },
         autoplay = if s.block_autoplay { "checked" } else { "" },
         wideglide = if s.wideglide { "checked" } else { "" },
+        ai_motion = if s.ai_motion { "checked" } else { "" },
     );
     let script = r#"
 document.getElementById('ab').addEventListener('change', e => act('set_adblock', {on: e.target.checked}));
 document.getElementById('autoplay').addEventListener('change', e => act('set_autoplay', {on: e.target.checked}));
 document.getElementById('wideglide').addEventListener('change', e => act('set_wideglide', {on: e.target.checked}));
+document.getElementById('aimotion').addEventListener('change', e => act('set_ai_motion', {on: e.target.checked}));
 document.querySelectorAll('input[name=startup]').forEach(r => r.addEventListener('change', e => act('set_restore', {on: e.target.value === 'restore'})));
 const ramSave = () => act('set_ram_limit', {mb: +document.getElementById('ramlimit').value, hard: document.getElementById('ramhard').checked});
 document.getElementById('ramlimit').addEventListener('change', ramSave);
