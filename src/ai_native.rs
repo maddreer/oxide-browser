@@ -686,6 +686,20 @@ impl Engine {
 
     /// A new frame from page `key`: `rgba` is w x h x 4 bytes, top row first. Frames must be numbered in order;
     /// a frame that doesn't follow the previous one (or is another size) only starts a new pair.
+    /// Whether the page's previous frame is `id` already.
+    pub fn has_prev(&self, key: u64, id: u32) -> bool {
+        self.prev.get(&key).map_or(false, |(p, _)| *p == id)
+    }
+
+    /// Keeps a frame as the first of the next pair without running RIFE for it.
+    pub fn keep(&mut self, key: u64, id: u32, rgba: Vec<u8>) {
+        if rgba.len() == self.w * self.h * 4 {
+            self.prev.insert(key, (id, rgba));
+        } else {
+            self.prev.remove(&key);
+        }
+    }
+
     pub fn frame(&mut self, key: u64, id: u32, rgba: Vec<u8>) -> Result<Outcome, String> {
         let t_prep = Instant::now();
         let bytes = self.w * self.h * 4;
@@ -857,12 +871,13 @@ pub fn spawn(pack: PathBuf, model: PathBuf, fallback: PathBuf, cache: PathBuf, s
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
-                // Only the newest frame of each page matters: drop older ones still waiting.
+                // When the engine is behind, only the newest pair of each page matters: the newest frame and the
+                // one just before it (kept as the pair's first frame, without running RIFE for it).
                 let mut jobs = vec![job];
                 while let Ok(more) = rx.try_recv() {
                     jobs.push(more);
                 }
-                let mut latest: HashMap<u64, (u32, Vec<u8>)> = HashMap::new();
+                let mut latest: HashMap<u64, Vec<(u32, Vec<u8>)>> = HashMap::new();
                 for job in jobs {
                     match job {
                         Job::Forget { key } => {
@@ -871,14 +886,30 @@ pub fn spawn(pack: PathBuf, model: PathBuf, fallback: PathBuf, cache: PathBuf, s
                         }
                         Job::Resize { w, h } => wanted = Some((w, h)),
                         Job::Frame { key, id, rgba } => {
-                            if let Some((old, _)) = latest.insert(key, (id, rgba)) {
+                            let list = latest.entry(key).or_default();
+                            list.push((id, rgba));
+                            if list.len() > 2 {
+                                let (old, _) = list.remove(0);
                                 engine.skips += 1;
                                 send(Reply::Skip { key, id: old });
                             }
                         }
                     }
                 }
-                for (key, (id, rgba)) in latest {
+                for (key, mut list) in latest {
+                    let Some((id, rgba)) = list.pop() else { continue };
+                    if let Some((first, first_rgba)) = list.pop() {
+                        if first.wrapping_add(1) == id && !engine.has_prev(key, first) {
+                            engine.keep(key, first, first_rgba);
+                            send(Reply::Skip { key, id: first });
+                        } else {
+                            match engine.frame(key, first, first_rgba) {
+                                Ok(Outcome::Flow { flow, mask, ms }) => send(Reply::Flow { key, id: first, flow, mask, ms }),
+                                Ok(Outcome::Cut) => send(Reply::Cut { key, id: first }),
+                                _ => send(Reply::Skip { key, id: first }),
+                            }
+                        }
+                    }
                     match engine.frame(key, id, rgba) {
                         Ok(Outcome::Flow { flow, mask, ms }) => send(Reply::Flow { key, id, flow, mask, ms }),
                         Ok(Outcome::Skip) => send(Reply::Skip { key, id }),

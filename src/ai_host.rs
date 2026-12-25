@@ -154,7 +154,10 @@ impl App {
                 if let (Some((buf, size)), Some(jobs)) = (self.tabs[index].ai_bufs.get(&frame), jobs.as_ref()) {
                     let rgba = buf.bytes()[..layout(*size).0].to_vec();
                     if jobs.send(Job::Frame { key: key(tab, frame), id, rgba }).is_ok() {
-                        // The pill stays up while the page sends frames, even when the AI is behind or resizing.
+                        // The page's input memory is free again (the frame was copied): it can send the next one
+                        // right away, so pairs of neighbouring frames keep coming even when RIFE takes longer than
+                        // a frame. The pill stays up while frames come, even when the AI is behind or resizing.
+                        self.ai_tell(index, frame, json!({"op": "took", "id": id}));
                         self.ai_mark_live(index, None);
                         return;
                     }

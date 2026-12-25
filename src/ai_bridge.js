@@ -26,6 +26,7 @@
         tell({ op: 'flow', id: m.id, w: fw, h: fh, flow, mask, ms: m.ms }, [flow.buffer, mask.buffer]);
         return;
       }
+      if (m.op === 'took') { busy = 0; tell({ op: 'took', id: m.id }); return; }
       if (m.op === 'skip' || m.op === 'cut') { busy = 0; tell({ op: m.op, id: m.id }); }
     },
   });

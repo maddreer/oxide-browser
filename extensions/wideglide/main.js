@@ -142,6 +142,7 @@
     if (m.op === 'state') { native.state = m.state === 'preparing' || m.state === 'idle' ? 'preparing' : 'none'; native.text = m.text || ''; }
     else if (m.op === 'native') Object.assign(native, { state: 'ready', w: m.w, h: m.h, backend: m.backend, ms: m.ms, text: '' });
     else if (ai && ai.native) {
+      if (m.op === 'took' || m.op === 'skip' || m.op === 'cut') ai.inflight = 0;
       if (m.op === 'flow') { ai.ms = ai.ms ? ai.ms * .9 + m.ms * .1 : m.ms; if (engine && engine.ai === ai) engine.aiResult(m.id, m.w, m.h, m.flow, m.mask); }
     }
   });
@@ -155,10 +156,13 @@
     const h = { native: true, ready: true, ms: 0, frame: { isConnected: true },
       get state() { return `AI motion on (${native.backend}`; },
       send(src, id) {
+        // One frame on its way at a time (a big frame takes a while to copy): a page that falls behind skips
+        // frames instead of piling up 4K pictures until it locks up. A lost answer is given up after a second.
+        const now = performance.now(); if (h.inflight && now - h.inflight < 1000) return; h.inflight = now;
         // The video's own size and frame rate go along: Oxide picks the size RIFE works at from them.
         const vw = src.videoWidth || 0, vh = src.videoHeight || 0, fps = srcDt ? (src.playbackRate || 1) / srcDt : 0;
         createImageBitmap(src, { resizeWidth: native.w, resizeHeight: native.h, resizeQuality: 'low' })
-          .then(bmp => window.postMessage({ type: 'oxide-ai-page', op: 'frame', id, bmp, vw, vh, fps }, '*', [bmp])).catch(() => {});
+          .then(bmp => window.postMessage({ type: 'oxide-ai-page', op: 'frame', id, bmp, vw, vh, fps }, '*', [bmp])).catch(() => { h.inflight = 0; });
       },
       destroy() { window.postMessage({ type: 'oxide-ai-page', op: 'bye' }, '*'); native.state = 'unknown'; } };
     return h;
