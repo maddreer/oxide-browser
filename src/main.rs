@@ -281,7 +281,7 @@ struct Tab {
     ai_live: Option<(std::time::Instant, f32)>,
     ai_pushed: Option<std::time::Instant>,
     #[cfg(windows)]
-    ai_bufs: std::collections::HashMap<u32, win::SharedBuffer>,
+    ai_bufs: std::collections::HashMap<u32, (win::SharedBuffer, (usize, usize))>,
 }
 
 /// A colored, named group of tabs that can be folded up.
@@ -3675,7 +3675,7 @@ impl App {
                 let gid = msg.get("group").and_then(Value::as_u64).map(|v| v as u32);
                 let a = s("a");
                 // Most choices close the menu; editing a group's name or color keeps it open.
-                let closes = !matches!(a.as_str(), "group_set" | "profile_add" | "profile_remove" | "ts_close" | "zoom_in" | "zoom_out" | "zoom_reset" | "perm_set" | "container_rule" | "sb_set");
+                let closes = !matches!(a.as_str(), "group_set" | "profile_add" | "profile_remove" | "ts_close" | "zoom_in" | "zoom_out" | "zoom_reset" | "perm_set" | "container_rule" | "sb_set" | "ai_res");
                 if closes {
                     self.hide_popup();
                 }
@@ -3929,6 +3929,7 @@ impl App {
                     // Glass: the wallpaper layer has loaded and wants to know where it is.
                     "glass_ready" => self.position_glass_backdrop(),
                     // SponsorBlock on/off and which kinds of segment to skip (YouTube chip menu).
+                    "ai_res" => self.ai_set_res(&s("res")),
                     "sb_set" => {
                         let on = msg.get("on").and_then(Value::as_bool).unwrap_or(true);
                         let cats: Vec<String> = msg.get("cats").and_then(Value::as_array).map(|a| {

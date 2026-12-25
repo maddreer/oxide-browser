@@ -93,6 +93,8 @@ pub struct Settings {
     pub wideglide: bool,
     /// Experimental: WideGlide's smooth motion draws its in-between frames with RIFE, an AI model, on the GPU.
     pub ai_motion: bool,
+    /// The size the native AI motion works at: "auto", "full", "high", "medium" or "low".
+    pub ai_res: String,
 }
 
 /// A container: tabs in it have their own cookies and sign-ins, separate from other tabs.
@@ -158,6 +160,7 @@ impl Default for Settings {
             dark_all: false,
             wideglide: true,
             ai_motion: false,
+            ai_res: "auto".into(),
         }
     }
 }

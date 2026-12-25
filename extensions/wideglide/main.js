@@ -155,8 +155,10 @@
     const h = { native: true, ready: true, ms: 0, frame: { isConnected: true },
       get state() { return `AI motion on (${native.backend}`; },
       send(src, id) {
+        // The video's own size and frame rate go along: Oxide picks the size RIFE works at from them.
+        const vw = src.videoWidth || 0, vh = src.videoHeight || 0, fps = srcDt ? (src.playbackRate || 1) / srcDt : 0;
         createImageBitmap(src, { resizeWidth: native.w, resizeHeight: native.h, resizeQuality: 'low' })
-          .then(bmp => window.postMessage({ type: 'oxide-ai-page', op: 'frame', id, bmp }, '*', [bmp])).catch(() => {});
+          .then(bmp => window.postMessage({ type: 'oxide-ai-page', op: 'frame', id, bmp, vw, vh, fps }, '*', [bmp])).catch(() => {});
       },
       destroy() { window.postMessage({ type: 'oxide-ai-page', op: 'bye' }, '*'); native.state = 'unknown'; } };
     return h;

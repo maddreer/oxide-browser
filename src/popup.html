@@ -29,7 +29,16 @@
   .ai .legend b:first-child { margin-left: 0; }
   .ai .path { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: #b9bcc8; word-break: break-all; }
   .ai .sec { color: #8f92a0; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; margin: 10px 0 2px; }
-  .ai button { margin-top: 10px; }
+  .ai button.btn { margin-top: 10px; }
+  .ai .seg { display: flex; gap: 4px; margin: 4px 0 4px; }
+  .ai .seg button { flex: 1; height: 40px; border: 1px solid #3a3d48; border-radius: 8px; background: #1f2128; color: #c9cbd3;
+    font: 600 12px "Segoe UI", system-ui, sans-serif; cursor: pointer; line-height: 1.15; padding: 0 2px; }
+  .ai .seg button small { display: block; font-weight: 400; font-size: 10px; color: #8f92a0; }
+  .ai .seg button:hover { filter: brightness(1.2); }
+  .ai .seg button[aria-pressed="true"] { background: #2b3f7a; border-color: #5b8cff; color: #fff; }
+  .ai .seg button.now:not([aria-pressed="true"]) { border-color: #4f8a64; }
+  .ai .seg button:disabled { opacity: .4; cursor: default; }
+  .ai .resnote { color: #8f92a0; font-size: 11.5px; line-height: 1.35; }
   .head { color: #8f92a0; font-size: 11px; padding: 6px 10px 3px; text-transform: uppercase; letter-spacing: .05em; }
   .dot { width: 12px; height: 12px; border-radius: 50%; flex: none; }
   input[type=text] { width: 100%; height: 34px; background: #121317; color: #e7e8ec; border: 1px solid #3a3d48; border-radius: 8px;
@@ -384,6 +393,10 @@ function render(refresh) {
         ${row('Placement', esc(d.placement || '–'))}
         ${row('First run', d.warm ? f1(d.warm) + ' ms' : '–')}
       </table>
+      <div class="sec">Resolution</div>
+      <div class="seg">${[['auto', 'Auto', 'adapts']].concat((d.levels || []).slice().reverse().map(l => [l.name, l.name[0].toUpperCase() + l.name.slice(1), `${l.w}×${l.h}`])).map(([v, n, sub]) =>
+        `<button data-res="${v}" aria-pressed="${d.res === v}" class="${v === d.level && d.res === 'auto' ? 'now' : ''}" ${d.resizable === false && v !== 'auto' && v !== 'high' ? 'disabled' : ''}>${n}<small>${sub}</small></button>`).join('')}</div>
+      <div class="resnote">Working at <b>${d.size ? d.size[0] + '×' + d.size[1] : '–'}</b>${d.res === 'auto' ? ` · Auto chose <b>${esc(d.level)}</b>` : ''}${d.target ? ` · compiling ${d.target[0]}×${d.target[1]} (the current size keeps working meanwhile)` : ''}${d.srcFps ? ` · video ${d.video ? d.video[0] + '×' + d.video[1] + ' ' : ''}at ${f1(d.srcFps)} fps` : ''}${d.resizable === false ? ' · this engine has its size built in' : ''}</div>
       <div class="sec">${live ? 'Right now' : 'Last seen (not running now)'}</div>
       <table>
         ${row('Per frame', total ? `<b>${f1(total)} ms</b>` : '–')}
@@ -399,6 +412,7 @@ function render(refresh) {
       <div class="path">${esc(d.pack)}</div><div class="path">${esc(d.cache)}</div>
       <button class="btn" id="aiset">AI motion settings</button></div>`;
     $('aiset').onclick = () => { send('open', { url: 'oxide://settings' }); close(false); };
+    root.querySelectorAll('.seg button[data-res]').forEach(b => b.onclick = () => { data.res = b.dataset.res; render(true); pm('ai_res', { res: b.dataset.res }); });
   } else if (kind === 'cmd') {
     renderCmd(refresh);
   } else if (kind === 'groupmenu') {

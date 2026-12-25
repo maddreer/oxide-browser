@@ -60,6 +60,10 @@ unknown publisher because the installer isn't code-signed.
   Oxide reads the card through the NVIDIA driver's nvml.dll and, only on a supported card, downloads Microsoft's
   ONNX Runtime and NVIDIA's TensorRT for RTX plug-in once from PyPI (about 120 MB, checked against SHA-256s in
   `src/ai_native.rs`) into `%LOCALAPPDATA%\OxideBrowser\ai`. A pill in the toolbar shows the download and set-up.
+  Resolution (in the toolbar pill's panel): Auto, Full (the video's own size, rounded up to multiples of 128, up to
+  3840x2176), High (1280x768), Medium (1024x640) or Low (640x384). Auto steps between them while playing, never above
+  the video's own size, keeping each frame under 70% of the video's frame time; a new size compiles in the background
+  while the current one keeps working. On an RTX 5070 Ti: Low 4 ms, 896x512 6 ms, Medium 8 ms, High 10 ms a frame.
   Frames and motion maps pass through a WebView2 shared buffer (`src/ai_bridge.js`, `src/ai_host.rs`), per frame,
   so embedded players (iframes, nested ones too) get it as well, and a player's frames never pass through the
   page around it. While frames flow, the toolbar shows "AI motion ● N ms". DRM-protected video (Netflix, most

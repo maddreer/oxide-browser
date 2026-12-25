@@ -8,7 +8,7 @@ use std::sync::mpsc;
 
 use serde_json::{json, Value};
 
-use crate::ai_native::{self, Job, Reply};
+use crate::ai_native::{self, Job, Level, Reply};
 use crate::{builtin, App, UserEvent};
 
 /// Where the native engine stands. Shown in Settings and sent to pages.
@@ -44,6 +44,24 @@ pub struct AiState {
     pub placement: String,
     pub warm_ms: f32,
     pub logged: Option<std::time::Instant>,
+    /// The size the engine works at now, the one being compiled, and whether it can change size at all.
+    pub size: (usize, usize),
+    pub target: Option<(usize, usize)>,
+    pub resizable: bool,
+    /// The playing video's size and frame rate (from the page that sent the latest frame).
+    pub video: Option<(u32, u32)>,
+    pub src_fps: f32,
+    /// Auto: the level it's at, when it last changed, and a level it stepped down from (not tried again for a minute).
+    pub auto_level: Option<Level>,
+    pub auto_changed: Option<std::time::Instant>,
+    pub auto_no_up: Option<(Level, std::time::Instant)>,
+}
+
+impl AiState {
+    /// The level the setting asks for now (Auto: the level it has chosen).
+    pub fn level(&self, setting: &str) -> Level {
+        Level::from_name(setting).unwrap_or(self.auto_level.unwrap_or(Level::High))
+    }
 }
 
 impl AiStatus {
@@ -83,15 +101,16 @@ impl Reply {
     pub fn tab(&self) -> Option<u32> {
         match self {
             Reply::Flow { key, .. } | Reply::Skip { key, .. } | Reply::Cut { key, .. } => Some((key >> 32) as u32),
-            Reply::Ready { .. } | Reply::Failed(_) | Reply::Stats(_) => None,
+            Reply::Ready { .. } | Reply::Failed(_) | Reply::Stats(_) | Reply::Resized { .. } | Reply::ResizeFailed { .. } => None,
         }
     }
 }
 
-/// Bytes the shared buffer holds: the frame (RGBA), then the motion map (RGBA half floats), then the mask.
-const FRAME_BYTES: usize = ai_native::W * ai_native::H * 4;
-const FLOW_BYTES: usize = ai_native::W * ai_native::H * 8;
-const MASK_BYTES: usize = ai_native::W * ai_native::H * 2;
+/// Bytes a page's shared buffer holds at a size: the frame (RGBA), then the motion map (RGBA half floats), then
+/// the mask (half floats).
+fn layout((w, h): (usize, usize)) -> (usize, usize, usize) {
+    (w * h * 4, w * h * 8, w * h * 2)
+}
 
 impl App {
     /// A message from a page's AI bridge, in the top frame (0) or an iframe.
@@ -113,10 +132,26 @@ impl App {
             }
             "frame" => {
                 let id = msg.get("id").and_then(Value::as_u64).unwrap_or(0) as u32;
-                let jobs = self.shared.ai.lock().unwrap().jobs.clone();
+                let mut video_changed = false;
+                let jobs = {
+                    let mut ai = self.shared.ai.lock().unwrap();
+                    let (vw, vh) = (msg.get("vw").and_then(Value::as_u64).unwrap_or(0), msg.get("vh").and_then(Value::as_u64).unwrap_or(0));
+                    if vw > 0 && vh > 0 && ai.video != Some((vw as u32, vh as u32)) {
+                        ai.video = Some((vw as u32, vh as u32));
+                        video_changed = true;
+                    }
+                    if let Some(fps) = msg.get("fps").and_then(Value::as_f64).filter(|f| *f > 1.0 && *f < 500.0) {
+                        ai.src_fps = fps as f32;
+                    }
+                    ai.jobs.clone()
+                };
+                // On Full, a video of another size needs RIFE at another size.
+                if video_changed {
+                    self.ai_apply_level();
+                }
                 #[cfg(windows)]
-                if let (Some(buf), Some(jobs)) = (self.tabs[index].ai_bufs.get(&frame), jobs.as_ref()) {
-                    let rgba = buf.bytes()[..FRAME_BYTES].to_vec();
+                if let (Some((buf, size)), Some(jobs)) = (self.tabs[index].ai_bufs.get(&frame), jobs.as_ref()) {
+                    let rgba = buf.bytes()[..layout(*size).0].to_vec();
                     if jobs.send(Job::Frame { key: key(tab, frame), id, rgba }).is_ok() {
                         return;
                     }
@@ -222,14 +257,20 @@ impl App {
     fn ai_spawn(&mut self) {
         let pack = ai_native::pack_dir(&self.shared.root_dir);
         let cache = self.shared.root_dir.join("ai").join("cache");
-        let model = builtin::wideglide_folder(&self.shared.data_dir).join("ai").join("rife_native.onnx");
+        let folder = builtin::wideglide_folder(&self.shared.data_dir).join("ai");
+        let (model, fallback) = (folder.join("rife_native_any.onnx"), folder.join("rife_native.onnx"));
+        let size = {
+            let setting = self.shared.store.lock().unwrap().settings.ai_res.clone();
+            let ai = self.shared.ai.lock().unwrap();
+            ai.level(&setting).size(ai.video)
+        };
         if !model.is_file() {
             self.shared.ai.lock().unwrap().status = AiStatus::Failed("WideGlide's model file is missing".into());
             self.ai_answer_all();
             return;
         }
         let proxy = self.proxy.clone();
-        let jobs = ai_native::spawn(pack, model, cache, move |reply| {
+        let jobs = ai_native::spawn(pack, model, fallback, cache, size, move |reply| {
             let _ = proxy.send_event(UserEvent::Ai(reply));
         });
         self.shared.ai.lock().unwrap().jobs = Some(jobs);
@@ -238,7 +279,44 @@ impl App {
     /// Something from the engine. Replies about a tab arrive with that tab's window current.
     pub(crate) fn ai_reply(&mut self, reply: Reply) {
         match reply {
+            Reply::Resized { size, placement } => {
+                builtin::log(&self.shared.data_dir, &format!("AI motion: now working at {}x{} ({placement})", size.0, size.1));
+                {
+                    let mut ai = self.shared.ai.lock().unwrap();
+                    ai.size = size;
+                    ai.placement = placement;
+                    if ai.target == Some(size) {
+                        ai.target = None;
+                    }
+                }
+                // Every page using the engine gets memory for the new size.
+                self.for_all_windows(|app| {
+                    for index in 0..app.tabs.len() {
+                        #[cfg(windows)]
+                        {
+                            let frames: Vec<u32> = app.tabs[index].ai_bufs.keys().copied().collect();
+                            for frame in frames {
+                                app.ai_answer(index, frame);
+                            }
+                        }
+                        let _ = index;
+                    }
+                });
+                self.ai_push_details();
+            }
+            Reply::ResizeFailed { size, error } => {
+                builtin::log(&self.shared.data_dir, &format!("AI motion: couldn't change to {}x{}: {error}", size.0, size.1));
+                let mut ai = self.shared.ai.lock().unwrap();
+                ai.target = None;
+                // Auto doesn't try that size again for a while.
+                if let Some(l) = ai.auto_level {
+                    ai.auto_no_up = Some((l, std::time::Instant::now()));
+                }
+                drop(ai);
+                self.ai_push_details();
+            }
             Reply::Stats(stats) => {
+                self.ai_auto(&stats);
                 let now = std::time::Instant::now();
                 let write = {
                     let mut ai = self.shared.ai.lock().unwrap();
@@ -254,13 +332,19 @@ impl App {
                 }
                 self.ai_push_details();
             }
-            Reply::Ready { backend, ms, placement } => {
+            Reply::Ready { backend, ms, placement, size, resizable } => {
                 builtin::log(&self.shared.data_dir, &format!("AI motion: model placement: {placement}"));
                 {
                     let mut ai = self.shared.ai.lock().unwrap();
                     ai.placement = placement;
                     ai.warm_ms = ms;
+                    ai.size = size;
+                    ai.resizable = resizable;
+                    ai.target = None;
+                    ai.auto_changed = Some(std::time::Instant::now());
                 }
+                // The video's size may be known only now (Full).
+                self.ai_apply_level();
                 // Switched off while it was starting.
                 if self.shared.ai.lock().unwrap().jobs.is_none() {
                     return;
@@ -290,13 +374,14 @@ impl App {
                 let (tab, frame) = ((key >> 32) as u32, key as u32);
                 let Some(index) = self.tab_index(tab) else { return };
                 #[cfg(windows)]
-                if let Some(buf) = self.tabs[index].ai_bufs.get_mut(&frame) {
+                if let Some((buf, size)) = self.tabs[index].ai_bufs.get_mut(&frame) {
+                    let (fb, lb, mb) = layout(*size);
                     let bytes = buf.bytes_mut();
                     // Half floats as the page reads them (little-endian, as on every Windows PC): a straight copy.
                     let as_bytes = |v: &[u16]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) };
-                    if flow.len() * 2 == FLOW_BYTES && mask.len() * 2 == MASK_BYTES {
-                        bytes[FRAME_BYTES..FRAME_BYTES + FLOW_BYTES].copy_from_slice(as_bytes(&flow));
-                        bytes[FRAME_BYTES + FLOW_BYTES..FRAME_BYTES + FLOW_BYTES + MASK_BYTES].copy_from_slice(as_bytes(&mask));
+                    if flow.len() * 2 == lb && mask.len() * 2 == mb {
+                        bytes[fb..fb + lb].copy_from_slice(as_bytes(&flow));
+                        bytes[fb + lb..fb + lb + mb].copy_from_slice(as_bytes(&mask));
                         self.ai_tell(index, frame, json!({"op": "flow", "id": id, "ms": (ms * 10.0).round() / 10.0}));
                         self.ai_mark_live(index, ms);
                         return;
@@ -331,13 +416,15 @@ impl App {
         if let AiStatus::Ready(engine, _, ms) = status {
             #[cfg(windows)]
             {
+                let dims = self.shared.ai.lock().unwrap().size;
+                let (fb, lb, mb) = layout(dims);
                 let info = json!({
-                    "oxideAi": 1, "w": ai_native::W, "h": ai_native::H,
-                    "input": 0, "flow": FRAME_BYTES, "mask": FRAME_BYTES + FLOW_BYTES,
+                    "oxideAi": 1, "w": dims.0, "h": dims.1,
+                    "input": 0, "flow": fb, "mask": fb + lb,
                     "backend": engine, "ms": ms,
                 });
                 self.ai_drop_frame(index, frame);
-                let size = FRAME_BYTES + FLOW_BYTES + MASK_BYTES;
+                let size = fb + lb + mb;
                 let tab = &self.tabs[index];
                 let made = if frame == 0 {
                     crate::win::post_shared_buffer(&tab.webview, size, &info.to_string())
@@ -349,7 +436,7 @@ impl App {
                 };
                 match made {
                     Ok(buf) => {
-                        self.tabs[index].ai_bufs.insert(frame, buf);
+                        self.tabs[index].ai_bufs.insert(frame, (buf, dims));
                         self.tabs[index].ai_waiting.remove(&frame);
                         return;
                     }
@@ -475,6 +562,92 @@ impl App {
         }
     }
 
+    /// Auto: about every two seconds while frames flow, steps the size down if the engine falls behind the
+    /// video, or up a level if the next one fits comfortably.
+    fn ai_auto(&mut self, st: &ai_native::Stats) {
+        if self.shared.store.lock().unwrap().settings.ai_res != "auto" {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let next = {
+            let mut ai = self.shared.ai.lock().unwrap();
+            if !ai.resizable || ai.target.is_some() || ai.auto_changed.map_or(false, |t| now.duration_since(t).as_secs() < 6) {
+                return;
+            }
+            let cur = ai.auto_level.unwrap_or(Level::High);
+            let fps = if ai.src_fps > 1.0 { ai.src_fps } else { 30.0 };
+            let budget = 1000.0 / fps * 0.7;
+            let skipped = st.skips as f32 / (st.frames + st.skips).max(1) as f32;
+            let px = |l: Level| { let (w, h) = l.size(ai.video); (w * h) as f32 };
+            // The ladder Auto climbs: smallest to largest, never larger than the video itself (Full), and no two
+            // steps the same size (Full is High's size for a 720p video).
+            let mut ladder: Vec<Level> = Level::ALL.iter().copied().filter(|l| px(*l) <= px(Level::Full)).collect();
+            ladder.sort_by(|a, b| px(*a).total_cmp(&px(*b)));
+            ladder.dedup_by(|a, b| px(*a) == px(*b));
+            let blocked = |l: Level, ai: &AiState| ai.auto_no_up.map_or(false, |(b, t)| b == l && now.duration_since(t).as_secs() < 60);
+            let mut next = None;
+            match ladder.iter().position(|l| px(*l) == px(cur)) {
+                // Larger than the video (High for a small video): down to the video's own size.
+                None => next = ladder.last().copied(),
+                Some(idx) => {
+                    if (st.total() > budget || skipped > 0.15) && idx > 0 {
+                        ai.auto_no_up = Some((cur, now));
+                        next = Some(ladder[idx - 1]);
+                    } else if idx + 1 < ladder.len() {
+                        let up = ladder[idx + 1];
+                        let cost = st.total() * px(up) / px(cur).max(1.0);
+                        if cost < budget * 0.75 && !blocked(up, &ai) {
+                            next = Some(up);
+                        }
+                    }
+                }
+            }
+            if let Some(l) = next {
+                ai.auto_level = Some(l);
+                ai.auto_changed = Some(now);
+            }
+            next
+        };
+        if let Some(l) = next {
+            builtin::log(&self.shared.data_dir, &format!("AI motion: Auto picks {} ({:.1} ms a frame now)", l.name(), st.total()));
+            self.ai_apply_level();
+        }
+    }
+
+    /// Asks the engine for the size the setting (or Auto) wants now, if it isn't working at it already.
+    pub(crate) fn ai_apply_level(&mut self) {
+        let setting = self.shared.store.lock().unwrap().settings.ai_res.clone();
+        let mut ai = self.shared.ai.lock().unwrap();
+        let size = ai.level(&setting).size(ai.video);
+        if !ai.resizable || ai.target == Some(size) || (size == ai.size && ai.target.is_none()) {
+            return;
+        }
+        if let Some(jobs) = &ai.jobs {
+            if jobs.send(Job::Resize { w: size.0, h: size.1 }).is_ok() {
+                ai.target = (size != ai.size).then_some(size);
+            }
+        }
+    }
+
+    /// The resolution chosen in the details panel.
+    pub(crate) fn ai_set_res(&mut self, res: &str) {
+        if res != "auto" && Level::from_name(res).is_none() {
+            return;
+        }
+        {
+            let mut st = self.shared.store.lock().unwrap();
+            st.settings.ai_res = res.to_string();
+            st.save_settings();
+        }
+        if res == "auto" {
+            let mut ai = self.shared.ai.lock().unwrap();
+            ai.auto_changed = Some(std::time::Instant::now());
+            ai.auto_no_up = None;
+        }
+        self.ai_apply_level();
+        self.ai_push_details();
+    }
+
     /// Everything the toolbar's AI motion details panel shows ("stats for nerds").
     pub(crate) fn ai_details(&self) -> Value {
         let ai = self.shared.ai.lock().unwrap();
@@ -484,10 +657,19 @@ impl App {
         let last = ai.stats.as_ref().map(|(_, s)| s.clone()).or_else(|| Some(ai_native::Stats { load: ai_native::gpu_load(), vram: ai_native::gpu_memory(), ..Default::default() }));
         // Page frames using the engine right now, across every window.
         #[cfg(windows)]
-        let frames: usize = self.tabs.iter().map(|t| t.ai_bufs.len()).sum::<usize>()
-            + self.others.iter().flat_map(|w| w.tabs.iter()).map(|t| t.ai_bufs.len()).sum::<usize>();
+        let (frames, shared): (usize, usize) = self
+            .tabs
+            .iter()
+            .chain(self.others.iter().flat_map(|w| w.tabs.iter()))
+            .flat_map(|t| t.ai_bufs.values())
+            .fold((0, 0), |(n, b), (_, size)| {
+                let (fb, lb, mb) = layout(*size);
+                (n + 1, b + fb + lb + mb)
+            });
         #[cfg(not(windows))]
-        let frames = 0usize;
+        let (frames, shared) = (0usize, 0usize);
+        let setting = self.shared.store.lock().unwrap().settings.ai_res.clone();
+        let level = ai.level(&setting);
         let stats = |s: &ai_native::Stats| json!({
             "prep": s.prep, "inputs": s.inputs, "model": s.model, "out": s.out, "total": s.total(),
             "fps": s.fps, "frames": s.frames, "skips": s.skips, "cuts": s.cuts,
@@ -501,13 +683,21 @@ impl App {
             "gpu": gpu.map(|g| g.name.clone()),
             "cc": gpu.map(|g| format!("{}.{}", g.cc.0, g.cc.1)),
             "cuda": gpu.map(|g| format!("{}.{}", g.cuda_driver / 1000, (g.cuda_driver % 1000) / 10)),
-            "model": format!("RIFE 4.25 lite, half precision, {}x{}, one TensorRT engine", ai_native::W, ai_native::H),
+            "model": format!("RIFE 4.25 lite, half precision, {}x{}, one TensorRT engine", ai.size.0, ai.size.1),
             "placement": ai.placement.clone(),
             "warm": ai.warm_ms,
             "live": fresh.as_ref().map(stats),
             "last": last.as_ref().map(stats),
             "frames": frames,
-            "sharedMb": (frames * (FRAME_BYTES + FLOW_BYTES + MASK_BYTES)) as f64 / 1_048_576.0,
+            "sharedMb": shared as f64 / 1_048_576.0,
+            "res": setting,
+            "level": level.name(),
+            "size": [ai.size.0, ai.size.1],
+            "target": ai.target.map(|(w, h)| vec![w, h]),
+            "resizable": ai.resizable,
+            "srcFps": ai.src_fps,
+            "video": ai.video.map(|(w, h)| vec![w, h]),
+            "levels": Level::ALL.iter().map(|l| { let (w, h) = l.size(ai.video); json!({"name": l.name(), "w": w, "h": h}) }).collect::<Vec<_>>(),
             "pack": ai_native::pack_dir(&self.shared.root_dir).to_string_lossy(),
             "cache": self.shared.root_dir.join("ai").join("cache").to_string_lossy(),
         })

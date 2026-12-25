@@ -44,10 +44,10 @@
     if (e.source !== window || !m || m.type !== 'oxide-ai-page') return;
     if (m.op === 'hello') send({ t: 'ai', a: 'hello' });
     else if (m.op === 'bye') { buf = null; info = null; send({ t: 'ai', a: 'bye' }); }
-    else if (m.op === 'frame') frame(m.id, m.bmp);
+    else if (m.op === 'frame') frame(m.id, m.bmp, m.vw, m.vh, m.fps);
   });
 
-  function frame(id, bmp) {
+  function frame(id, bmp, vw, vh, fps) {
     // One frame at a time; a stuck one is given up after a second.
     if (!buf || !info || (busy && performance.now() - busy < 1000)) { if (bmp && bmp.close) bmp.close(); tell({ op: 'skip', id }); return; }
     try {
@@ -58,6 +58,6 @@
       new Uint8Array(buf, info.input, px.length).set(px);
     } catch (err) { tell({ op: 'skip', id }); return; }
     busy = performance.now();
-    send({ t: 'ai', a: 'frame', id });
+    send({ t: 'ai', a: 'frame', id, vw: vw | 0, vh: vh | 0, fps: +fps || 0 });
   }
 })();
