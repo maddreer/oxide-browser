@@ -278,7 +278,8 @@ struct Tab {
     ai_waiting: HashSet<u32>,
     /// When the engine last sent this tab a motion map (and the average time a frame takes), for the
     /// toolbar's live pill.
-    ai_live: Option<(std::time::Instant, f32)>,
+    /// AI motion on this tab: when the page last sent a frame, the average ms a map, when the last map came.
+    ai_live: Option<(std::time::Instant, f32, Option<std::time::Instant>)>,
     ai_pushed: Option<std::time::Instant>,
     #[cfg(windows)]
     ai_bufs: std::collections::HashMap<u32, (win::SharedBuffer, (usize, usize))>,

@@ -154,6 +154,8 @@ impl App {
                 if let (Some((buf, size)), Some(jobs)) = (self.tabs[index].ai_bufs.get(&frame), jobs.as_ref()) {
                     let rgba = buf.bytes()[..layout(*size).0].to_vec();
                     if jobs.send(Job::Frame { key: key(tab, frame), id, rgba }).is_ok() {
+                        // The pill stays up while the page sends frames, even when the AI is behind or resizing.
+                        self.ai_mark_live(index, None);
                         return;
                     }
                 }
@@ -384,7 +386,7 @@ impl App {
                         bytes[fb..fb + lb].copy_from_slice(as_bytes(&flow));
                         bytes[fb + lb..fb + lb + mb].copy_from_slice(as_bytes(&mask));
                         self.ai_tell(index, frame, json!({"op": "flow", "id": id, "ms": (ms * 10.0).round() / 10.0}));
-                        self.ai_mark_live(index, ms);
+                        self.ai_mark_live(index, Some(ms));
                         return;
                     }
                 }
@@ -509,11 +511,16 @@ impl App {
 
     /// A motion map went to a tab: the live pill shows on its window while frames keep coming (it's sent at
     /// most twice a second, and hides by itself when they stop).
-    fn ai_mark_live(&mut self, index: usize, ms: f32) {
+    fn ai_mark_live(&mut self, index: usize, ms: Option<f32>) {
         let now = std::time::Instant::now();
         let tab = &mut self.tabs[index];
-        let avg = tab.ai_live.map_or(ms, |(_, a)| a * 0.9 + ms * 0.1);
-        tab.ai_live = Some((now, avg));
+        let (avg, flow_at) = match (ms, tab.ai_live) {
+            (Some(ms), Some((_, a, Some(_)))) => (a * 0.9 + ms * 0.1, Some(now)),
+            (Some(ms), _) => (ms, Some(now)),
+            (None, Some((_, a, f))) => (a, f),
+            (None, None) => (0.0, None),
+        };
+        tab.ai_live = Some((now, avg, flow_at));
         if index == self.active && tab.ai_pushed.map_or(true, |t| now.duration_since(t).as_millis() >= 500) {
             tab.ai_pushed = Some(now);
             let js = format!("window.rbAi && (window.__aiLast = JSON.stringify({0}), rbAi({0}))", self.ai_pill());
@@ -530,8 +537,8 @@ impl App {
             .tabs
             .get(self.active)
             .and_then(|t| t.ai_live)
-            .filter(|(t, _)| t.elapsed().as_millis() < 4000)
-            .map(|(_, ms)| ms);
+            .filter(|(t, _, _)| t.elapsed().as_millis() < 4000)
+            .map(|(_, ms, f)| (ms, f.map_or(false, |f| f.elapsed().as_millis() < 2000)));
         let gpu = ai.gpu.as_ref().map(|g| g.name.clone()).unwrap_or_default();
         match &ai.status {
             AiStatus::Downloading(p, _) => json!({
@@ -546,11 +553,18 @@ impl App {
                 "title": format!("Preparing TensorRT for RTX on your {gpu}. The first time takes a little while."),
             }),
             AiStatus::Ready(engine, _, _) if live.is_some() => {
-                let ms = live.unwrap_or(0.0);
-                json!({
-                    "text": format!("AI motion \u{25CF} {ms:.0} ms"), "pct": -1, "kind": "live",
-                    "title": format!("WideGlide is drawing this video's in-between frames with RIFE on {engine} on your {gpu} ({ms:.1} ms a frame). Click for details."),
-                })
+                let (ms, mapping) = live.unwrap_or((0.0, false));
+                if mapping {
+                    json!({
+                        "text": format!("AI motion \u{25CF} {ms:.0} ms"), "pct": -1, "kind": "live",
+                        "title": format!("WideGlide is drawing this video's in-between frames with RIFE on {engine} on your {gpu} ({ms:.1} ms a frame). Click for details."),
+                    })
+                } else {
+                    json!({
+                        "text": "AI motion \u{25CF} catching up", "pct": -1, "kind": "live",
+                        "title": format!("RIFE on {engine} isn't keeping up with this video right now (or is switching size); WideGlide's own smoothing fills in meanwhile. Click for details."),
+                    })
+                }
             }
             AiStatus::Ready(engine, _, ms) if recent => json!({
                 "text": "AI motion ready", "pct": -1, "kind": "done",
