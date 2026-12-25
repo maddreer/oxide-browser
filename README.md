@@ -60,7 +60,12 @@ unknown publisher because the installer isn't code-signed.
   Oxide reads the card through the NVIDIA driver's nvml.dll and, only on a supported card, downloads Microsoft's
   ONNX Runtime and NVIDIA's TensorRT for RTX plug-in once from PyPI (about 120 MB, checked against SHA-256s in
   `src/ai_native.rs`) into `%LOCALAPPDATA%\OxideBrowser\ai`. A pill in the toolbar shows the download and set-up.
-  Frames and motion maps pass through a WebView2 shared buffer (`src/ai_bridge.js`, `src/ai_host.rs`).
+  Frames and motion maps pass through a WebView2 shared buffer (`src/ai_bridge.js`, `src/ai_host.rs`), per frame,
+  so embedded players (iframes, nested ones too) get it as well, and a player's frames never pass through the
+  page around it. While frames flow, the toolbar shows "AI motion ● N ms". DRM-protected video (Netflix, most
+  Crunchyroll) can't be read by any page or extension, so it gets no AI motion.
+- **WideGlide keeps its id across updates**: its manifest has a fixed public key, so each new version updates the
+  loaded copy in place and its settings stay.
 - **Dark mode for every site**: one switch in the side bar's Glass & Dark panel. Sites with a dark theme of their own
   switch to it; light sites without one get their white turned dark grey and their text made light (pictures and
   colours stay as they are).

@@ -1,11 +1,14 @@
-// Oxide's side of the experimental native AI motion, in each page's top frame. WideGlide (in the page's
+// Oxide's side of the experimental native AI motion, in every frame of a page (embedded players too: each
+// frame talks to Oxide on its own, so a player's frames never pass through the page around it). WideGlide (in the frame's
 // extension world) sends video frames here with window.postMessage; this copies them into memory shared with
 // Oxide, where RIFE runs with TensorRT for RTX, and hands the motion map and blend mask back to WideGlide.
 // Messages to WideGlide have type 'oxide-ai'; WideGlide's to here have type 'oxide-ai-page'.
 (() => {
-  if (window.top !== window || window.__oxideAiBridge) return;
+  const webview = window.chrome && window.chrome.webview;
+  if (window.__oxideAiBridge || !webview) return;
   Object.defineProperty(window, '__oxideAiBridge', { value: true });
-  const send = msg => { try { window.ipc.postMessage(JSON.stringify(msg)); } catch (e) { /* no Oxide */ } };
+  // The top frame's messages reach Oxide like its other page messages; an iframe's reach it as that frame's.
+  const send = msg => { try { webview.postMessage(JSON.stringify(msg)); } catch (e) { /* no Oxide */ } };
   const tell = (msg, transfer) => window.postMessage(Object.assign({ type: 'oxide-ai' }, msg), '*', transfer || []);
   let buf = null, info = null, busy = 0, ctx = null;
 
@@ -26,8 +29,7 @@
     },
   });
 
-  const webview = window.chrome && window.chrome.webview;
-  if (webview) {
+  {
     webview.addEventListener('sharedbufferreceived', e => {
       let data = e.additionalData;
       if (typeof data === 'string') { try { data = JSON.parse(data); } catch (err) { return; } }

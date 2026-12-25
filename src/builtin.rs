@@ -103,7 +103,7 @@ mod tests {
 
     #[test]
     fn version_comes_from_the_manifest() {
-        assert_eq!(wideglide_version(), "1.2.1");
+        assert_eq!(wideglide_version(), "1.2.3");
     }
 
     #[test]
@@ -111,7 +111,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("oxide-builtin-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let dir = ensure_wideglide(&root).unwrap();
-        assert!(dir.ends_with("builtin/wideglide/1.2.1") || dir.ends_with("builtin\\wideglide\\1.2.1"));
+        assert!(dir.ends_with("builtin/wideglide/1.2.3") || dir.ends_with("builtin\\wideglide\\1.2.3"));
         assert!(dir.join("main.js").is_file());
         assert!(dir.join("ai").join("rife_flow.onnx").is_file());
         // The two halves come back as one file, byte for byte.

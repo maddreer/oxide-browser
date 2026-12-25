@@ -443,9 +443,10 @@ impl Engine {
 // The worker thread
 
 /// Work for the engine.
+/// `key` names one page frame: the tab's id in the high 32 bits, the frame's number (0: top) in the low.
 pub enum Job {
-    Frame { tab: u32, id: u32, rgba: Vec<u8> },
-    Forget { tab: u32 },
+    Frame { key: u64, id: u32, rgba: Vec<u8> },
+    Forget { key: u64 },
 }
 
 /// What the engine sends back.
@@ -454,9 +455,9 @@ pub enum Reply {
     Ready { backend: &'static str, ms: f32 },
     /// It couldn't start; AI motion stays on WebGPU.
     Failed(String),
-    Flow { tab: u32, id: u32, flow: Vec<u16>, mask: Vec<u16>, ms: f32 },
-    Skip { tab: u32, id: u32 },
-    Cut { tab: u32, id: u32 },
+    Flow { key: u64, id: u32, flow: Vec<u16>, mask: Vec<u16>, ms: f32 },
+    Skip { key: u64, id: u32 },
+    Cut { key: u64, id: u32 },
 }
 
 /// Starts the engine on its own thread. The first start on a PC compiles RIFE for its card (TensorRT for
@@ -484,26 +485,26 @@ pub fn spawn(pack: PathBuf, model: PathBuf, cache: PathBuf, send: impl Fn(Reply)
                 while let Ok(more) = rx.try_recv() {
                     jobs.push(more);
                 }
-                let mut latest: HashMap<u32, (u32, Vec<u8>)> = HashMap::new();
+                let mut latest: HashMap<u64, (u32, Vec<u8>)> = HashMap::new();
                 for job in jobs {
                     match job {
-                        Job::Forget { tab } => {
-                            latest.remove(&tab);
-                            engine.forget(tab as u64);
+                        Job::Forget { key } => {
+                            latest.remove(&key);
+                            engine.forget(key);
                         }
-                        Job::Frame { tab, id, rgba } => {
-                            if let Some((old, _)) = latest.insert(tab, (id, rgba)) {
-                                send(Reply::Skip { tab, id: old });
+                        Job::Frame { key, id, rgba } => {
+                            if let Some((old, _)) = latest.insert(key, (id, rgba)) {
+                                send(Reply::Skip { key, id: old });
                             }
                         }
                     }
                 }
-                for (tab, (id, rgba)) in latest {
-                    match engine.frame(tab as u64, id, &rgba) {
-                        Ok(Outcome::Flow { flow, mask, ms }) => send(Reply::Flow { tab, id, flow, mask, ms }),
-                        Ok(Outcome::Skip) => send(Reply::Skip { tab, id }),
-                        Ok(Outcome::Cut) => send(Reply::Cut { tab, id }),
-                        Err(_) => send(Reply::Skip { tab, id }),
+                for (key, (id, rgba)) in latest {
+                    match engine.frame(key, id, &rgba) {
+                        Ok(Outcome::Flow { flow, mask, ms }) => send(Reply::Flow { key, id, flow, mask, ms }),
+                        Ok(Outcome::Skip) => send(Reply::Skip { key, id }),
+                        Ok(Outcome::Cut) => send(Reply::Cut { key, id }),
+                        Err(_) => send(Reply::Skip { key, id }),
                     }
                 }
             }

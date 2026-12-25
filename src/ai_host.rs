@@ -65,10 +65,15 @@ impl AiStatus {
     }
 }
 
+/// A page frame's key for the engine: the tab's id, then the frame's number (0: the top frame).
+fn key(tab: u32, frame: u32) -> u64 {
+    ((tab as u64) << 32) | frame as u64
+}
+
 impl Reply {
     pub fn tab(&self) -> Option<u32> {
         match self {
-            Reply::Flow { tab, .. } | Reply::Skip { tab, .. } | Reply::Cut { tab, .. } => Some(*tab),
+            Reply::Flow { key, .. } | Reply::Skip { key, .. } | Reply::Cut { key, .. } => Some((key >> 32) as u32),
             Reply::Ready { .. } | Reply::Failed(_) => None,
         }
     }
@@ -80,37 +85,45 @@ const FLOW_BYTES: usize = ai_native::W * ai_native::H * 8;
 const MASK_BYTES: usize = ai_native::W * ai_native::H * 2;
 
 impl App {
-    /// A message from a page's AI bridge.
-    pub(crate) fn ai_page(&mut self, tab: u32, msg: &Value) {
+    /// A message from a page's AI bridge, in the top frame (0) or an iframe.
+    pub(crate) fn ai_page(&mut self, tab: u32, frame: u32, msg: &Value) {
         let Some(index) = self.tab_index(tab) else { return };
         match msg.get("a").and_then(Value::as_str).unwrap_or("") {
             "hello" => {
                 if !self.shared.store.lock().unwrap().settings.ai_motion {
-                    self.ai_tell(index, json!({"op": "state", "state": "webgpu", "text": ""}));
+                    self.ai_tell(index, frame, json!({"op": "state", "state": "webgpu", "text": ""}));
                     return;
                 }
-                self.tabs[index].ai_waiting = true;
+                self.tabs[index].ai_waiting.insert(frame);
                 self.ai_start();
-                self.ai_answer(index);
+                self.ai_answer(index, frame);
             }
             "bye" => {
-                self.tabs[index].ai_waiting = false;
-                self.ai_drop_tab(index);
+                self.tabs[index].ai_waiting.remove(&frame);
+                self.ai_drop_frame(index, frame);
             }
             "frame" => {
                 let id = msg.get("id").and_then(Value::as_u64).unwrap_or(0) as u32;
                 let jobs = self.shared.ai.lock().unwrap().jobs.clone();
                 #[cfg(windows)]
-                if let (Some(buf), Some(jobs)) = (self.tabs[index].ai_buf.as_ref(), jobs.as_ref()) {
+                if let (Some(buf), Some(jobs)) = (self.tabs[index].ai_bufs.get(&frame), jobs.as_ref()) {
                     let rgba = buf.bytes()[..FRAME_BYTES].to_vec();
-                    if jobs.send(Job::Frame { tab, id, rgba }).is_ok() {
+                    if jobs.send(Job::Frame { key: key(tab, frame), id, rgba }).is_ok() {
                         return;
                     }
                 }
                 let _ = jobs;
-                self.ai_tell(index, json!({"op": "skip", "id": id}));
+                self.ai_tell(index, frame, json!({"op": "skip", "id": id}));
             }
             _ => {}
+        }
+    }
+
+    /// An iframe went away.
+    pub(crate) fn ai_frame_gone(&mut self, tab: u32, frame: u32) {
+        if let Some(index) = self.tab_index(tab) {
+            self.tabs[index].ai_waiting.remove(&frame);
+            self.ai_drop_frame(index, frame);
         }
     }
 
@@ -229,25 +242,27 @@ impl App {
                 self.ai_push_pill();
                 self.ai_answer_all();
             }
-            Reply::Flow { tab, id, flow, mask, ms } => {
+            Reply::Flow { key, id, flow, mask, ms } => {
+                let (tab, frame) = ((key >> 32) as u32, key as u32);
                 let Some(index) = self.tab_index(tab) else { return };
                 #[cfg(windows)]
-                if let Some(buf) = self.tabs[index].ai_buf.as_mut() {
+                if let Some(buf) = self.tabs[index].ai_bufs.get_mut(&frame) {
                     let bytes = buf.bytes_mut();
                     let as_bytes = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
                     if flow.len() * 2 == FLOW_BYTES && mask.len() * 2 == MASK_BYTES {
                         bytes[FRAME_BYTES..FRAME_BYTES + FLOW_BYTES].copy_from_slice(&as_bytes(&flow));
                         bytes[FRAME_BYTES + FLOW_BYTES..FRAME_BYTES + FLOW_BYTES + MASK_BYTES].copy_from_slice(&as_bytes(&mask));
-                        self.ai_tell(index, json!({"op": "flow", "id": id, "ms": (ms * 10.0).round() / 10.0}));
+                        self.ai_tell(index, frame, json!({"op": "flow", "id": id, "ms": (ms * 10.0).round() / 10.0}));
+                        self.ai_mark_live(index, ms);
                         return;
                     }
                 }
                 let _ = (flow, mask, ms);
-                self.ai_tell(index, json!({"op": "skip", "id": id}));
+                self.ai_tell(index, frame, json!({"op": "skip", "id": id}));
             }
-            Reply::Skip { tab, id } | Reply::Cut { tab, id } => {
-                if let Some(index) = self.tab_index(tab) {
-                    self.ai_tell(index, json!({"op": "skip", "id": id}));
+            Reply::Skip { key, id } | Reply::Cut { key, id } => {
+                if let Some(index) = self.tab_index((key >> 32) as u32) {
+                    self.ai_tell(index, key as u32, json!({"op": "skip", "id": id}));
                 }
             }
         }
@@ -257,15 +272,16 @@ impl App {
     fn ai_answer_all(&mut self) {
         self.for_all_windows(|app| {
             for index in 0..app.tabs.len() {
-                if app.tabs[index].ai_waiting {
-                    app.ai_answer(index);
+                let waiting: Vec<u32> = app.tabs[index].ai_waiting.iter().copied().collect();
+                for frame in waiting {
+                    app.ai_answer(index, frame);
                 }
             }
         });
     }
 
-    /// Gives a waiting page the shared memory once the engine is ready, or tells it where things stand.
-    fn ai_answer(&mut self, index: usize) {
+    /// Gives a waiting page frame the shared memory once the engine is ready, or tells it where things stand.
+    fn ai_answer(&mut self, index: usize, frame: u32) {
         let status = self.shared.ai.lock().unwrap().status.clone();
         if let AiStatus::Ready(engine, _, ms) = status {
             #[cfg(windows)]
@@ -275,18 +291,26 @@ impl App {
                     "input": 0, "flow": FRAME_BYTES, "mask": FRAME_BYTES + FLOW_BYTES,
                     "backend": engine, "ms": ms,
                 });
-                let tab = self.tabs[index].id;
-                let _ = self.shared.ai.lock().unwrap().jobs.as_ref().map(|j| j.send(Job::Forget { tab }));
-                self.tabs[index].ai_buf = None;
-                match crate::win::post_shared_buffer(&self.tabs[index].webview, FRAME_BYTES + FLOW_BYTES + MASK_BYTES, &info.to_string()) {
+                self.ai_drop_frame(index, frame);
+                let size = FRAME_BYTES + FLOW_BYTES + MASK_BYTES;
+                let tab = &self.tabs[index];
+                let made = if frame == 0 {
+                    crate::win::post_shared_buffer(&tab.webview, size, &info.to_string())
+                } else {
+                    match self.tab_frames.get(&tab.id) {
+                        Some(frames) => frames.post_shared_buffer(&tab.webview, frame, size, &info.to_string()),
+                        None => Err("the frame is gone".into()),
+                    }
+                };
+                match made {
                     Ok(buf) => {
-                        self.tabs[index].ai_buf = Some(buf);
-                        self.tabs[index].ai_waiting = false;
+                        self.tabs[index].ai_bufs.insert(frame, buf);
+                        self.tabs[index].ai_waiting.remove(&frame);
                         return;
                     }
                     Err(e) => {
                         builtin::log(&self.shared.data_dir, &format!("AI motion: no shared memory for a page: {e}"));
-                        self.ai_tell(index, json!({"op": "state", "state": "webgpu", "text": format!("Shared memory failed: {e}")}));
+                        self.ai_tell(index, frame, json!({"op": "state", "state": "webgpu", "text": format!("Shared memory failed: {e}")}));
                         return;
                     }
                 }
@@ -295,17 +319,29 @@ impl App {
             let _ = (engine, ms);
         }
         let (state, text) = status.describe();
-        self.ai_tell(index, json!({"op": "state", "state": state, "text": text}));
+        self.ai_tell(index, frame, json!({"op": "state", "state": state, "text": text}));
     }
 
-    /// Lets a page go: its shared memory is closed and the engine forgets its last frame.
-    pub(crate) fn ai_drop_tab(&mut self, index: usize) {
+    /// Lets a page frame go: its shared memory is closed and the engine forgets its last frame.
+    pub(crate) fn ai_drop_frame(&mut self, index: usize, frame: u32) {
         #[cfg(windows)]
-        if self.tabs[index].ai_buf.take().is_some() {
-            let tab = self.tabs[index].id;
-            let _ = self.shared.ai.lock().unwrap().jobs.as_ref().map(|j| j.send(Job::Forget { tab }));
+        if self.tabs[index].ai_bufs.remove(&frame).is_some() {
+            let k = key(self.tabs[index].id, frame);
+            let _ = self.shared.ai.lock().unwrap().jobs.as_ref().map(|j| j.send(Job::Forget { key: k }));
         }
-        let _ = index;
+        let _ = (index, frame);
+    }
+
+    /// Lets every frame of a page go (it's navigating away or closing).
+    pub(crate) fn ai_drop_tab(&mut self, index: usize) {
+        self.tabs[index].ai_waiting.clear();
+        #[cfg(windows)]
+        {
+            let frames: Vec<u32> = self.tabs[index].ai_bufs.keys().copied().collect();
+            for frame in frames {
+                self.ai_drop_frame(index, frame);
+            }
+        }
     }
 
     /// AI motion switched on or off in Settings.
@@ -322,7 +358,6 @@ impl App {
         } else {
             self.for_all_windows(|app| {
                 for index in 0..app.tabs.len() {
-                    app.tabs[index].ai_waiting = false;
                     app.ai_drop_tab(index);
                 }
             });
@@ -338,10 +373,31 @@ impl App {
         }
     }
 
+    /// A motion map went to a tab: the live pill shows on its window while frames keep coming (it's sent at
+    /// most twice a second, and hides by itself when they stop).
+    fn ai_mark_live(&mut self, index: usize, ms: f32) {
+        let now = std::time::Instant::now();
+        let tab = &mut self.tabs[index];
+        let avg = tab.ai_live.map_or(ms, |(_, a)| a * 0.9 + ms * 0.1);
+        tab.ai_live = Some((now, avg));
+        if index == self.active && tab.ai_pushed.map_or(true, |t| now.duration_since(t).as_millis() >= 500) {
+            tab.ai_pushed = Some(now);
+            let js = format!("window.rbAi && (window.__aiLast = JSON.stringify({0}), rbAi({0}))", self.ai_pill());
+            let _ = self.toolbar.evaluate_script(&js);
+        }
+    }
+
     /// What the toolbar pill shows (null: hidden).
     pub(crate) fn ai_pill(&self) -> Value {
         let ai = self.shared.ai.lock().unwrap();
         let recent = ai.pill_until.map_or(false, |t| std::time::Instant::now() < t);
+        // Frames are flowing in this window's tab right now.
+        let live = self
+            .tabs
+            .get(self.active)
+            .and_then(|t| t.ai_live)
+            .filter(|(t, _)| t.elapsed().as_millis() < 2500)
+            .map(|(_, ms)| ms);
         let gpu = ai.gpu.as_ref().map(|g| g.name.clone()).unwrap_or_default();
         match &ai.status {
             AiStatus::Downloading(p, _) => json!({
@@ -352,6 +408,13 @@ impl App {
                 "text": "AI motion: setting up", "pct": -1, "kind": "busy",
                 "title": format!("Preparing TensorRT for RTX on your {gpu}. The first time takes a little while."),
             }),
+            AiStatus::Ready(engine, _, _) if live.is_some() => {
+                let ms = live.unwrap_or(0.0);
+                json!({
+                    "text": format!("AI motion \u{25CF} {ms:.0} ms"), "pct": -1, "kind": "live",
+                    "title": format!("WideGlide is drawing this video's in-between frames with RIFE on {engine} on your {gpu} ({ms:.1} ms a frame)."),
+                })
+            }
             AiStatus::Ready(engine, _, ms) if recent => json!({
                 "text": "AI motion ready", "pct": -1, "kind": "done",
                 "title": format!("Running on {engine} ({ms:.1} ms a frame)."),
@@ -377,7 +440,16 @@ impl App {
         });
     }
 
-    fn ai_tell(&self, index: usize, msg: Value) {
-        let _ = self.tabs[index].webview.evaluate_script(&format!("window.__oxideAiHost&&window.__oxideAiHost({msg})"));
+    /// Sends a message to a page frame's AI bridge.
+    fn ai_tell(&self, index: usize, frame: u32, msg: Value) {
+        let js = format!("window.__oxideAiHost&&window.__oxideAiHost({msg})");
+        if frame == 0 {
+            let _ = self.tabs[index].webview.evaluate_script(&js);
+        } else {
+            #[cfg(windows)]
+            if let Some(frames) = self.tab_frames.get(&self.tabs[index].id) {
+                frames.eval(frame, &js);
+            }
+        }
     }
 }

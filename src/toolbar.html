@@ -96,6 +96,7 @@
   #aipill.busy .bar { width: 35% !important; animation: aislide 1.4s ease-in-out infinite; }
   @keyframes aislide { from { left: -35%; } to { left: 100%; } }
   #aipill.done { background: #1f5f3a; }
+  #aipill.live { background: #1f5f3a; }
   #aipill.fail { background: #5a4520; }
   #aipill span { position: relative; }
   #aipill[hidden] { display: none; }
@@ -943,8 +944,10 @@ window.rbAi = s => {
   p.classList.toggle('busy', s.kind === 'busy' && s.pct < 0);
   p.classList.toggle('done', s.kind === 'done');
   p.classList.toggle('fail', s.kind === 'fail');
+  p.classList.toggle('live', s.kind === 'live');
   p.querySelector('.bar').style.width = s.kind === 'busy' && s.pct >= 0 ? s.pct + '%' : '0';
-  if (s.kind !== 'busy') aiHide = setTimeout(() => { p.hidden = true; }, 6000);
+  // "live" is sent again while frames keep coming; it hides soon after they stop.
+  if (s.kind !== 'busy') aiHide = setTimeout(() => { p.hidden = true; window.__aiLast = 'null'; }, s.kind === 'live' ? 2500 : 6000);
 };
 $('aipill').onclick = () => send('open', { url: 'oxide://settings' });
 for (const page of ['bookmarks', 'history', 'passwords', 'extensions', 'settings']) $(page).onclick = () => send('open', { url: 'oxide://' + page });

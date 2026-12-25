@@ -116,7 +116,7 @@
   // RIFE runs on the GPU in a hidden WideGlide page (ai/ai.html); it gets each new frame and sends back the
   // motion map that the engine draws the in-between frames from. Oxide marks pages with data-oxide-ai-motion.
   let ai = null, aiFailed = '';
-  // Oxide can run RIFE natively (TensorRT for RTX on NVIDIA RTX cards) through a bridge in the page's top frame.
+  // Oxide can run RIFE natively (TensorRT for RTX on NVIDIA RTX cards) through a bridge Oxide puts in every frame.
   // native.state: 'unknown' (not asked), 'asking', 'ready', 'preparing' (setting up: use WebGPU meanwhile),
   // 'none' (no native engine here: use WebGPU).
   const native = { state: 'unknown', text: '', w: 0, h: 0, backend: '', ms: 0 };
@@ -130,7 +130,7 @@
     }
   });
   function askNative() {
-    if (window.top !== window) { native.state = 'none'; return; }   // the bridge is in the top frame only
+    // Oxide's bridge is in every frame, so embedded players use the native engine too.
     native.state = 'asking';
     window.postMessage({ type: 'oxide-ai-page', op: 'hello' }, '*');
     setTimeout(() => { if (native.state === 'asking') native.state = 'none'; }, 1500);

@@ -474,7 +474,7 @@ fn builtin_listed(
         return (*finish)();
     }
     let key = folder.to_string_lossy().into_owned();
-    let mut map = load_map(&map_path);
+    let map = load_map(&map_path);
     let user_ids: HashSet<String> = load_map(&user_map_path).into_values().collect();
     let current_id = map.get(&key).cloned();
     let ours: HashMap<String, String> = map.iter().map(|(f, id)| (id.clone(), f.clone())).collect();
@@ -505,36 +505,102 @@ fn builtin_listed(
             remove_builtin_copies(old, name, map_path, log, on_removed);
             (*finish)();
         }
-        None => {
-            let (log2, finish2, key2, map_path2) = (log.clone(), finish.clone(), key.clone(), map_path.clone());
-            let added = unsafe {
-                profile.AddBrowserExtension(
-                    &HSTRING::from(folder.as_path()),
-                    &ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |res, ext| {
-                        match (res, ext) {
-                            (Ok(()), Some(ext)) => {
-                                let id = ext_id(&ext);
-                                map.insert(key2.clone(), id.clone());
-                                save_map(&map_path2, &map);
-                                if !enabled {
-                                    set_enabled(&ext, false, name, log2.clone());
-                                }
-                                (*log2)(format!("{name}: installed {key2} ({id}, {})", if enabled { "on" } else { "off" }));
-                                remove_builtin_copies(old, name, map_path2, log2.clone(), on_removed);
+        None => add_builtin(profile, name, folder, key, map, map_path, enabled, old, log, on_removed, finish, true),
+    }
+}
+
+/// Loads a built-in extension's folder. With a "key" in its manifest every version has the same id, so an
+/// older copy with that id is updated in place (its settings stay): only its old folder is let go. If WebView2
+/// refuses the folder while an older copy is loaded, the older copies are removed and it's tried once more.
+#[allow(clippy::too_many_arguments)]
+fn add_builtin(
+    profile: ICoreWebView2Profile7,
+    name: &'static str,
+    folder: PathBuf,
+    key: String,
+    mut map: HashMap<String, String>,
+    map_path: PathBuf,
+    enabled: bool,
+    old: Vec<(ICoreWebView2BrowserExtension, Option<PathBuf>)>,
+    log: Rc<dyn Fn(String)>,
+    on_removed: Rc<dyn Fn(PathBuf)>,
+    finish: Rc<dyn Fn()>,
+    retry: bool,
+) {
+    let (log2, finish2, key2, map_path2, profile2, folder2) =
+        (log.clone(), finish.clone(), key.clone(), map_path.clone(), profile.clone(), folder.clone());
+    let added = unsafe {
+        profile.AddBrowserExtension(
+            &HSTRING::from(folder.as_path()),
+            &ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |res, ext| {
+                match (res, ext) {
+                    (Ok(()), Some(ext)) => {
+                        let id = ext_id(&ext);
+                        // Copies with the same id were just replaced by this one: forget their folders.
+                        let (same, others): (Vec<_>, Vec<_>) = old.into_iter().partition(|(e, _)| ext_id(e) == id);
+                        map.retain(|f, v| *v != id || *f == key2);
+                        map.insert(key2.clone(), id.clone());
+                        save_map(&map_path2, &map);
+                        for (_, f) in same {
+                            if let Some(f) = f.filter(|f| *f != folder2) {
+                                (*on_removed)(f);
                             }
-                            (Err(e), _) => (*log2)(format!("{name}: could not load {key2}: {}", e.message())),
-                            _ => (*log2)(format!("{name}: could not load {key2}")),
+                            (*log2)(format!("{name}: updated in place ({id})"));
                         }
+                        if !enabled {
+                            set_enabled(&ext, false, name, log2.clone());
+                        }
+                        (*log2)(format!("{name}: installed {key2} ({id}, {})", if enabled { "on" } else { "off" }));
+                        remove_builtin_copies(others, name, map_path2, log2.clone(), on_removed);
                         (*finish2)();
-                        Ok(())
-                    })),
-                )
-            };
-            if let Err(e) = added {
-                (*log)(format!("{name}: could not load {key}: {}", e.message()));
-                (*finish)();
-            }
-        }
+                    }
+                    (res, _) => {
+                        let why = res.err().map(|e| e.message().to_string()).unwrap_or_default();
+                        if retry && !old.is_empty() {
+                            (*log2)(format!("{name}: could not load {key2} next to the old copy ({why}); removing the old copy first"));
+                            // Remove the old copies, then try once more when the last one is gone.
+                            let left = Rc::new(Cell::new(old.len()));
+                            let map_path3 = map_path2.clone();
+                            for (e, f) in old {
+                                let (left_cb, log3, on_removed3, map_path3, profile3, folder3, key3, finish3) = (
+                                    left.clone(), log2.clone(), on_removed.clone(), map_path3.clone(), profile2.clone(),
+                                    folder2.clone(), key2.clone(), finish2.clone(),
+                                );
+                                let rid = ext_id(&e);
+                                let r = {
+                                    e.Remove(&BrowserExtensionRemoveCompletedHandler::create(Box::new(move |_| {
+                                        let mut m = load_map(&map_path3);
+                                        m.retain(|_, v| *v != rid);
+                                        save_map(&map_path3, &m);
+                                        if let Some(f) = f.filter(|f| *f != folder3) {
+                                            (*on_removed3)(f);
+                                        }
+                                        left_cb.set(left_cb.get() - 1);
+                                        if left_cb.get() == 0 {
+                                            let m = load_map(&map_path3);
+                                            add_builtin(profile3.clone(), name, folder3.clone(), key3.clone(), m, map_path3.clone(), enabled, Vec::new(),
+                                                log3.clone(), on_removed3.clone(), finish3.clone(), false);
+                                        }
+                                        Ok(())
+                                    })))
+                                };
+                                if r.is_err() {
+                                    left.set(left.get() - 1);
+                                }
+                            }
+                        } else {
+                            (*log2)(format!("{name}: could not load {key2}: {why}"));
+                            (*finish2)();
+                        }
+                    }
+                }
+                Ok(())
+            })),
+        )
+    };
+    if let Err(e) = added {
+        (*log)(format!("{name}: could not load {key}: {}", e.message()));
+        (*finish)();
     }
 }
 
@@ -1796,5 +1862,114 @@ pub fn post_shared_buffer(webview: &WebView, size: usize, json: &str) -> std::re
         core.PostSharedBufferToScript(&shared.buf, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_WRITE, &HSTRING::from(json))
             .map_err(|e| e.to_string())?;
         Ok(shared)
+    }
+}
+
+/// A page's iframes (nested ones too), numbered from 1, so the native AI motion can work in embedded video
+/// players: each frame gets its own shared buffer and messages, so a player's frames never pass through the
+/// page that embeds it.
+#[derive(Clone, Default)]
+pub struct Frames {
+    list: Rc<RefCell<HashMap<u32, ICoreWebView2Frame>>>,
+    next: Rc<Cell<u32>>,
+}
+
+impl Frames {
+    /// Runs a script in frame `id`.
+    pub fn eval(&self, id: u32, js: &str) {
+        let Some(frame) = self.list.borrow().get(&id).cloned() else { return };
+        unsafe {
+            if let Ok(f2) = frame.cast::<ICoreWebView2Frame2>() {
+                let _ = f2.ExecuteScript(&HSTRING::from(js), &ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(()))));
+            }
+        }
+    }
+
+    /// Like post_shared_buffer, for frame `id`.
+    pub fn post_shared_buffer(&self, webview: &WebView, id: u32, size: usize, json: &str) -> std::result::Result<SharedBuffer, String> {
+        let frame = self.list.borrow().get(&id).cloned().ok_or("the frame is gone")?;
+        unsafe {
+            let env = webview
+                .environment()
+                .cast::<ICoreWebView2Environment12>()
+                .map_err(|_| "this WebView2 runtime is too old for shared buffers".to_string())?;
+            let buf = env.CreateSharedBuffer(size as u64).map_err(|e| e.to_string())?;
+            let mut ptr = std::ptr::null_mut();
+            buf.Buffer(&mut ptr).map_err(|e| e.to_string())?;
+            if ptr.is_null() {
+                return Err("no shared memory".into());
+            }
+            let shared = SharedBuffer { buf, ptr, size };
+            let f4 = frame.cast::<ICoreWebView2Frame4>().map_err(|_| "this WebView2 runtime is too old for frame buffers".to_string())?;
+            f4.PostSharedBufferToScript(&shared.buf, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_WRITE, &HSTRING::from(json))
+                .map_err(|e| e.to_string())?;
+            Ok(shared)
+        }
+    }
+}
+
+/// Watches a page's iframes: `on_message(frame, text)` gets what a frame's script sends with
+/// chrome.webview.postMessage, and `{"t":"frame-gone"}` when a frame goes away.
+pub fn watch_frames(webview: &WebView, frames: Frames, on_message: impl Fn(u32, String) + 'static) {
+    let on_message: Rc<dyn Fn(u32, String)> = Rc::new(on_message);
+    unsafe {
+        let Ok(core4) = webview.webview().cast::<ICoreWebView2_4>() else { return };
+        let mut token = 0i64;
+        let _ = core4.add_FrameCreated(
+            &FrameCreatedEventHandler::create(Box::new(move |_, args| {
+                if let Some(frame) = args.and_then(|a| a.Frame().ok()) {
+                    watch_frame(frame, frames.clone(), on_message.clone());
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+    }
+}
+
+unsafe fn watch_frame(frame: ICoreWebView2Frame, frames: Frames, on_message: Rc<dyn Fn(u32, String)>) {
+    let id = frames.next.get() + 1;
+    frames.next.set(id);
+    frames.list.borrow_mut().insert(id, frame.clone());
+    let mut token = 0i64;
+    unsafe {
+        if let Ok(f2) = frame.cast::<ICoreWebView2Frame2>() {
+            let on_message = on_message.clone();
+            let _ = f2.add_WebMessageReceived(
+                &FrameWebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        let mut text = PWSTR::null();
+                        if args.TryGetWebMessageAsString(&mut text).is_ok() {
+                            (*on_message)(id, take_pwstr(text));
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
+        {
+            let (frames, on_message) = (frames.clone(), on_message.clone());
+            let _ = frame.add_Destroyed(
+                &FrameDestroyedEventHandler::create(Box::new(move |_, _| {
+                    frames.list.borrow_mut().remove(&id);
+                    (*on_message)(id, r#"{"t":"frame-gone"}"#.into());
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
+        // Frames inside this frame.
+        if let Ok(f7) = frame.cast::<ICoreWebView2Frame7>() {
+            let _ = f7.add_FrameCreated(
+                &FrameChildFrameCreatedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(child) = args.and_then(|a| a.Frame().ok()) {
+                        watch_frame(child, frames.clone(), on_message.clone());
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
     }
 }

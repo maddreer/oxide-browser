@@ -130,6 +130,8 @@ enum UserEvent {
     Ai(ai_native::Reply),
     /// The TensorRT for RTX download finished (true: it worked).
     AiPackDone(bool),
+    /// A message from an iframe's AI bridge (only AI messages are taken from iframes).
+    FrameMessage { tab: u32, frame: u32, body: String },
     /// The AI motion set-up moved on (download progress): the toolbars' pill is updated.
     AiProgress,
     /// A message from a window's toolbar (tabs, address bar, buttons).
@@ -270,10 +272,14 @@ struct Tab {
     thumb: Option<String>,
     /// The container it's in (its own cookies and sign-ins), if any.
     container: Option<String>,
-    /// Native AI motion: the page asked for the engine, and the memory shared with it once given.
-    ai_waiting: bool,
+    /// Native AI motion: the page frames (0: top) that asked for the engine, and the memory shared with each.
+    ai_waiting: HashSet<u32>,
+    /// When the engine last sent this tab a motion map (and the average time a frame takes), for the
+    /// toolbar's live pill.
+    ai_live: Option<(std::time::Instant, f32)>,
+    ai_pushed: Option<std::time::Instant>,
     #[cfg(windows)]
-    ai_buf: Option<win::SharedBuffer>,
+    ai_bufs: std::collections::HashMap<u32, win::SharedBuffer>,
 }
 
 /// A colored, named group of tabs that can be folded up.
@@ -335,6 +341,9 @@ struct App {
     want_spare: bool,
     /// The update bar was closed with "Later" (it comes back at the next check).
     update_bar_hidden: bool,
+    /// Each tab's iframes (by tab id), for AI motion in embedded video players.
+    #[cfg(windows)]
+    tab_frames: std::collections::HashMap<u32, win::Frames>,
     /// Tab groups (in any window; a tab keeps its group when it moves to another window).
     groups: Vec<TabGroup>,
     next_group: u32,
@@ -1898,9 +1907,11 @@ impl App {
             zoom: 1.0,
             thumb: None,
             container,
-            ai_waiting: false,
+            ai_waiting: HashSet::new(),
+            ai_live: None,
+            ai_pushed: None,
             #[cfg(windows)]
-            ai_buf: None,
+            ai_bufs: std::collections::HashMap::new(),
         });
         self.activate(self.tabs.len() - 1);
     }
@@ -1937,7 +1948,7 @@ impl App {
                 .with_initialization_script_for_main_only(glass_cfg_js(&glass), true)
                 .with_initialization_script_for_main_only(GLASS_JS, true)
                 .with_initialization_script_for_main_only(ai_motion_js(ai_motion), false)
-                .with_initialization_script_for_main_only(AI_BRIDGE_JS, true)
+                .with_initialization_script_for_main_only(AI_BRIDGE_JS, false)
                 .with_background_color(glass_page_background(&glass.0))
                 .with_initialization_script_for_main_only(PASSWORDS_JS, true)
                 .with_initialization_script_for_main_only(AUTOFILL_JS, true)
@@ -2075,6 +2086,13 @@ impl App {
             win::watch_zoom(&webview, move |factor| {
                 let _ = p_zoom.send_event(UserEvent::Zoom { tab: id, factor });
             });
+            // Iframes, for AI motion in embedded video players.
+            let frames = win::Frames::default();
+            let p_frame = self.proxy.clone();
+            win::watch_frames(&webview, frames.clone(), move |frame, body| {
+                let _ = p_frame.send_event(UserEvent::FrameMessage { tab: id, frame, body });
+            });
+            self.tab_frames.insert(id, frames);
             let p_focus = self.proxy.clone();
             win::on_got_focus(&webview, move || {
                 let _ = p_focus.send_event(UserEvent::TabFocused(id));
@@ -2360,6 +2378,8 @@ impl App {
             self.split = None;
         }
         let closed = self.tabs.remove(index); // dropping the WebView destroys it
+        #[cfg(windows)]
+        self.tab_frames.remove(&id);
         if !closed.private && closed.url != HOME {
             self.closed_tabs.push(closed.url.clone());
             if self.closed_tabs.len() > 25 {
@@ -4329,7 +4349,7 @@ impl App {
             // The user clicked or typed in a page.
             "input" => self.user_acted = true,
             // WideGlide's AI motion asking for, or using, the native engine.
-            "ai" => self.ai_page(tab_id, &msg),
+            "ai" => self.ai_page(tab_id, 0, &msg),
             // Any page may ask for browser shortcuts and ad-hiding CSS.
             "key" => self.shortcut(&s("k")),
             "cosmetic" => {
@@ -5356,6 +5376,14 @@ impl App {
             UserEvent::Ai(reply) => self.ai_reply(reply),
             UserEvent::AiPackDone(ok) => self.ai_pack_done(ok),
             UserEvent::AiProgress => self.ai_push_pill(),
+            UserEvent::FrameMessage { tab, frame, body } => {
+                let msg: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                match msg.get("t").and_then(Value::as_str) {
+                    Some("ai") => self.ai_page(tab, frame, &msg),
+                    Some("frame-gone") => self.ai_frame_gone(tab, frame),
+                    _ => {}
+                }
+            }
             UserEvent::Page { tab, source, body } => {
                 if let Ok(msg) = serde_json::from_str(&body) {
                     self.handle_page(tab, &source, msg);
@@ -5385,7 +5413,6 @@ impl App {
                         t.url = url.clone();
                     }
                     if started {
-                        t.ai_waiting = false;
                         t.pw_token = None;
                         t.blocked.set(0);
                         t.cosmetic_exceptions.clear();
@@ -5870,6 +5897,8 @@ fn main() -> wry::Result<()> {
         started_at: std::time::Instant::now(),
         user_acted: false,
         update_bar_hidden: false,
+        #[cfg(windows)]
+        tab_frames: std::collections::HashMap::new(),
         groups: Vec::new(),
         next_group: 1,
         popup_kind: String::new(),
@@ -6005,6 +6034,11 @@ fn main() -> wry::Result<()> {
                     | UserEvent::Permissions { tab, .. }
                     | UserEvent::Thumb { tab, .. }
                     | UserEvent::Fullscreen(tab, _) => {
+                        if !app.make_current_for_tab(*tab) {
+                            return;
+                        }
+                    }
+                    UserEvent::FrameMessage { tab, .. } => {
                         if !app.make_current_for_tab(*tab) {
                             return;
                         }
