@@ -404,6 +404,203 @@ fn add_extension_to(
     }));
 }
 
+/// A built-in extension (WideGlide): makes sure exactly one copy, the one from `folder`, is installed, and
+/// switched on or off as `enabled` says (off disables it; it stays installed with its settings). If it isn't
+/// installed yet it's loaded from `folder`; copies loaded from older version folders (remembered in
+/// `map_path`) and stray copies with the same name are removed afterwards, and `on_removed` gets each old
+/// folder so it can be deleted. Problems go to `log`; nothing here stops the browser from starting.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_builtin(
+    webview: &WebView,
+    name: &'static str,
+    folder: PathBuf,
+    enabled: bool,
+    map_path: PathBuf,
+    user_map_path: PathBuf,
+    log: Rc<dyn Fn(String)>,
+    on_removed: Rc<dyn Fn(PathBuf)>,
+) {
+    let profile = match profile(webview) {
+        Ok(p) => p,
+        Err(e) => return (*log)(format!("{name}: no browser profile for extensions: {}", e.message())),
+    };
+    enqueue(Box::new(move |done| {
+        // done() must run exactly once.
+        let done: Rc<RefCell<Option<Box<dyn FnOnce()>>>> = Rc::new(RefCell::new(Some(done)));
+        let finish: Rc<dyn Fn()> = {
+            let done = done.clone();
+            Rc::new(move || {
+                if let Some(d) = done.borrow_mut().take() {
+                    d();
+                }
+            })
+        };
+        let profile_cb = profile.clone();
+        let (log_cb, removed_cb, finish_cb) = (log.clone(), on_removed.clone(), finish.clone());
+        let listed = unsafe {
+            profile.GetBrowserExtensions(&ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(
+                move |result, list| {
+                    builtin_listed(
+                        result, list, profile_cb, name, folder, enabled, map_path, user_map_path, log_cb, removed_cb, finish_cb,
+                    );
+                    Ok(())
+                },
+            )))
+        };
+        if let Err(e) = listed {
+            (*log)(format!("{name}: could not list extensions: {}", e.message()));
+            (*finish)();
+        }
+    }));
+}
+
+/// The second half of sync_builtin, once WebView2 has listed the installed extensions.
+#[allow(clippy::too_many_arguments)]
+fn builtin_listed(
+    result: windows::core::Result<()>,
+    list: Option<ICoreWebView2BrowserExtensionList>,
+    profile: ICoreWebView2Profile7,
+    name: &'static str,
+    folder: PathBuf,
+    enabled: bool,
+    map_path: PathBuf,
+    user_map_path: PathBuf,
+    log: Rc<dyn Fn(String)>,
+    on_removed: Rc<dyn Fn(PathBuf)>,
+    finish: Rc<dyn Fn()>,
+) {
+    if let Err(e) = result {
+        (*log)(format!("{name}: could not list extensions: {}", e.message()));
+        return (*finish)();
+    }
+    let key = folder.to_string_lossy().into_owned();
+    let mut map = load_map(&map_path);
+    let user_ids: HashSet<String> = load_map(&user_map_path).into_values().collect();
+    let current_id = map.get(&key).cloned();
+    let ours: HashMap<String, String> = map.iter().map(|(f, id)| (id.clone(), f.clone())).collect();
+    let mut current: Option<ICoreWebView2BrowserExtension> = None;
+    let mut old: Vec<(ICoreWebView2BrowserExtension, Option<PathBuf>)> = Vec::new();
+    if let Some(list) = list {
+        let mut count = 0u32;
+        let _ = unsafe { list.Count(&mut count) };
+        for i in 0..count {
+            let Ok(ext) = (unsafe { list.GetValueAtIndex(i) }) else { continue };
+            let id = ext_id(&ext);
+            if current.is_none() && Some(&id) == current_id.as_ref() {
+                current = Some(ext);
+            } else if let Some(f) = ours.get(&id) {
+                old.push((ext, Some(PathBuf::from(f))));
+            } else if !user_ids.contains(&id) && raw_name(&ext) == name {
+                // A copy that isn't ours and wasn't installed by the user: a leftover.
+                old.push((ext, None));
+            }
+        }
+    }
+    match current {
+        Some(ext) => {
+            if ext_enabled(&ext) != enabled {
+                set_enabled(&ext, enabled, name, log.clone());
+            }
+            (*log)(format!("{name}: loaded {key} ({}, {})", ext_id(&ext), if enabled { "on" } else { "off" }));
+            remove_builtin_copies(old, name, map_path, log, on_removed);
+            (*finish)();
+        }
+        None => {
+            let (log2, finish2, key2, map_path2) = (log.clone(), finish.clone(), key.clone(), map_path.clone());
+            let added = unsafe {
+                profile.AddBrowserExtension(
+                    &HSTRING::from(folder.as_path()),
+                    &ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |res, ext| {
+                        match (res, ext) {
+                            (Ok(()), Some(ext)) => {
+                                let id = ext_id(&ext);
+                                map.insert(key2.clone(), id.clone());
+                                save_map(&map_path2, &map);
+                                if !enabled {
+                                    set_enabled(&ext, false, name, log2.clone());
+                                }
+                                (*log2)(format!("{name}: installed {key2} ({id}, {})", if enabled { "on" } else { "off" }));
+                                remove_builtin_copies(old, name, map_path2, log2.clone(), on_removed);
+                            }
+                            (Err(e), _) => (*log2)(format!("{name}: could not load {key2}: {}", e.message())),
+                            _ => (*log2)(format!("{name}: could not load {key2}")),
+                        }
+                        (*finish2)();
+                        Ok(())
+                    })),
+                )
+            };
+            if let Err(e) = added {
+                (*log)(format!("{name}: could not load {key}: {}", e.message()));
+                (*finish)();
+            }
+        }
+    }
+}
+
+/// Removes old copies of a built-in extension, forgets them, and hands their folders to `on_removed`.
+fn remove_builtin_copies(
+    old: Vec<(ICoreWebView2BrowserExtension, Option<PathBuf>)>,
+    name: &'static str,
+    map_path: PathBuf,
+    log: Rc<dyn Fn(String)>,
+    on_removed: Rc<dyn Fn(PathBuf)>,
+) {
+    for (ext, folder) in old {
+        let (log2, on_removed, map_path) = (log.clone(), on_removed.clone(), map_path.clone());
+        let id = ext_id(&ext);
+        let r = unsafe {
+            ext.Remove(&BrowserExtensionRemoveCompletedHandler::create(Box::new(move |res| {
+                match res {
+                    Ok(()) => {
+                        let mut map = load_map(&map_path);
+                        map.retain(|_, v| *v != id);
+                        save_map(&map_path, &map);
+                        if let Some(f) = folder {
+                            (*on_removed)(f);
+                        }
+                        (*log2)(format!("{name}: removed an old copy ({id})"));
+                    }
+                    Err(e) => (*log2)(format!("{name}: could not remove an old copy: {}", e.message())),
+                }
+                Ok(())
+            })))
+        };
+        if let Err(e) = r {
+            (*log)(format!("{name}: could not remove an old copy: {}", e.message()));
+        }
+    }
+}
+
+/// An extension's name as WebView2 reports it.
+fn raw_name(ext: &ICoreWebView2BrowserExtension) -> String {
+    unsafe {
+        let mut name = PWSTR::null();
+        if ext.Name(&mut name).is_ok() {
+            return take_pwstr(name);
+        }
+    }
+    String::new()
+}
+
+fn set_enabled(ext: &ICoreWebView2BrowserExtension, on: bool, name: &'static str, log: Rc<dyn Fn(String)>) {
+    let log2 = log.clone();
+    let r = unsafe {
+        ext.Enable(
+            on,
+            &BrowserExtensionEnableCompletedHandler::create(Box::new(move |res| {
+                if let Err(e) = res {
+                    (*log2)(format!("{name}: could not switch it {}: {}", if on { "on" } else { "off" }, e.message()));
+                }
+                Ok(())
+            })),
+        )
+    };
+    if let Err(e) = r {
+        (*log)(format!("{name}: could not switch it {}: {}", if on { "on" } else { "off" }, e.message()));
+    }
+}
+
 /// Lets a crashed extension be loaded again.
 pub fn retry_extension(
     webview: &WebView,
@@ -596,7 +793,8 @@ pub fn sync_extensions(
                     .filter_map(|f| saved.get(&f.to_string_lossy().into_owned()).cloned())
                     .collect();
                 for (id, ext) in &installed {
-                    if !wanted.contains(id) {
+                    // Built-in extensions (WideGlide) are looked after by sync_builtin, not by the folder list.
+                    if !wanted.contains(id) && raw_name(ext) != crate::builtin::WIDEGLIDE_NAME {
                         let _ = ext.Remove(&BrowserExtensionRemoveCompletedHandler::create(Box::new(|_| Ok(()))));
                     }
                 }

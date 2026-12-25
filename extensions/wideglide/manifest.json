@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "WideGlide",
+  "version": "1.1.0",
+  "description": "Free video fill, elastic stretch, motion smoothing, glow and picture controls. No account, no tracking.",
+  "minimum_chrome_version": "111",
+  "permissions": ["storage"],
+  "action": { "default_title": "WideGlide: open the video panel" },
+  "icons": { "16": "icon16.png", "48": "icon48.png", "128": "icon128.png" },
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [{
+    "matches": ["http://*/*", "https://*/*"],
+    "js": ["engine.js", "main.js"],
+    "all_frames": true,
+    "run_at": "document_idle"
+  }]
+}

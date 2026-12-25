@@ -89,6 +89,8 @@ pub struct Settings {
     /// Dark mode for every site: sites are told you prefer dark, and light sites without a dark theme get
     /// repainted dark.
     pub dark_all: bool,
+    /// The built-in video enhancer, WideGlide (off disables the extension; it stays installed).
+    pub wideglide: bool,
 }
 
 /// A container: tabs in it have their own cookies and sign-ins, separate from other tabs.
@@ -152,6 +154,7 @@ impl Default for Settings {
             glass_clear: 100,
             glass_dark: true,
             dark_all: false,
+            wideglide: true,
         }
     }
 }

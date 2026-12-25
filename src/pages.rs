@@ -547,6 +547,13 @@ fn settings(ctx: &PageContext) -> String {
   <p class="muted">YouTube ad blocking is {yt_state}. It removes ads before the player schedules them and skips any that get through.
      Premium has no ads, so with this on Oxide leaves YouTube alone.</p>
 </div>
+<h2>Video enhancer</h2>
+<div class="card">
+  <label><input type="checkbox" id="wideglide" {wideglide}> Video enhancer (WideGlide)</label>
+  <p class="muted">Built into Oxide. Move the mouse over a video for a bar with Fill, Screen, Motion, Glow, Picture and Presets.
+     Shortcuts: Alt+Shift+Z fill, Alt+Shift+X settings, Alt+Shift+F smooth motion, Alt+Shift+G glow.
+     Turning it off keeps your WideGlide settings for when you turn it back on. Reload open video pages after switching.</p>
+</div>
 <h2>On startup</h2>
 <div class="card">
   <label style="display:block; margin:4px 0"><input type="radio" name="startup" value="restore" {restore_on}> Continue where you left off</label>
@@ -712,10 +719,12 @@ fn settings(ctx: &PageContext) -> String {
         },
         yt_state = if ctx.store.youtube_blocking_off() { "<b>off</b>" } else { "<span class=\"ok\">on</span>" },
         autoplay = if s.block_autoplay { "checked" } else { "" },
+        wideglide = if s.wideglide { "checked" } else { "" },
     );
     let script = r#"
 document.getElementById('ab').addEventListener('change', e => act('set_adblock', {on: e.target.checked}));
 document.getElementById('autoplay').addEventListener('change', e => act('set_autoplay', {on: e.target.checked}));
+document.getElementById('wideglide').addEventListener('change', e => act('set_wideglide', {on: e.target.checked}));
 document.querySelectorAll('input[name=startup]').forEach(r => r.addEventListener('change', e => act('set_restore', {on: e.target.value === 'restore'})));
 const ramSave = () => act('set_ram_limit', {mb: +document.getElementById('ramlimit').value, hard: document.getElementById('ramhard').checked});
 document.getElementById('ramlimit').addEventListener('change', ramSave);

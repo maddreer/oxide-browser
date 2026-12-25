@@ -3,6 +3,7 @@
 
 mod apps;
 mod autofill;
+mod builtin;
 mod filters;
 mod memory;
 mod network;
@@ -489,6 +490,31 @@ fn data_dir() -> PathBuf {
         }
     }
     dir
+}
+
+/// The built-in video enhancer, WideGlide: written to its version's folder if needed, loaded (or switched on
+/// or off) in the browser's profile, with older copies removed. Errors go to oxide.log; never stops startup.
+#[cfg(windows)]
+fn sync_wideglide(webview: &WebView, data_dir: &std::path::Path, enabled: bool) {
+    let log_dir = data_dir.to_path_buf();
+    let log: std::rc::Rc<dyn Fn(String)> = std::rc::Rc::new(move |m: String| builtin::log(&log_dir, &m));
+    let folder = match builtin::ensure_wideglide(data_dir) {
+        Ok(f) => f,
+        Err(e) => return (*log)(format!("WideGlide: could not write its files: {e}")),
+    };
+    let on_removed: std::rc::Rc<dyn Fn(PathBuf)> = std::rc::Rc::new(|f: PathBuf| {
+        let _ = fs::remove_dir_all(f);
+    });
+    win::sync_builtin(
+        webview,
+        builtin::WIDEGLIDE_NAME,
+        folder,
+        enabled,
+        data_dir.join("builtin.json"),
+        data_dir.join("extensions.json"),
+        log,
+        on_removed,
+    );
 }
 
 /// The WebView2 profile a container's tabs use.
@@ -1981,6 +2007,10 @@ impl App {
                 .iter()
                 .filter(|e| e.enabled && e.status == "Loaded")
                 .map(|e| self.shared.ext_dir.join(&e.folder))
+                .chain(
+                    // The built-in video enhancer, when it's on.
+                    self.shared.store.lock().unwrap().settings.wideglide.then(|| builtin::wideglide_folder(&self.shared.data_dir)),
+                )
                 .collect();
             win::mirror_extensions(&webview, &container_profile(c), folders);
         }
@@ -4713,6 +4743,17 @@ impl App {
                     }
                 }
             }
+            "set_wideglide" => {
+                let on = msg.get("on").and_then(Value::as_bool).unwrap_or(true);
+                {
+                    let mut st = store.lock().unwrap();
+                    st.settings.wideglide = on;
+                    st.save_settings();
+                }
+                #[cfg(windows)]
+                sync_wideglide(&self.toolbar, &self.shared.data_dir, on);
+                self.reload_internal_pages("settings");
+            }
             "set_autoplay" => {
                 {
                     let mut st = store.lock().unwrap();
@@ -5706,8 +5747,11 @@ fn main() -> wry::Result<()> {
                 let _ = p.send_event(UserEvent::ExtensionsChanged);
             },
         ) {
-            eprintln!("extensions could not load: {e}");
+            builtin::log(&data_dir, &format!("extensions could not load: {e}"));
         }
+        // The built-in video enhancer.
+        let wideglide_on = shared.store.lock().unwrap().settings.wideglide;
+        sync_wideglide(&toolbar, &data_dir, wideglide_on);
     }
 
     let engine: SharedEngine = Default::default();

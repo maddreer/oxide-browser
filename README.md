@@ -44,6 +44,11 @@ unknown publisher because the installer isn't code-signed.
   red when YouTube ads are blocked, gold when YouTube ad blocking is off (Premium, or the ad blocker switched off for
   YouTube), fading into green when SponsorBlock skips sponsors. Click it for YouTube settings: "I pay for YouTube
   Premium", SponsorBlock on or off, and what it skips.
+- **Video enhancer (WideGlide) built in**: move the mouse over a video for a bar with Fill, Screen, Motion, Glow,
+  Picture and Presets (Alt+Shift+Z fill, Alt+Shift+X settings, Alt+Shift+F smooth motion, Alt+Shift+G glow).
+  Comes with Oxide, nothing to install; switch it off in Settings > Video enhancer (that disables it and keeps its
+  settings). Each version is written once to its own folder (`builtin\wideglide\<version>` in Oxide's data folder)
+  and loaded at startup; an update loads the new folder and removes the old copy. Problems go to `oxide.log`.
 - **Dark mode for every site**: one switch in the side bar's Glass & Dark panel. Sites with a dark theme of their own
   switch to it; light sites without one get their white turned dark grey and their text made light (pictures and
   colours stay as they are).
@@ -178,6 +183,7 @@ Edit `filters\my-filters.txt` (Adblock Plus / uBlock syntax), then click "Update
 - `src/passwords.rs` / `src/passwords.js`: password vault and the in-page save/fill part
 - `src/youtube.js`: the YouTube ad blocker
 - `src/sponsorblock.rs`, `src/sponsorblock.js`: SponsorBlock lookup (from Stream Tube, MIT) and skipping on YouTube pages
+- `src/builtin.rs`, `extensions/wideglide/`: extensions that come with Oxide (WideGlide), and oxide.log
 - `src/glass.js`, `src/glass-backdrop.html`: Glass mode (see-through page backgrounds and readable text on glass; the
   wallpaper layer drawn behind the pages)
 - `src/netflix.js`: Netflix ad skipping, pause-ad closing, intro skipping and "still watching" answers
