@@ -155,9 +155,11 @@ void main(){ vec2 p=vec2(uv.x,1.-uv.y); vec2 q;
         if (r.w !== w || r.h !== h) { gl.deleteTexture(r.f); gl.deleteTexture(r.m); r = { f: this.tex(w, h, gl.RGBA16F), m: this.tex(w, h, gl.R16F), w, h }; }
         this.aiTex.set(id, r);
       }
+      // Float32Array from the WebGPU helper, half floats (Uint16Array) from Oxide's native engine.
+      const type = flow instanceof Uint16Array ? gl.HALF_FLOAT : gl.FLOAT;
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, r.f); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.FLOAT, flow);
-      gl.bindTexture(gl.TEXTURE_2D, r.m); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RED, gl.FLOAT, mask);
+      gl.bindTexture(gl.TEXTURE_2D, r.f); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, type, flow);
+      gl.bindTexture(gl.TEXTURE_2D, r.m); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RED, type, mask);
     }
     // Times for the clock in main.js: the pair a -> b goes on screen at `start` (the newest frame's time).
     timing() { const n = this.times.length; return this.ai ? { a: this.times[0], b: this.times[1], start: this.times[2] } : { a: this.times[0], b: this.times[1], start: this.times[n - 1] }; }

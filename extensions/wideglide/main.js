@@ -116,6 +116,35 @@
   // RIFE runs on the GPU in a hidden WideGlide page (ai/ai.html); it gets each new frame and sends back the
   // motion map that the engine draws the in-between frames from. Oxide marks pages with data-oxide-ai-motion.
   let ai = null, aiFailed = '';
+  // Oxide can run RIFE natively (TensorRT for RTX on NVIDIA RTX cards) through a bridge in the page's top frame.
+  // native.state: 'unknown' (not asked), 'asking', 'ready', 'preparing' (setting up: use WebGPU meanwhile),
+  // 'none' (no native engine here: use WebGPU).
+  const native = { state: 'unknown', text: '', w: 0, h: 0, backend: '', ms: 0 };
+  addEventListener('message', e => {
+    const m = e.data;
+    if (e.source !== window || !m || m.type !== 'oxide-ai') return;
+    if (m.op === 'state') { native.state = m.state === 'preparing' || m.state === 'idle' ? 'preparing' : 'none'; native.text = m.text || ''; }
+    else if (m.op === 'native') Object.assign(native, { state: 'ready', w: m.w, h: m.h, backend: m.backend, ms: m.ms, text: '' });
+    else if (ai && ai.native) {
+      if (m.op === 'flow') { ai.ms = ai.ms ? ai.ms * .9 + m.ms * .1 : m.ms; if (engine && engine.ai === ai) engine.aiResult(m.id, m.w, m.h, m.flow, m.mask); }
+    }
+  });
+  function askNative() {
+    if (window.top !== window) { native.state = 'none'; return; }   // the bridge is in the top frame only
+    native.state = 'asking';
+    window.postMessage({ type: 'oxide-ai-page', op: 'hello' }, '*');
+    setTimeout(() => { if (native.state === 'asking') native.state = 'none'; }, 1500);
+  }
+  function makeNativeAI() {
+    const h = { native: true, ready: true, ms: 0, frame: { isConnected: true },
+      get state() { return `AI motion on (${native.backend}`; },
+      send(src, id) {
+        createImageBitmap(src, { resizeWidth: native.w, resizeHeight: native.h, resizeQuality: 'low' })
+          .then(bmp => window.postMessage({ type: 'oxide-ai-page', op: 'frame', id, bmp }, '*', [bmp])).catch(() => {});
+      },
+      destroy() { window.postMessage({ type: 'oxide-ai-page', op: 'bye' }, '*'); native.state = 'unknown'; } };
+    return h;
+  }
   const aiWanted = () => document.documentElement.dataset.oxideAiMotion === '1' && S.fluid && S.fluidAmt > 0;
   function killAI() { if (ai) { if (engine) engine.setAI(null); ai.destroy(); ai = null; } }
   function makeAI() {
@@ -142,9 +171,16 @@
   }
   function syncAI() {
     if (!engine) return;
-    const want = aiWanted() && !aiFailed && engine.hasFloat;
-    if (want && (!ai || !ai.frame.isConnected)) { if (ai) killAI(); ai = makeAI(); engine.setAI(ai); }
-    else if (!want && ai) killAI();
+    const want = aiWanted() && engine.hasFloat;
+    if (!want) { if (ai) killAI(); return; }
+    if (native.state === 'unknown') askNative();
+    if (native.state === 'ready') {
+      if (!ai || !ai.native) { if (ai) killAI(); ai = makeNativeAI(); engine.setAI(ai); }
+    } else if (ai && ai.native) {
+      killAI();
+    } else if ((native.state === 'none' || native.state === 'preparing') && !aiFailed && (!ai || !ai.frame.isConnected)) {
+      if (ai) killAI(); ai = makeAI(); engine.setAI(ai);
+    }
   }
   function ensureGL() {
     if (engine) { if (engine.canvas.previousElementSibling !== video) video.after(engine.canvas); return true; }
@@ -327,7 +363,9 @@
     if (!open()) return; let s = `${video.videoWidth}\u00d7${video.videoHeight}`, warn = false;
     if (blocked && needsGL()) { s = blocked; warn = true; }
     else if (S.fluid) { const f = srcDt ? Math.round(1 / srcDt * (video.playbackRate || 1)) : 0; if (engine && !engine.hasFloat) { s = 'This graphics card cannot run smooth motion.'; warn = true; } else if (f) s += f >= hz * .9 ? `, already ${f} fps on a ${hz} Hz screen` : `, ${f} fps smoothed to ${hz} Hz`;
-      if (ai) s += `. ${ai.state}${ai.ms ? ` (RIFE, ${Math.round(ai.ms)} ms a frame)` : ''}`;
+      if (ai && ai.native) s += `. ${ai.state}${ai.ms ? `, ${ai.ms.toFixed(1)} ms a frame` : ''})`;
+      else if (ai) s += `. ${ai.state}${ai.ms ? ` (RIFE on WebGPU, ${Math.round(ai.ms)} ms a frame)` : ''}`;
+      if (!(ai && ai.native) && native.state === 'preparing' && native.text) s += '. Native: ' + native.text;
       else if (aiFailed && document.documentElement.dataset.oxideAiMotion === '1') { s += '. ' + aiFailed; warn = true; } }
     if (S.mode !== 'off' && zoomMode() === 'off') s += '. Screen mode starts in full screen.';
     stat.textContent = s; stat.classList.toggle('warn', warn);

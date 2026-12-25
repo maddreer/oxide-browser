@@ -3,6 +3,8 @@
 
 mod apps;
 mod autofill;
+mod ai_host;
+mod ai_native;
 mod builtin;
 mod filters;
 mod memory;
@@ -59,6 +61,8 @@ const CONTENT_JS: &str = include_str!("content.js");
 const YOUTUBE_JS: &str = include_str!("youtube.js");
 const SPONSORBLOCK_JS: &str = include_str!("sponsorblock.js");
 const NETFLIX_JS: &str = include_str!("netflix.js");
+/// The page side of the experimental native AI motion (in each page's top frame).
+const AI_BRIDGE_JS: &str = include_str!("ai_bridge.js");
 const GLASS_JS: &str = include_str!("glass.js");
 const PASSWORDS_JS: &str = include_str!("passwords.js");
 const AUTOFILL_JS: &str = include_str!("autofill.js");
@@ -122,6 +126,12 @@ fn ai_motion_js(on: bool) -> String {
 }
 
 enum UserEvent {
+    /// From the native AI motion engine.
+    Ai(ai_native::Reply),
+    /// The TensorRT for RTX download finished (true: it worked).
+    AiPackDone(bool),
+    /// The AI motion set-up moved on (download progress): the toolbars' pill is updated.
+    AiProgress,
     /// A message from a window's toolbar (tabs, address bar, buttons).
     Toolbar(tao::window::WindowId, String),
     /// A message from a web page in a tab. `source` is the page that sent it.
@@ -206,6 +216,8 @@ struct Shared {
     root_dir: PathBuf,
     profile: String,    /// The last pop-up menu shown, sent again when the menu's page finishes loading.
     popup_payload: Mutex<String>,
+    /// The experimental native AI motion engine (TensorRT for RTX).
+    ai: Mutex<ai_host::AiState>,
 }
 
 impl Shared {
@@ -258,6 +270,10 @@ struct Tab {
     thumb: Option<String>,
     /// The container it's in (its own cookies and sign-ins), if any.
     container: Option<String>,
+    /// Native AI motion: the page asked for the engine, and the memory shared with it once given.
+    ai_waiting: bool,
+    #[cfg(windows)]
+    ai_buf: Option<win::SharedBuffer>,
 }
 
 /// A colored, named group of tabs that can be folded up.
@@ -615,6 +631,17 @@ fn serve_internal(shared: &Shared, request: Request<Vec<u8>>) -> Response<Cow<'s
     }
     // The tab strip and toolbar. Loaded from here (not as a bare HTML string) so its theme images load:
     // WebView2 doesn't pass a string-loaded page's image requests to this handler.
+    // Where the native AI motion engine stands, for Settings.
+    if path == "/ai-status" {
+        let on = shared.store.lock().unwrap().settings.ai_motion;
+        let (state, text) = shared.ai.lock().unwrap().status.describe();
+        let body = serde_json::json!({"on": on, "state": state, "text": text}).to_string();
+        return Response::builder()
+            .header("Content-Type", "application/json")
+            .header("Cache-Control", "no-store")
+            .body(Cow::Owned(body.into_bytes()))
+            .unwrap();
+    }
     if path == "/toolbar" {
         return Response::builder()
             .header("Content-Type", "text/html; charset=utf-8")
@@ -1871,6 +1898,9 @@ impl App {
             zoom: 1.0,
             thumb: None,
             container,
+            ai_waiting: false,
+            #[cfg(windows)]
+            ai_buf: None,
         });
         self.activate(self.tabs.len() - 1);
     }
@@ -1907,6 +1937,7 @@ impl App {
                 .with_initialization_script_for_main_only(glass_cfg_js(&glass), true)
                 .with_initialization_script_for_main_only(GLASS_JS, true)
                 .with_initialization_script_for_main_only(ai_motion_js(ai_motion), false)
+                .with_initialization_script_for_main_only(AI_BRIDGE_JS, true)
                 .with_background_color(glass_page_background(&glass.0))
                 .with_initialization_script_for_main_only(PASSWORDS_JS, true)
                 .with_initialization_script_for_main_only(AUTOFILL_JS, true)
@@ -2634,6 +2665,7 @@ impl App {
             "login": login,
             "store": store_state,
             "update": self.update_bar_state(),
+            "ai": self.ai_pill(),
             "url": pages::display_url(&active.url),
             "canBack": can_back,
             "canForward": can_forward,
@@ -4296,6 +4328,8 @@ impl App {
         match msg.get("t").and_then(Value::as_str).unwrap_or("") {
             // The user clicked or typed in a page.
             "input" => self.user_acted = true,
+            // WideGlide's AI motion asking for, or using, the native engine.
+            "ai" => self.ai_page(tab_id, &msg),
             // Any page may ask for browser shortcuts and ad-hiding CSS.
             "key" => self.shortcut(&s("k")),
             "cosmetic" => {
@@ -4771,6 +4805,7 @@ impl App {
                     st.settings.ai_motion = on;
                     st.save_settings();
                 }
+                self.ai_setting(on);
                 // Open pages switch straight away (their main frame; embedded players on their next load).
                 let js = ai_motion_js(on);
                 self.for_all_windows(|app| {
@@ -5318,6 +5353,9 @@ impl App {
                     self.handle_toolbar(msg);
                 }
             }
+            UserEvent::Ai(reply) => self.ai_reply(reply),
+            UserEvent::AiPackDone(ok) => self.ai_pack_done(ok),
+            UserEvent::AiProgress => self.ai_push_pill(),
             UserEvent::Page { tab, source, body } => {
                 if let Ok(msg) = serde_json::from_str(&body) {
                     self.handle_page(tab, &source, msg);
@@ -5347,11 +5385,15 @@ impl App {
                         t.url = url.clone();
                     }
                     if started {
+                        t.ai_waiting = false;
                         t.pw_token = None;
                         t.blocked.set(0);
                         t.cosmetic_exceptions.clear();
                         t.generichide = false;
                     }
+                }
+                if started {
+                    self.ai_drop_tab(index);
                 }
                 if !started && !self.tabs[index].private {
                     self.save_session();
@@ -5727,6 +5769,7 @@ fn main() -> wry::Result<()> {
         root_dir: root_dir.clone(),
         profile: profile.clone(),
         popup_payload: Mutex::new(String::new()),
+        ai: Mutex::new(Default::default()),
     });
     // Themes installed as extensions by older versions move to the themes folder.
     let _ = fs::create_dir_all(&shared.themes_dir);
@@ -5964,6 +6007,13 @@ fn main() -> wry::Result<()> {
                     | UserEvent::Fullscreen(tab, _) => {
                         if !app.make_current_for_tab(*tab) {
                             return;
+                        }
+                    }
+                    UserEvent::Ai(reply) => {
+                        if let Some(tab) = reply.tab() {
+                            if !app.make_current_for_tab(tab) {
+                                return;
+                            }
                         }
                     }
                     _ => {}

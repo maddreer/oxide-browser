@@ -89,6 +89,16 @@
   @keyframes dlfail { 0%,60% { background: rgba(230,80,80,.28); color: #ff8a8a; } 100% { background: transparent; } }
   #mem { font-size: 12px; padding: 0 8px; opacity: .8; font-variant-numeric: tabular-nums; white-space: nowrap; }
   #mem:empty { display: none; }
+  /* AI motion set-up: shown while TensorRT for RTX downloads and starts, then briefly when it's ready. */
+  #aipill { font-size: 12px; padding: 0 10px; height: 24px; margin: 4px 2px; border-radius: 12px; white-space: nowrap;
+    font-variant-numeric: tabular-nums; color: #e6e8ef; position: relative; overflow: hidden; background: #2b2e37; }
+  #aipill .bar { position: absolute; left: 0; top: 0; bottom: 0; background: #3d6fd8; opacity: .55; transition: width .3s; }
+  #aipill.busy .bar { width: 35% !important; animation: aislide 1.4s ease-in-out infinite; }
+  @keyframes aislide { from { left: -35%; } to { left: 100%; } }
+  #aipill.done { background: #1f5f3a; }
+  #aipill.fail { background: #5a4520; }
+  #aipill span { position: relative; }
+  #aipill[hidden] { display: none; }
   #mem.warn { color: #ffb347; opacity: 1; }
   .b svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   #addr { flex: 1; height: 32px; border: 1px solid transparent; border-radius: 16px; background: #121317; color: #e7e8ec;
@@ -369,6 +379,7 @@
   <button id="store" hidden title="Install this extension">Add to Oxide Browser</button>
   <button class="b" id="star" title="Bookmark this page">☆</button>
   <button class="b" id="shield" title="Ad blocker"><svg viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/></svg><span class="n"></span></button>
+  <button class="b" id="aipill" hidden><i class="bar"></i><span></span></button>
   <button class="b" id="mem" title="Memory used by Oxide (all processes). Click for the task manager (Shift+Esc)"></button>
   <div class="sep"></div>
   <button class="b" id="bookmarks" title="Bookmarks"><svg viewBox="0 0 24 24"><path d="M6 3h12v18l-6-4-6 4z"/></svg></button>
@@ -640,6 +651,7 @@ function renderTabs() {
 }
 function updateBars(s) {
   window.rbUpdateBar(s.update);
+  if (s.ai !== undefined && JSON.stringify(s.ai) !== window.__aiLast) { window.__aiLast = JSON.stringify(s.ai); window.rbAi(s.ai); }
   $('back').disabled = !s.canBack;
   $('fwd').disabled = !s.canForward;
   const loading = s.tabs.some(t => t.active && t.loading);
@@ -919,6 +931,22 @@ $('store').onclick = () => send('install_ext');
 $('shield').onclick = () => send('shield');
 window.rbMemory = (text, warn) => { $('mem').textContent = text; $('mem').classList.toggle('warn', !!warn); };
 $('mem').onclick = () => send('key', { k: 'taskmgr' });
+// AI motion set-up pill: s = { text, title, pct (-1: no number), kind: 'busy' | 'done' | 'fail' } or null.
+let aiHide = 0;
+window.rbAi = s => {
+  const p = $('aipill');
+  clearTimeout(aiHide);
+  if (!s) { p.hidden = true; return; }
+  p.hidden = false;
+  p.querySelector('span').textContent = s.text;
+  p.title = s.title || '';
+  p.classList.toggle('busy', s.kind === 'busy' && s.pct < 0);
+  p.classList.toggle('done', s.kind === 'done');
+  p.classList.toggle('fail', s.kind === 'fail');
+  p.querySelector('.bar').style.width = s.kind === 'busy' && s.pct >= 0 ? s.pct + '%' : '0';
+  if (s.kind !== 'busy') aiHide = setTimeout(() => { p.hidden = true; }, 6000);
+};
+$('aipill').onclick = () => send('open', { url: 'oxide://settings' });
 for (const page of ['bookmarks', 'history', 'passwords', 'extensions', 'settings']) $(page).onclick = () => send('open', { url: 'oxide://' + page });
 // Download button: opens the download panel.
 $('downloads').onclick = () => send('dl_toggle');

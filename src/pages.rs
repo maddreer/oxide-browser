@@ -562,6 +562,10 @@ fn settings(ctx: &PageContext) -> String {
      the GPU harder and the picture runs one more frame behind the sound's timing than usual. Turn on Motion in
      WideGlide's bar (Alt+Shift+F); its settings show whether AI motion is running and how long each frame takes.
      If the card can't run it, WideGlide quietly goes back to normal smooth motion. Off by default.</p>
+  <p class="muted">On an NVIDIA GeForce RTX 30-series card or newer, Oxide sets this up by itself: it downloads NVIDIA
+     TensorRT for RTX once (about 120 MB, checked against known checksums) and runs RIFE natively, much faster.
+     Other cards use WebGPU. There's nothing to choose.</p>
+  <p id="aistate" style="margin:6px 0 0"></p>
 </div>
 <h2>On startup</h2>
 <div class="card">
@@ -736,6 +740,13 @@ document.getElementById('ab').addEventListener('change', e => act('set_adblock',
 document.getElementById('autoplay').addEventListener('change', e => act('set_autoplay', {on: e.target.checked}));
 document.getElementById('wideglide').addEventListener('change', e => act('set_wideglide', {on: e.target.checked}));
 document.getElementById('aimotion').addEventListener('change', e => act('set_ai_motion', {on: e.target.checked}));
+(function aiState() {
+  const el = document.getElementById('aistate');
+  fetch('/ai-status', {cache: 'no-store'}).then(r => r.json()).then(s => {
+    el.textContent = s.on ? 'Engine: ' + s.text : '';
+    el.className = s.state === 'ready' ? 'ok' : 'muted';
+  }).catch(() => {}).finally(() => setTimeout(aiState, 1000));
+})();
 document.querySelectorAll('input[name=startup]').forEach(r => r.addEventListener('change', e => act('set_restore', {on: e.target.value === 'restore'})));
 const ramSave = () => act('set_ram_limit', {mb: +document.getElementById('ramlimit').value, hard: document.getElementById('ramhard').checked});
 document.getElementById('ramlimit').addEventListener('change', ramSave);

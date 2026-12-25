@@ -55,6 +55,12 @@ unknown publisher because the installer isn't code-signed.
   it, WideGlide falls back to its normal smooth motion. RIFE (MIT) is by hzwer (github.com/hzwer/ECCV2022-RIFE),
   the ONNX export is from vs-mlrt, and it runs in ONNX Runtime Web (MIT, Microsoft); see
   `extensions/wideglide/ai/NOTICE.txt`.
+  On an NVIDIA GeForce RTX 30-series card or newer (with a driver that supports CUDA 13), Oxide runs RIFE natively
+  instead, with NVIDIA TensorRT for RTX, at 1280x768 (about 18 ms a frame on an RTX 5070 Ti). Nothing to choose:
+  Oxide reads the card through the NVIDIA driver's nvml.dll and, only on a supported card, downloads Microsoft's
+  ONNX Runtime and NVIDIA's TensorRT for RTX plug-in once from PyPI (about 120 MB, checked against SHA-256s in
+  `src/ai_native.rs`) into `%LOCALAPPDATA%\OxideBrowser\ai`. A pill in the toolbar shows the download and set-up.
+  Frames and motion maps pass through a WebView2 shared buffer (`src/ai_bridge.js`, `src/ai_host.rs`).
 - **Dark mode for every site**: one switch in the side bar's Glass & Dark panel. Sites with a dark theme of their own
   switch to it; light sites without one get their white turned dark grey and their text made light (pictures and
   colours stay as they are).

@@ -1747,3 +1747,54 @@ pub fn send_to_back(view: &WebView) {
         let _ = SetWindowPos(view.hwnd(), Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
     }
 }
+
+/// Memory shared between Oxide and one page (WebView2's shared buffer): the page sees it as an ArrayBuffer.
+/// Used by the experimental native AI motion to pass video frames and motion maps without copying them
+/// through messages. Closed when dropped.
+pub struct SharedBuffer {
+    buf: ICoreWebView2SharedBuffer,
+    ptr: *mut u8,
+    size: usize,
+}
+
+impl SharedBuffer {
+    pub fn bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.size) }
+    }
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.size) }
+    }
+}
+
+impl Drop for SharedBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.buf.Close();
+        }
+    }
+}
+
+/// Makes a shared buffer of `size` bytes and hands it to the page's top document, where
+/// `chrome.webview` fires `sharedbufferreceived` with `additionalData` = `json`.
+pub fn post_shared_buffer(webview: &WebView, size: usize, json: &str) -> std::result::Result<SharedBuffer, String> {
+    unsafe {
+        let env = webview
+            .environment()
+            .cast::<ICoreWebView2Environment12>()
+            .map_err(|_| "this WebView2 runtime is too old for shared buffers".to_string())?;
+        let buf = env.CreateSharedBuffer(size as u64).map_err(|e| e.to_string())?;
+        let mut ptr = std::ptr::null_mut();
+        buf.Buffer(&mut ptr).map_err(|e| e.to_string())?;
+        if ptr.is_null() {
+            return Err("no shared memory".into());
+        }
+        let shared = SharedBuffer { buf, ptr, size };
+        let core = webview
+            .webview()
+            .cast::<ICoreWebView2_17>()
+            .map_err(|_| "this WebView2 runtime is too old for shared buffers".to_string())?;
+        core.PostSharedBufferToScript(&shared.buf, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_WRITE, &HSTRING::from(json))
+            .map_err(|e| e.to_string())?;
+        Ok(shared)
+    }
+}
