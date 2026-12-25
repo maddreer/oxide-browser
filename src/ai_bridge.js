@@ -55,20 +55,43 @@
     else if (m.op === 'frame') frame(m.id, m.bmp, m.vw, m.vh, m.fps);
   });
 
-  function frame(id, bmp, vw, vh, fps) {
+  // Copying a frame into the shared memory: the GPU reads it back on its own (VideoFrame.copyTo), so the page's
+  // thread isn't held up the way getImageData holds it (10 ms a 1280x768 frame). Older engines: getImageData.
+  let gpuCopy = typeof VideoFrame === 'function' && typeof VideoFrame.prototype.copyTo === 'function';
+  let canvas = null, ctx2 = null;
+  async function copyIn(bmp, dst) {
+    if (gpuCopy) {
+      try {
+        if (!canvas || canvas.width !== info.w || canvas.height !== info.h) { canvas = new OffscreenCanvas(info.w, info.h); ctx2 = canvas.getContext('2d', { alpha: false }); }
+        ctx2.drawImage(bmp, 0, 0, info.w, info.h);
+        const vf = new VideoFrame(canvas, { timestamp: 0 });
+        try { await vf.copyTo(dst, { format: 'RGBA' }); } finally { vf.close(); }
+        return;
+      } catch (err) { gpuCopy = false; }
+    }
+    if (!ctx) ctx = new OffscreenCanvas(info.w, info.h).getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(bmp, 0, 0, info.w, info.h);
+    dst.set(ctx.getImageData(0, 0, info.w, info.h).data);
+  }
+
+  async function frame(id, bmp, vw, vh, fps) {
     const now = performance.now();
     // A slot whose frame was never taken is given up after a second.
     for (const s of [0, 1]) if (sent[s] && now - sent[s] > 1000) sent[s] = 0;
     const s = !sent[id & 1] ? id & 1 : !sent[(id + 1) & 1] ? (id + 1) & 1 : -1;
     if (!buf || !info || s < 0) { if (bmp && bmp.close) bmp.close(); tell({ op: 'skip', id }); free(); return; }
+    sent[s] = now; // the slot is in use from here on
+    const b = buf, i = info;
+    let cp = 0;
     try {
-      if (!ctx) ctx = new OffscreenCanvas(info.w, info.h).getContext('2d', { willReadFrequently: true });
-      ctx.drawImage(bmp, 0, 0, info.w, info.h);
-      bmp.close();
-      const px = ctx.getImageData(0, 0, info.w, info.h).data;
-      new Uint8Array(buf, info.input[s], px.length).set(px);
-    } catch (err) { tell({ op: 'skip', id }); free(); return; }
+      const t = performance.now();
+      const p = copyIn(bmp, new Uint8Array(b, i.input[s], i.w * i.h * 4));
+      cp = performance.now() - t; // time this thread was held
+      await p;
+    } catch (err) { sent[s] = 0; tell({ op: 'skip', id }); free(); return; }
+    finally { if (bmp.close) bmp.close(); }
+    if (b !== buf) { sent[s] = 0; free(); return; } // new memory came meanwhile
     sent[s] = performance.now();
-    send({ t: 'ai', a: 'frame', id, slot: s, vw: vw | 0, vh: vh | 0, fps: +fps || 0, rt: Math.round(rt * 10) / 10, cp: Math.round((sent[s] - now) * 10) / 10 });
+    send({ t: 'ai', a: 'frame', id, slot: s, vw: vw | 0, vh: vh | 0, fps: +fps || 0, rt: Math.round(rt * 10) / 10, cp: Math.round(cp * 10) / 10 });
   }
 })();
