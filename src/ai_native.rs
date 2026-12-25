@@ -485,6 +485,72 @@ impl Runtime {
     }
 }
 
+/// Another engine like an existing one: the same model and size, its own TensorRT session, so two pairs can be on
+/// the graphics card at once (one uploading or downloading while the other computes).
+pub struct Twin {
+    rt: std::sync::Arc<Runtime>,
+    model: PathBuf,
+    fixed_model: Option<PathBuf>,
+    resizable: bool,
+    w: usize,
+    h: usize,
+}
+
+impl Twin {
+    pub fn build(self) -> Result<Engine, String> {
+        let path = if self.resizable { self.model.clone() } else { self.fixed_model.clone().unwrap_or_else(|| self.model.clone()) };
+        let (session, placement) = self.rt.session(&path, self.w, self.h, !self.resizable)?;
+        Ok(Engine {
+            backend: self.rt.backend,
+            rt: self.rt,
+            model: self.model,
+            fixed_model: self.fixed_model,
+            resizable: self.resizable,
+            session,
+            w: self.w,
+            h: self.h,
+            grids: Grids::new(self.w, self.h),
+            pending: None,
+            prev: HashMap::new(),
+            placement,
+            stats: [0.0; 4],
+            stats_n: 0,
+            skips: 0,
+            cuts: 0,
+            since: Instant::now(),
+        })
+    }
+}
+
+/// A scene cut: the average difference between two frames is large (sampled, colour channels only, on 8 cores).
+fn is_cut(prev: &[u8], cur: &[u8]) -> bool {
+    let px = prev.len() / 4;
+    let n = cores();
+    let chunk = px.div_ceil(n).max(1);
+    let sums: Vec<(u64, u64)> = std::thread::scope(|s| {
+        let jobs: Vec<_> = (0..px)
+            .step_by(chunk)
+            .map(|start| {
+                let end = (start + chunk).min(px);
+                s.spawn(move || {
+                    let (mut d, mut k) = (0u64, 0u64);
+                    for p in (start..end).step_by(7) {
+                        let i = p * 4;
+                        for c in 0..3 {
+                            d += (cur[i + c] as i32 - prev[i + c] as i32).unsigned_abs() as u64;
+                        }
+                        k += 3;
+                    }
+                    (d, k)
+                })
+            })
+            .collect();
+        jobs.into_iter().map(|j| j.join().unwrap_or((0, 0))).collect()
+    });
+    let (d, k) = sums.iter().fold((0, 0), |(a, b), (c, e)| (a + c, b + e));
+    k > 0 && d as f64 / k as f64 > 0.22 * 255.0
+}
+
 /// The grid inputs for one size: horizontal and vertical positions (-1..1) and the size of a pixel.
 struct Grids {
     gx: Vec<f32>,
@@ -510,6 +576,8 @@ type Pending = mpsc::Receiver<Result<(ort::session::Session, String, usize, usiz
 pub struct Engine {
     rt: std::sync::Arc<Runtime>,
     model: PathBuf,
+    /// The fixed-size model, when this engine had to use it.
+    fixed_model: Option<PathBuf>,
     /// The model takes any size (true), or has 1280 x 768 built in (the fallback).
     resizable: bool,
     session: ort::session::Session,
@@ -546,21 +614,33 @@ pub struct Stats {
     pub cuts: u32,
     /// The size RIFE ran at.
     pub size: (usize, usize),
+    /// What a map really costs: the time the card had pairs on it, per map (several pairs can be on it at once,
+    /// so this is less than one run's own time when they overlap). This is what has to fit between video frames.
+    pub cost: f32,
+    /// Pairs on the card at once, at most.
+    pub runners: usize,
     /// The GPU's load (percent busy, memory traffic) and video memory (used, total bytes), from its driver.
     pub load: Option<(u32, u32)>,
     pub vram: Option<(u64, u64)>,
 }
 
 impl Stats {
+    /// One run's own time (frame in + inputs + model + answer out).
     pub fn total(&self) -> f32 {
         self.prep + self.inputs + self.model + self.out
+    }
+    /// What a map costs (see `cost`); one run's own time if that wasn't measured.
+    pub fn per_map(&self) -> f32 {
+        if self.cost > 0.0 { self.cost } else { self.total() }
     }
     pub fn line(&self) -> String {
         let load = self.load.map_or("unknown".into(), |(g, m)| format!("{g}% (memory {m}%)"));
         format!(
-            "{:.1} ms a frame at {}x{}: frame in {:.1} ms (CPU), inputs {:.1} ms (CPU), model {:.1} ms (upload + RIFE on the \
-             GPU + download), answer out {:.1} ms (CPU); {:.1} maps a second, {} skipped, {} cuts; GPU busy {load}",
-            self.total(), self.size.0, self.size.1, self.prep, self.inputs, self.model, self.out, self.fps, self.skips, self.cuts
+            "{:.1} ms a map at {}x{} ({} on the card at once; one run {:.1} ms: frame in {:.1} ms (CPU), inputs {:.1} ms (CPU), \
+             model {:.1} ms (upload + RIFE on the GPU + download), answer out {:.1} ms (CPU)); {:.1} maps a second, {} skipped, \
+             {} cuts; GPU busy {load}",
+            self.per_map(), self.size.0, self.size.1, self.runners.max(1), self.total(), self.prep, self.inputs, self.model, self.out,
+            self.fps, self.skips, self.cuts
         )
     }
 }
@@ -582,6 +662,7 @@ impl Engine {
             backend: rt.backend,
             rt,
             model: model.to_path_buf(),
+            fixed_model: if resizable { None } else { fallback.map(Path::to_path_buf) },
             resizable,
             session,
             w,
@@ -670,6 +751,8 @@ impl Engine {
             size: (self.w, self.h),
             load: gpu_load(),
             vram: gpu_memory(),
+            cost: 0.0,
+            runners: 1,
         };
         self.stats = [0.0; 4];
         self.stats_n = 0;
@@ -720,26 +803,58 @@ impl Engine {
             self.skips += 1;
             return Ok(Outcome::Skip);
         }
-        // A cut: the average difference is large (sampled, colour channels only).
-        let (mut diff, mut n) = (0u64, 0u64);
-        for i in (0..bytes).step_by(28) {
-            for c in 0..3 {
-                diff += (cur[i + c] as i32 - prev[i + c] as i32).unsigned_abs() as u64;
-            }
-            n += 3;
+        self.stats[0] += t_prep.elapsed().as_secs_f64() * 1000.0;
+        let result = self.pair(&prev, &cur);
+        self.prev.insert(key, (id, cur));
+        result
+    }
+
+    /// RIFE on one pair of neighbouring frames (or a scene cut, with no in-between frames across it).
+    pub fn pair(&mut self, prev: &[u8], cur: &[u8]) -> Result<Outcome, String> {
+        let t_prep = Instant::now();
+        let bytes = self.w * self.h * 4;
+        if prev.len() != bytes || cur.len() != bytes {
+            self.skips += 1;
+            return Ok(Outcome::Skip);
         }
-        if diff as f64 / n as f64 > 0.22 * 255.0 {
-            self.prev.insert(key, (id, cur));
+        if is_cut(prev, cur) {
             self.cuts += 1;
             return Ok(Outcome::Cut);
         }
         self.stats[0] += t_prep.elapsed().as_secs_f64() * 1000.0;
         let t = Instant::now();
-        let result = self.run(&prev, &cur);
-        self.prev.insert(key, (id, cur));
-        let (flow, mask) = result?;
+        let (flow, mask) = self.run(prev, cur)?;
         self.stats_n += 1;
         Ok(Outcome::Flow { flow, mask, ms: t.elapsed().as_secs_f32() * 1000.0 })
+    }
+
+    /// What it takes to make another engine like this one (see [`Twin::build`]).
+    pub fn twin(&self) -> Twin {
+        Twin { rt: self.rt.clone(), model: self.model.clone(), fixed_model: self.fixed_model.clone(), resizable: self.resizable, w: self.w, h: self.h }
+    }
+    /// Compiles another size right here (for an engine on a thread of its own).
+    pub fn resize_now(&mut self, w: usize, h: usize) -> Result<(usize, usize), String> {
+        if !self.start_resize(w, h) {
+            return Err("this engine has its size built in".into());
+        }
+        loop {
+            if let Some(done) = self.poll_resize() {
+                return done;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn model_for(&self, _w: usize, _h: usize) -> PathBuf {
+        if self.resizable { self.model.clone() } else { self.fixed_model.clone().unwrap_or_else(|| self.model.clone()) }
+    }
+
+    /// The time this engine spent since the last call (summed: frame in, inputs, model, answer out), and runs.
+    fn take_times(&mut self) -> ([f64; 4], u32) {
+        let t = (self.stats, self.stats_n);
+        self.stats = [0.0; 4];
+        self.stats_n = 0;
+        t
     }
 
     /// RIFE on one pair of frames (RGBA bytes): the motion map (RGBA half floats) and the mask (half floats),
@@ -843,6 +958,15 @@ pub enum Job {
     Forget { key: u64 },
     /// Work at another size (compiled in the background; the current size keeps working meanwhile).
     Resize { w: usize, h: usize },
+    /// From the engine's own runner threads (not sent by Oxide).
+    #[doc(hidden)]
+    Done { runner: usize, key: u64, id: u32, size: (usize, usize), outcome: Result<Outcome, String>, times: ([f64; 4], u32) },
+    #[doc(hidden)]
+    Twin(Box<Engine>),
+    #[doc(hidden)]
+    Shutdown,
+    #[doc(hidden)]
+    RunnerResized { runner: usize, result: Result<((usize, usize), String), String> },
 }
 
 /// What the engine sends back.
@@ -861,102 +985,309 @@ pub enum Reply {
     Cut { key: u64, id: u32 },
 }
 
+/// How many pairs can be on the graphics card at once (each with its own TensorRT session): while one is being
+/// uploaded, downloaded or handed back, the other computes, so the card isn't left waiting.
+const RUNNERS: usize = 2;
+
+enum RunJob {
+    Pair { key: u64, id: u32, prev: std::sync::Arc<Vec<u8>>, cur: std::sync::Arc<Vec<u8>> },
+    Resize { w: usize, h: usize },
+}
+
+struct Runner {
+    tx: mpsc::Sender<RunJob>,
+    /// Jobs sent and not answered yet.
+    queued: usize,
+    size: (usize, usize),
+    /// Its last compile failed: not used again.
+    broken: bool,
+}
+
+impl Runner {
+    fn send(&mut self, job: RunJob) -> bool {
+        let ok = self.tx.send(job).is_ok();
+        if ok {
+            self.queued += 1;
+        } else {
+            self.broken = true;
+        }
+        ok
+    }
+    fn free(&self) -> bool {
+        self.queued == 0 && !self.broken
+    }
+}
+
+fn start_runner(index: usize, mut engine: Engine, done: mpsc::Sender<Job>) -> Runner {
+    let (tx, rx) = mpsc::channel::<RunJob>();
+    let size = (engine.w, engine.h);
+    std::thread::Builder::new()
+        .name(format!("oxide-ai-run{index}"))
+        .spawn(move || {
+            while let Ok(job) = rx.recv() {
+                let msg = match job {
+                    RunJob::Pair { key, id, prev, cur } => {
+                        let outcome = engine.pair(&prev, &cur);
+                        drop((prev, cur));
+                        Job::Done { runner: index, key, id, size: (engine.w, engine.h), outcome, times: engine.take_times() }
+                    }
+                    RunJob::Resize { w, h } => {
+                        let result = engine.resize_now(w, h).map(|size| (size, engine.placement.clone()));
+                        Job::RunnerResized { runner: index, result }
+                    }
+                };
+                if done.send(msg).is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("thread");
+    Runner { tx, queued: 0, size, broken: false }
+}
+
 /// Starts the engine on its own thread at `size`. The first start on a PC compiles RIFE for its card (TensorRT
 /// for RTX keeps compiled kernels in `cache`, so later starts, and sizes it has seen, are quick).
 pub fn spawn(pack: PathBuf, model: PathBuf, fallback: PathBuf, cache: PathBuf, size: (usize, usize), send: impl Fn(Reply) + Send + 'static) -> mpsc::Sender<Job> {
+    spawn_with(move || Runtime::new(Backend::TensorRtRtx { pack: &pack, cache: &cache }), model, fallback, size, send)
+}
+
+fn spawn_with(
+    runtime: impl FnOnce() -> Result<Runtime, String> + Send + 'static,
+    model: PathBuf,
+    fallback: PathBuf,
+    size: (usize, usize),
+    send: impl Fn(Reply) + Send + 'static,
+) -> mpsc::Sender<Job> {
+    // Oxide's sender, and the engine's own (its runners answer on it too): when Oxide lets its sender go, the
+    // engine is told to stop, and its threads end.
+    let (host, from_host) = mpsc::channel::<Job>();
     let (tx, rx) = mpsc::channel::<Job>();
+    let done = tx.clone();
+    std::thread::Builder::new()
+        .name("oxide-ai-in".into())
+        .spawn(move || {
+            while let Ok(job) = from_host.recv() {
+                if tx.send(job).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(Job::Shutdown);
+        })
+        .expect("thread");
     std::thread::Builder::new()
         .name("oxide-ai".into())
         .spawn(move || {
-            let started = Runtime::new(Backend::TensorRtRtx { pack: &pack, cache: &cache })
+            let started = runtime()
                 .and_then(|rt| Engine::new(std::sync::Arc::new(rt), &model, Some(&fallback), size.0, size.1))
                 .and_then(|mut e| e.warm_up().map(|ms| (e, ms)));
-            let mut engine = match started {
-                Ok((e, ms)) => {
-                    send(Reply::Ready { backend: e.backend, ms, placement: e.placement.clone(), size: (e.w, e.h), resizable: e.resizable });
-                    e
-                }
+            let (first, ms) = match started {
+                Ok(x) => x,
                 Err(e) => {
                     send(Reply::Failed(e));
                     return;
                 }
             };
+            let backend = first.backend;
+            let resizable = first.resizable;
+            let mut size = (first.w, first.h);
+            send(Reply::Ready { backend, ms, placement: first.placement.clone(), size, resizable });
+            // More runners: the same model and size, made on a thread of their own so frames keep being served
+            // meanwhile (TensorRT's cache has the size now, so this is usually quick).
+            {
+                let twins: Vec<Twin> = (1..RUNNERS).map(|_| first.twin()).collect();
+                let done = done.clone();
+                std::thread::Builder::new()
+                    .name("oxide-ai-twin".into())
+                    .spawn(move || {
+                        for t in twins {
+                            if let Ok(mut e) = t.build() {
+                                if e.warm_up().is_ok() && done.send(Job::Twin(Box::new(e))).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    })
+                    .ok();
+            }
+            let mut runners: Vec<Runner> = vec![start_runner(0, first, done.clone())];
+
+            let mut prev: HashMap<u64, (u32, std::sync::Arc<Vec<u8>>)> = HashMap::new();
             let mut wanted: Option<(usize, usize)> = None;
+            // A new size is compiled on runner 0 first (`compiling`); once it's in, the others follow one at a time
+            // (`following`), while the ones already at the new size keep working.
+            let mut compiling: Option<(usize, usize)> = None;
+            let mut following: Option<usize> = None;
+            let mut times = [0.0f64; 4];
+            let (mut runs, mut skips, mut cuts) = (0u32, 0u32, 0u32);
+            let mut since = Instant::now();
+            // Time with at least one pair on the card (for what a map really costs).
+            let (mut out_pairs, mut busy_from, mut busy_ms) = (0usize, None::<Instant>, 0f64);
+            let mut nrun = runners.len();
             loop {
-                // A new size finished compiling?
-                if let Some(done) = engine.poll_resize() {
-                    match done {
-                        Ok(size) => send(Reply::Resized { size, placement: engine.placement.clone() }),
-                        Err(error) => send(Reply::ResizeFailed { size: wanted.unwrap_or((engine.w, engine.h)), error }),
-                    }
-                }
                 // Start the newest size asked for, once nothing else is compiling.
-                if let Some((w, h)) = wanted {
-                    if !engine.resizing() {
-                        wanted = None;
-                        if (w, h) != (engine.w, engine.h) && !engine.start_resize(w, h) {
-                            send(Reply::ResizeFailed { size: (w, h), error: "this engine has its size built in".into() });
+                if compiling.is_none() && following.is_none() {
+                    if let Some(want) = wanted.take() {
+                        if want != size {
+                            if !resizable {
+                                send(Reply::ResizeFailed { size: want, error: "this engine has its size built in".into() });
+                            } else if runners[0].send(RunJob::Resize { w: want.0, h: want.1 }) {
+                                compiling = Some(want);
+                            }
                         }
                     }
                 }
-                let job = match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                if resizable && compiling.is_none() && following.is_none() {
+                    if let Some(i) = runners.iter().position(|r| r.size != size && r.free()) {
+                        if runners[i].send(RunJob::Resize { w: size.0, h: size.1 }) {
+                            following = Some(i);
+                        }
+                    }
+                }
+                let job = match rx.recv_timeout(std::time::Duration::from_millis(250)) {
                     Ok(job) => job,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
-                // When the engine is behind, only the newest pair of each page matters: the newest frame and the
-                // one just before it (kept as the pair's first frame, without running RIFE for it).
                 let mut jobs = vec![job];
                 while let Ok(more) = rx.try_recv() {
                     jobs.push(more);
                 }
-                let mut latest: HashMap<u64, Vec<(u32, Vec<u8>)>> = HashMap::new();
+                // New frames: when every runner is busy, only the newest pair of each page is worth keeping.
+                let mut frames: HashMap<u64, Vec<(u32, Vec<u8>)>> = HashMap::new();
                 for job in jobs {
                     match job {
                         Job::Forget { key } => {
-                            latest.remove(&key);
-                            engine.forget(key);
+                            frames.remove(&key);
+                            prev.remove(&key);
                         }
                         Job::Resize { w, h } => wanted = Some((w, h)),
-                        Job::Frame { key, id, rgba } => {
-                            let list = latest.entry(key).or_default();
-                            list.push((id, rgba));
-                            if list.len() > 2 {
-                                let (old, _) = list.remove(0);
-                                engine.skips += 1;
-                                send(Reply::Skip { key, id: old });
+                        Job::Frame { key, id, rgba } => frames.entry(key).or_default().push((id, rgba)),
+                        Job::Done { runner, key, id, size: at, outcome, times: (t, n) } => {
+                            if let Some(r) = runners.get_mut(runner) {
+                                r.queued = r.queued.saturating_sub(1);
+                            }
+                            out_pairs = out_pairs.saturating_sub(1);
+                            if out_pairs == 0 {
+                                if let Some(t) = busy_from.take() {
+                                    busy_ms += t.elapsed().as_secs_f64() * 1000.0;
+                                }
+                            }
+                            for (a, b) in times.iter_mut().zip(t) {
+                                *a += b;
+                            }
+                            runs += n;
+                            match outcome {
+                                Ok(Outcome::Flow { flow, mask, ms }) if at == size => send(Reply::Flow { key, id, flow, mask, ms }),
+                                Ok(Outcome::Cut) => {
+                                    cuts += 1;
+                                    send(Reply::Cut { key, id });
+                                }
+                                _ => {
+                                    skips += 1;
+                                    send(Reply::Skip { key, id });
+                                }
+                            }
+                        }
+                        Job::Shutdown => return,
+                        Job::Twin(engine) => {
+                            let i = runners.len();
+                            runners.push(start_runner(i, *engine, done.clone()));
+                            nrun = runners.len();
+                        }
+                        Job::RunnerResized { runner, result } => {
+                            let Some(r) = runners.get_mut(runner) else { continue };
+                            r.queued = r.queued.saturating_sub(1);
+                            match result {
+                                Ok((new, placement)) => {
+                                    r.size = new;
+                                    if runner == 0 && compiling.is_some() {
+                                        // Runner 0 works at the new size now; pages get memory for it.
+                                        compiling = None;
+                                        size = new;
+                                        prev.clear();
+                                        send(Reply::Resized { size: new, placement });
+                                    }
+                                }
+                                Err(error) => {
+                                    if runner == 0 && compiling.is_some() {
+                                        send(Reply::ResizeFailed { size: compiling.take().unwrap_or(size), error });
+                                    } else {
+                                        r.broken = true;
+                                    }
+                                }
+                            }
+                            if following == Some(runner) {
+                                following = None;
                             }
                         }
                     }
                 }
-                for (key, mut list) in latest {
-                    let Some((id, rgba)) = list.pop() else { continue };
-                    if let Some((first, first_rgba)) = list.pop() {
-                        if first.wrapping_add(1) == id && !engine.has_prev(key, first) {
-                            engine.keep(key, first, first_rgba);
-                            send(Reply::Skip { key, id: first });
-                        } else {
-                            match engine.frame(key, first, first_rgba) {
-                                Ok(Outcome::Flow { flow, mask, ms }) => send(Reply::Flow { key, id: first, flow, mask, ms }),
-                                Ok(Outcome::Cut) => send(Reply::Cut { key, id: first }),
-                                _ => send(Reply::Skip { key, id: first }),
+                for (key, list) in frames {
+                    let n = list.len();
+                    for (k, (id, rgba)) in list.into_iter().enumerate() {
+                        let cur = std::sync::Arc::new(rgba);
+                        let before = prev.insert(key, (id, cur.clone()));
+                        let Some((pid, p)) = before else {
+                            send(Reply::Skip { key, id });
+                            continue;
+                        };
+                        let pair = pid.wrapping_add(1) == id && p.len() == size.0 * size.1 * 4 && cur.len() == p.len();
+                        // A free runner at the current size takes the pair (older frames of a backlog only if
+                        // there's one to spare for the newest too).
+                        let free: Vec<usize> = runners.iter().enumerate().filter(|(_, r)| r.free() && r.size == size).map(|(i, _)| i).collect();
+                        let spare = k + 1 == n || free.len() > n - 1 - k;
+                        match (pair, free.first()) {
+                            (true, Some(&i)) if spare => {
+                                if runners[i].send(RunJob::Pair { key, id, prev: p, cur }) {
+                                    if out_pairs == 0 {
+                                        busy_from = Some(Instant::now());
+                                    }
+                                    out_pairs += 1;
+                                } else {
+                                    skips += 1;
+                                    send(Reply::Skip { key, id });
+                                }
+                            }
+                            _ => {
+                                skips += 1;
+                                send(Reply::Skip { key, id });
                             }
                         }
                     }
-                    match engine.frame(key, id, rgba) {
-                        Ok(Outcome::Flow { flow, mask, ms }) => send(Reply::Flow { key, id, flow, mask, ms }),
-                        Ok(Outcome::Skip) => send(Reply::Skip { key, id }),
-                        Ok(Outcome::Cut) => send(Reply::Cut { key, id }),
-                        Err(_) => send(Reply::Skip { key, id }),
-                    }
                 }
-                if let Some(stats) = engine.take_stats() {
-                    send(Reply::Stats(stats));
+                // About every two seconds while working: where the time went, and how busy the card was.
+                let secs = since.elapsed().as_secs_f32();
+                if secs >= 2.0 && runs > 0 {
+                    let n = runs as f64;
+                    if let Some(t) = busy_from.as_mut() {
+                        busy_ms += t.elapsed().as_secs_f64() * 1000.0;
+                        *t = Instant::now();
+                    }
+                    let cost = (busy_ms / n) as f32;
+                    busy_ms = 0.0;
+                    let [prep, inputs, model_ms, out] = times.map(|x| (x / n) as f32);
+                    send(Reply::Stats(Stats {
+                        prep, inputs, model: model_ms, out,
+                        fps: runs as f32 / secs,
+                        frames: runs,
+                        skips,
+                        cuts,
+                        size,
+                        load: gpu_load(),
+                        vram: gpu_memory(),
+                        cost,
+                        runners: nrun,
+                    }));
+                    times = [0.0; 4];
+                    runs = 0;
+                    skips = 0;
+                    cuts = 0;
+                    since = Instant::now();
                 }
             }
         })
         .expect("thread");
-    tx
+    host
 }
 
 #[cfg(test)]
@@ -993,6 +1324,68 @@ mod tests {
             }
         }
         sum.iter().map(|s| s / n).collect()
+    }
+
+    /// The whole worker with its two runners (CPU, $ORT_TEST_DYLIB): a stream of moving frames gets motion maps,
+    /// and keeps getting them, at the new size, after a size change asked for in the middle.
+    #[test]
+    #[ignore]
+    fn worker_streams_and_resizes() {
+        let Some(dylib) = std::env::var_os("ORT_TEST_DYLIB") else { return };
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("extensions/wideglide/ai");
+        let (rtx, rrx) = mpsc::channel::<Reply>();
+        let d = PathBuf::from(&dylib);
+        let jobs = spawn_with(
+            move || Runtime::new(Backend::Cpu { dylib: &d }),
+            dir.join("rife_native_any.onnx"),
+            dir.join("rife_native.onnx"),
+            Level::Low.size(None),
+            move |r| {
+                let _ = rtx.send(r);
+            },
+        );
+        let wait = |f: &dyn Fn(&Reply) -> bool| -> Reply {
+            loop {
+                let r = rrx.recv_timeout(std::time::Duration::from_secs(300)).expect("engine went quiet");
+                if f(&r) {
+                    return r;
+                }
+            }
+        };
+        let Reply::Ready { size, .. } = wait(&|r| matches!(r, Reply::Ready { .. } | Reply::Failed(_))) else { panic!("didn't start") };
+        assert_eq!(size, (640, 384));
+        let (mut flows, mut id) = (0, 0u32);
+        let mut feed = |n: u32, (w, h): (usize, usize), flows: &mut u32| {
+            for _ in 0..n {
+                id += 1;
+                jobs.send(Job::Frame { key: 9, id, rgba: pic(w, h, (id as usize * 3) % w, 0) }).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            }
+            let t = Instant::now();
+            while t.elapsed().as_secs() < 20 {
+                match rrx.recv_timeout(std::time::Duration::from_millis(500)) {
+                    Ok(Reply::Flow { flow, .. }) => {
+                        assert_eq!(flow.len(), w * h * 4);
+                        *flows += 1;
+                    }
+                    Ok(Reply::Skip { id, .. }) => eprintln!("skip {id}"),
+                    Ok(Reply::Cut { id, .. }) => eprintln!("cut {id}"),
+                    Ok(Reply::Stats(st)) => eprintln!("stats {}", st.line()),
+                    Ok(_) => eprintln!("other"),
+                    Err(_) => break,
+                }
+            }
+        };
+        feed(8, (640, 384), &mut flows);
+        eprintln!("low: {flows} maps for 8 frames");
+        assert!(flows >= 5, "{flows}");
+        jobs.send(Job::Resize { w: 1024, h: 640 }).unwrap();
+        let Reply::Resized { size, .. } = wait(&|r| matches!(r, Reply::Resized { .. } | Reply::ResizeFailed { .. })) else { panic!("no resize") };
+        assert_eq!(size, (1024, 640));
+        let mut after = 0;
+        feed(6, (1024, 640), &mut after);
+        eprintln!("medium: {after} maps for 6 frames");
+        assert!(after >= 3, "{after}");
     }
 
     /// Runs the engine on the CPU with ONNX Runtime from $ORT_TEST_DYLIB (skipped without it), on a picture

@@ -588,7 +588,9 @@ impl App {
                 "title": format!("Preparing TensorRT for RTX on your {gpu}. The first time takes a little while."),
             }),
             AiStatus::Ready(engine, _, _) if live.is_some() => {
-                let (ms, mapping) = live.unwrap_or((0.0, false));
+                let (run_ms, mapping) = live.unwrap_or((0.0, false));
+                // What a map really costs (pairs overlap on the card), once the engine has measured it.
+                let ms = ai.stats.as_ref().filter(|(t, _)| t.elapsed().as_secs() < 5).map_or(run_ms, |(_, s)| s.per_map());
                 if mapping {
                     json!({
                         "text": format!("AI motion \u{25CF} {ms:.0} ms"), "pct": -1, "kind": "live",
@@ -627,7 +629,8 @@ impl App {
             }
             let cur = ai.auto_level.unwrap_or(Level::High);
             let fps = if ai.src_fps > 1.0 { ai.src_fps } else { 30.0 };
-            let budget = 1000.0 / fps * 0.7;
+            // What a map costs has to fit between video frames, with a little room to spare.
+            let budget = 1000.0 / fps * 0.85;
             let skipped = st.skips as f32 / (st.frames + st.skips).max(1) as f32;
             let px = |l: Level| { let (w, h) = l.size(ai.video); (w * h) as f32 };
             // The ladder Auto climbs: smallest to largest, never larger than the video itself (Full), and no two
@@ -641,12 +644,12 @@ impl App {
                 // Larger than the video (High for a small video): down to the video's own size.
                 None => next = ladder.last().copied(),
                 Some(idx) => {
-                    if (st.total() > budget || skipped > 0.15) && idx > 0 {
+                    if (st.per_map() > budget || skipped > 0.15) && idx > 0 {
                         ai.auto_no_up = Some((cur, now));
                         next = Some(ladder[idx - 1]);
                     } else if idx + 1 < ladder.len() {
                         let up = ladder[idx + 1];
-                        let cost = st.total() * px(up) / px(cur).max(1.0);
+                        let cost = st.per_map() * px(up) / px(cur).max(1.0);
                         if cost < budget * 0.75 && !blocked(up, &ai) {
                             next = Some(up);
                         }
@@ -660,7 +663,7 @@ impl App {
             next
         };
         if let Some(l) = next {
-            builtin::log(&self.shared.data_dir, &format!("AI motion: Auto picks {} ({:.1} ms a frame now)", l.name(), st.total()));
+            builtin::log(&self.shared.data_dir, &format!("AI motion: Auto picks {} ({:.1} ms a map now)", l.name(), st.per_map()));
             self.ai_apply_level();
         }
     }
@@ -721,7 +724,7 @@ impl App {
         let setting = self.shared.store.lock().unwrap().settings.ai_res.clone();
         let level = ai.level(&setting);
         let stats = |s: &ai_native::Stats| json!({
-            "prep": s.prep, "inputs": s.inputs, "model": s.model, "out": s.out, "total": s.total(),
+            "prep": s.prep, "inputs": s.inputs, "model": s.model, "out": s.out, "total": s.per_map(), "run": s.total(), "runners": s.runners,
             "fps": s.fps, "frames": s.frames, "skips": s.skips, "cuts": s.cuts,
             "load": s.load.map(|(g, _)| g), "memLoad": s.load.map(|(_, m)| m),
             "vramUsed": s.vram.map(|(u, _)| u), "vramTotal": s.vram.map(|(_, t)| t),

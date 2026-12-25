@@ -60,6 +60,15 @@
   let gpuCopy = typeof VideoFrame === 'function' && typeof VideoFrame.prototype.copyTo === 'function';
   let canvas = null, ctx2 = null;
   async function copyIn(bmp, dst) {
+    if (gpuCopy && bmp.width === info.w && bmp.height === info.h) {
+      // The picture is already the right size (WideGlide asks for it so): straight from it, no canvas in between
+      // (a canvas has to finish drawing before it can be read, which holds this thread up).
+      try {
+        const vf = new VideoFrame(bmp, { timestamp: 0 });
+        try { await vf.copyTo(dst, { format: 'RGBA' }); } finally { vf.close(); }
+        return;
+      } catch (err) { /* try through a canvas */ }
+    }
     if (gpuCopy) {
       try {
         if (!canvas || canvas.width !== info.w || canvas.height !== info.h) { canvas = new OffscreenCanvas(info.w, info.h); ctx2 = canvas.getContext('2d', { alpha: false }); }
