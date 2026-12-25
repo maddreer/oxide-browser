@@ -335,9 +335,11 @@ impl Level {
             Level::High => (W, H),
             Level::Full => {
                 let (vw, vh) = video.filter(|&(w, h)| w > 0 && h > 0).unwrap_or((1920, 1080));
-                // RIFE needs multiples of 128; never smaller than Low, never larger than 4K.
-                let up = |v: u32| (v as usize).div_ceil(128) * 128;
-                (up(vw).clamp(640, 3840), up(vh).clamp(384, 2176))
+                // RIFE needs multiples of 128 (256 on its coarser grid, above about 1080p); never smaller than
+                // Low, never larger than 4K.
+                let up = |v: u32, m: usize| (v as usize).div_ceil(m) * m;
+                let (w, h) = (up(vw, 128).clamp(640, 3840), up(vh, 128).clamp(384, 2176));
+                if w * h > HALF_SCALE_ABOVE { (up(vw, 256).clamp(768, 3840), up(vh, 256).clamp(512, 2304)) } else { (w, h) }
             }
         }
     }
@@ -485,6 +487,21 @@ impl Runtime {
     }
 }
 
+/// Above about 1080p, RIFE works on a coarser grid (its "scale 0.5", as video players use it for 1440p and 4K):
+/// each of its steps runs at half the size and its motion is scaled up, which takes much less of the card. The
+/// picture itself is still warped at full size. Below that, the regular model.
+const HALF_SCALE_ABOVE: usize = 1920 * 1152;
+
+fn model_for(model: &Path, w: usize, h: usize) -> PathBuf {
+    if w * h > HALF_SCALE_ABOVE {
+        let half = model.with_file_name(format!("{}_half.onnx", model.file_stem().and_then(|s| s.to_str()).unwrap_or("model")));
+        if half.exists() {
+            return half;
+        }
+    }
+    model.to_path_buf()
+}
+
 /// Another engine like an existing one: the same model and size, its own TensorRT session, so two pairs can be on
 /// the graphics card at once (one uploading or downloading while the other computes).
 pub struct Twin {
@@ -498,7 +515,7 @@ pub struct Twin {
 
 impl Twin {
     pub fn build(self) -> Result<Engine, String> {
-        let path = if self.resizable { self.model.clone() } else { self.fixed_model.clone().unwrap_or_else(|| self.model.clone()) };
+        let path = if self.resizable { model_for(&self.model, self.w, self.h) } else { self.fixed_model.clone().unwrap_or_else(|| self.model.clone()) };
         let (session, placement) = self.rt.session(&path, self.w, self.h, !self.resizable)?;
         Ok(Engine {
             backend: self.rt.backend,
@@ -648,7 +665,7 @@ impl Stats {
 impl Engine {
     /// Compiles RIFE at `w` x `h` from `model` (any size); if TensorRT refuses it, from `fallback` (1280 x 768).
     pub fn new(rt: std::sync::Arc<Runtime>, model: &Path, fallback: Option<&Path>, w: usize, h: usize) -> Result<Engine, String> {
-        let (session, placement, resizable, w, h) = match rt.session(model, w, h, false) {
+        let (session, placement, resizable, w, h) = match rt.session(&model_for(model, w, h), w, h, false) {
             Ok((s, p)) => (s, p, true, w, h),
             Err(e) => match fallback {
                 Some(f) => {
@@ -686,7 +703,7 @@ impl Engine {
             return false;
         }
         let (tx, rx) = mpsc::channel();
-        let (rt, model) = (self.rt.clone(), self.model.clone());
+        let (rt, model) = (self.rt.clone(), self.model_for(w, h));
         std::thread::Builder::new()
             .name("oxide-ai-compile".into())
             .spawn(move || {
@@ -845,8 +862,8 @@ impl Engine {
         }
     }
 
-    fn model_for(&self, _w: usize, _h: usize) -> PathBuf {
-        if self.resizable { self.model.clone() } else { self.fixed_model.clone().unwrap_or_else(|| self.model.clone()) }
+    fn model_for(&self, w: usize, h: usize) -> PathBuf {
+        if self.resizable { model_for(&self.model, w, h) } else { self.fixed_model.clone().unwrap_or_else(|| self.model.clone()) }
     }
 
     /// The time this engine spent since the last call (summed: frame in, inputs, model, answer out), and runs.
@@ -1444,6 +1461,15 @@ mod tests {
         let avg = average_motion(&flow, 768, 448);
         eprintln!("1536x896, half-size map: {avg:?}");
         assert!((avg[0] + 2.0).abs() < 1.0 && (avg[2] - 2.0).abs() < 1.0, "{avg:?}");
+        // Above about 1080p the coarser-grid model takes over, and still finds the motion.
+        let (qw, qh) = (2048, 1280);
+        assert!(model_for(&dir.join("rife_native_any.onnx"), qw, qh).ends_with("rife_native_any_half.onnx"));
+        assert_eq!(e.resize_now(qw, qh).unwrap(), (qw, qh));
+        let _ = e.frame(1, 9, pic(qw, qh, 0, 0)).unwrap();
+        let Outcome::Flow { flow, .. } = e.frame(1, 10, pic(qw, qh, 8, 4)).unwrap() else { panic!("no flow at 2048x1280") };
+        let avg = average_motion(&flow, qw / 2, qh / 2);
+        eprintln!("2048x1280, coarse grid, half-size map: {avg:?}");
+        assert!((avg[0] + 2.0).abs() < 1.0 && (avg[1] + 1.0).abs() < 0.7 && (avg[2] - 2.0).abs() < 1.0, "{avg:?}");
         // The fixed-size model (the fallback) still works.
         let mut f = Engine::new(rt, &dir.join("rife_native.onnx"), None, W, H).unwrap();
         f.resizable = false;
@@ -1455,7 +1481,8 @@ mod tests {
     #[test]
     fn full_level_follows_the_video() {
         assert_eq!(Level::Full.size(Some((1920, 1080))), (1920, 1152));
-        assert_eq!(Level::Full.size(Some((3840, 2160))), (3840, 2176));
+        assert_eq!(Level::Full.size(Some((3840, 2160))), (3840, 2304));
+        assert_eq!(Level::Full.size(Some((2560, 1440))), (2560, 1536));
         assert_eq!(Level::Full.size(Some((854, 480))), (896, 512));
         assert_eq!(Level::Full.size(Some((320, 240))), (640, 384));
         assert_eq!(Level::Full.size(None), (1920, 1152));

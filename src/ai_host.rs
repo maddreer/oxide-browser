@@ -53,6 +53,8 @@ pub struct AiState {
     pub src_fps: f32,
     /// From the page: ms from sending a frame to Oxide having copied it, and ms the page spends copying one.
     pub handoff: (f32, f32),
+    /// How the page copies frames (webgl, videoframe or canvas).
+    pub copy_path: String,
     /// Auto: the level it's at, when it last changed, and a level it stepped down from (not tried again for a minute).
     pub auto_level: Option<Level>,
     pub auto_changed: Option<std::time::Instant>,
@@ -170,6 +172,9 @@ impl App {
                     }
                     let num = |k: &str| msg.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32;
                     ai.handoff = (num("rt"), num("cp"));
+                    if let Some(p) = msg.get("path").and_then(Value::as_str).filter(|p| *p != ai.copy_path) {
+                        ai.copy_path = p.to_string();
+                    }
                     ai.jobs.clone()
                 };
                 // On Full, a video of another size needs RIFE at another size.
@@ -363,8 +368,8 @@ impl App {
                     due
                 };
                 if write {
-                    let (rt, cp) = self.shared.ai.lock().unwrap().handoff;
-                    builtin::log(&self.shared.data_dir, &format!("AI motion: {}; page: copy {cp:.1} ms, hand-off to Oxide {rt:.1} ms", stats.line()));
+                    let ((rt, cp), how) = { let ai = self.shared.ai.lock().unwrap(); (ai.handoff, ai.copy_path.clone()) };
+                    builtin::log(&self.shared.data_dir, &format!("AI motion: {}; page: copy {cp:.1} ms ({how}), hand-off to Oxide {rt:.1} ms", stats.line()));
                 }
                 self.ai_push_details();
             }
@@ -736,7 +741,11 @@ impl App {
             "gpu": gpu.map(|g| g.name.clone()),
             "cc": gpu.map(|g| format!("{}.{}", g.cc.0, g.cc.1)),
             "cuda": gpu.map(|g| format!("{}.{}", g.cuda_driver / 1000, (g.cuda_driver % 1000) / 10)),
-            "model": format!("RIFE 4.25 lite, half precision, {}x{}, one TensorRT engine", ai.size.0, ai.size.1),
+            "model": format!(
+                "RIFE 4.25 lite, half precision, {}x{}{}, two TensorRT engines (two pairs at once)",
+                ai.size.0, ai.size.1,
+                if ai.size.0 * ai.size.1 > 1920 * 1152 { ", coarse grid (scale ½) as players use for 1440p and 4K, half-size motion map" } else if ai.size.0 * ai.size.1 > 1280 * 768 { ", half-size motion map" } else { "" }
+            ),
             "placement": ai.placement.clone(),
             "warm": ai.warm_ms,
             "live": fresh.as_ref().map(stats),
@@ -749,7 +758,7 @@ impl App {
             "target": ai.target.map(|(w, h)| vec![w, h]),
             "resizable": ai.resizable,
             "srcFps": ai.src_fps,
-            "handoff": ai.handoff.0, "pageCopy": ai.handoff.1,
+            "handoff": ai.handoff.0, "pageCopy": ai.handoff.1, "copyPath": ai.copy_path,
             "video": ai.video.map(|(w, h)| vec![w, h]),
             "levels": Level::ALL.iter().map(|l| { let (w, h) = l.size(ai.video); json!({"name": l.name(), "w": w, "h": h}) }).collect::<Vec<_>>(),
             "pack": ai_native::pack_dir(&self.shared.root_dir).to_string_lossy(),

@@ -412,7 +412,7 @@ function render(refresh) {
       </table>${bar}
       <table>
         ${row('Maps a second', live ? f1(st.fps) + (d.srcFps ? ` of ${f1(d.srcFps)} frames a second` : '') : '–')}
-        ${row('Page side', live ? `copy ${f1(d.pageCopy)} ms · hand-off to Oxide ${f1(d.handoff)} ms` : '–')}
+        ${row('Page side', live ? `copy ${f1(d.pageCopy)} ms${d.copyPath ? ` (${esc(d.copyPath)})` : ''} · hand-off to Oxide ${f1(d.handoff)} ms` : '–')}
         ${row('Last 2 seconds', live ? `${st.frames} made · ${st.skips} skipped · ${st.cuts} scene cuts` : '–')}
         ${row('GPU busy', st.load == null ? '–' : `${st.load}% · memory traffic ${st.memLoad}%`)}
         ${row('Video memory', st.vramUsed == null ? '–' : `${gb(st.vramUsed)} of ${gb(st.vramTotal)}`)}
