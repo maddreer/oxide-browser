@@ -18,6 +18,18 @@
   .item .k { margin-left: auto; color: #7d8090; font-size: 11px; }
   .item.danger:hover { background: #4a2229; }
   .sep { height: 1px; background: #2f323b; margin: 5px 4px; }
+  /* AI motion details ("stats for nerds") */
+  .ai { padding: 2px 12px 10px; font-size: 12.5px; }
+  .ai .st { margin: 2px 0 8px; line-height: 1.4; } .ai .st.ok { color: #7ee2a1; } .ai .st.webgpu { color: #e6c27a; }
+  .ai table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  .ai td { padding: 2.5px 0; vertical-align: top; } .ai td:first-child { color: #8f92a0; width: 128px; padding-right: 10px; }
+  .ai .bar { display: flex; height: 9px; border-radius: 5px; overflow: hidden; margin: 5px 0 3px; background: #2b2e37; }
+  .ai .bar i { display: block; height: 100%; } .ai .legend { color: #8f92a0; font-size: 11px; }
+  .ai .legend b { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin: 0 4px 0 8px; vertical-align: 0; }
+  .ai .legend b:first-child { margin-left: 0; }
+  .ai .path { font-family: ui-monospace, Consolas, monospace; font-size: 11px; color: #b9bcc8; word-break: break-all; }
+  .ai .sec { color: #8f92a0; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; margin: 10px 0 2px; }
+  .ai button { margin-top: 10px; }
   .head { color: #8f92a0; font-size: 11px; padding: 6px 10px 3px; text-transform: uppercase; letter-spacing: .05em; }
   .dot { width: 12px; height: 12px; border-radius: 50%; flex: none; }
   input[type=text] { width: 100%; height: 34px; background: #121317; color: #e7e8ec; border: 1px solid #3a3d48; border-radius: 8px;
@@ -354,6 +366,39 @@ function render(refresh) {
     $('nfads').onchange = e => pm('nf_set', { ads: e.target.checked });
     $('nfintro').onchange = e => pm('nf_set', { intros: e.target.checked });
     $('nfstill').onchange = e => pm('nf_set', { still: e.target.checked });
+  } else if (kind === 'ai') {
+    const d = data, esc = t => String(t == null ? '' : t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    const st = d.live || d.last || {}, live = !!d.live, f1 = x => x == null ? '–' : Number(x).toFixed(1);
+    const gb = b => b == null ? '–' : (b / 1073741824).toFixed(1) + ' GB';
+    const row = (k, v) => `<tr><td>${k}</td><td>${v}</td></tr>`;
+    const parts = [['prep', '#6aa0ff', 'frame in (CPU)'], ['inputs', '#9b7bff', 'inputs (CPU)'], ['model', '#7ee2a1', 'model (GPU)'], ['out', '#e6c27a', 'answer out (CPU)']];
+    const total = st.total || 0;
+    const bar = total ? `<div class="bar">${parts.map(([k, c]) => `<i style="width:${(100 * (st[k] || 0) / total).toFixed(1)}%;background:${c}"></i>`).join('')}</div>
+      <div class="legend">${parts.map(([k, c, n]) => `<b style="background:${c}"></b>${n} ${f1(st[k])}`).join('')}</div>` : '';
+    root.innerHTML = `<div class="head">AI motion · stats for nerds</div><div class="ai">
+      <div class="st ${d.state === 'ready' ? 'ok' : d.state === 'webgpu' ? 'webgpu' : ''}">${esc(d.status)}</div>
+      <table>
+        ${row('Engine', esc(d.engine))}
+        ${row('Graphics card', d.gpu ? `${esc(d.gpu)} · compute ${esc(d.cc)} · driver CUDA ${esc(d.cuda)}` : 'no NVIDIA card found')}
+        ${row('Model', esc(d.model))}
+        ${row('Placement', esc(d.placement || '–'))}
+        ${row('First run', d.warm ? f1(d.warm) + ' ms' : '–')}
+      </table>
+      <div class="sec">${live ? 'Right now' : 'Last seen (not running now)'}</div>
+      <table>
+        ${row('Per frame', total ? `<b>${f1(total)} ms</b>` : '–')}
+      </table>${bar}
+      <table>
+        ${row('Maps a second', live ? f1(st.fps) : '–')}
+        ${row('Last 2 seconds', live ? `${st.frames} made · ${st.skips} skipped · ${st.cuts} scene cuts` : '–')}
+        ${row('GPU busy', st.load == null ? '–' : `${st.load}% · memory traffic ${st.memLoad}%`)}
+        ${row('Video memory', st.vramUsed == null ? '–' : `${gb(st.vramUsed)} of ${gb(st.vramTotal)}`)}
+        ${row('Page frames', `${d.frames} using it · ${f1(d.sharedMb)} MB shared memory`)}
+      </table>
+      <div class="sec">Files</div>
+      <div class="path">${esc(d.pack)}</div><div class="path">${esc(d.cache)}</div>
+      <button class="btn" id="aiset">AI motion settings</button></div>`;
+    $('aiset').onclick = () => { send('open', { url: 'oxide://settings' }); close(false); };
   } else if (kind === 'cmd') {
     renderCmd(refresh);
   } else if (kind === 'groupmenu') {

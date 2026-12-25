@@ -194,9 +194,13 @@
       if (!ai || !ai.native) { if (ai) killAI(); ai = makeNativeAI(); engine.setAI(ai); }
     } else if (ai && ai.native) {
       killAI();
-    } else if ((native.state === 'none' || native.state === 'preparing') && !aiFailed && (!ai || !ai.frame.isConnected)) {
+    } else if (native.state === 'none' && !aiFailed && (!ai || !ai.frame.isConnected)) {
+      // No native engine on this PC: AI motion runs on WebGPU here.
       if (ai) killAI(); ai = makeAI(); engine.setAI(ai);
     }
+    // While Oxide's native engine is getting ready ('preparing', a few seconds), normal smooth motion carries on:
+    // loading the WebGPU version meanwhile (a large runtime and model, compiled on the page's thread) would make
+    // the video stutter, just to be replaced moments later.
   }
   function ensureGL() {
     if (engine) { if (engine.canvas.previousElementSibling !== video) video.after(engine.canvas); return true; }

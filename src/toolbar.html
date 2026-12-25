@@ -947,9 +947,10 @@ window.rbAi = s => {
   p.classList.toggle('live', s.kind === 'live');
   p.querySelector('.bar').style.width = s.kind === 'busy' && s.pct >= 0 ? s.pct + '%' : '0';
   // "live" is sent again while frames keep coming; it hides soon after they stop.
-  if (s.kind !== 'busy') aiHide = setTimeout(() => { p.hidden = true; window.__aiLast = 'null'; }, s.kind === 'live' ? 2500 : 6000);
+  if (s.kind !== 'busy') aiHide = setTimeout(() => { p.hidden = true; window.__aiLast = 'null'; }, s.kind === 'live' ? 4000 : 6000);
 };
-$('aipill').onclick = () => send('open', { url: 'oxide://settings' });
+// The pill opens the details panel ("stats for nerds"), which updates itself while it's open.
+$('aipill').onclick = () => popupAt('ai', $('aipill'), 400, {}, true);
 for (const page of ['bookmarks', 'history', 'passwords', 'extensions', 'settings']) $(page).onclick = () => send('open', { url: 'oxide://' + page });
 // Download button: opens the download panel.
 $('downloads').onclick = () => send('dl_toggle');

@@ -236,32 +236,58 @@ pub fn detect_gpu() -> Option<Gpu> {
     None
 }
 
-/// How busy the first NVIDIA card is (percent of time running GPU work, and memory traffic), from its driver.
+/// NVIDIA's driver library, opened once and kept: opening it takes up to seconds, reading from it microseconds.
 #[cfg(windows)]
-pub fn gpu_load() -> Option<(u32, u32)> {
-    use windows::core::{s, w};
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
-    #[repr(C)]
-    struct Util {
-        gpu: u32,
-        memory: u32,
-    }
-    type Init = unsafe extern "C" fn() -> i32;
-    type Handle = unsafe extern "C" fn(u32, *mut *mut std::ffi::c_void) -> i32;
-    type Rates = unsafe extern "C" fn(*mut std::ffi::c_void, *mut Util) -> i32;
-    unsafe {
+struct Nvml {
+    dev: usize,
+    rates: unsafe extern "C" fn(*mut std::ffi::c_void, *mut [u32; 2]) -> i32,
+    memory: unsafe extern "C" fn(*mut std::ffi::c_void, *mut [u64; 3]) -> i32,
+}
+
+#[cfg(windows)]
+fn nvml() -> Option<&'static Nvml> {
+    static NVML: std::sync::OnceLock<Option<Nvml>> = std::sync::OnceLock::new();
+    NVML.get_or_init(|| unsafe {
+        use windows::core::{s, w};
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+        type Init = unsafe extern "C" fn() -> i32;
+        type Handle = unsafe extern "C" fn(u32, *mut *mut std::ffi::c_void) -> i32;
         let lib = LoadLibraryExW(w!("nvml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
         let init: Init = std::mem::transmute(GetProcAddress(lib, s!("nvmlInit_v2"))?);
         let handle: Handle = std::mem::transmute(GetProcAddress(lib, s!("nvmlDeviceGetHandleByIndex_v2"))?);
-        let rates: Rates = std::mem::transmute(GetProcAddress(lib, s!("nvmlDeviceGetUtilizationRates"))?);
+        let rates = std::mem::transmute(GetProcAddress(lib, s!("nvmlDeviceGetUtilizationRates"))?);
+        let memory = std::mem::transmute(GetProcAddress(lib, s!("nvmlDeviceGetMemoryInfo"))?);
         if init() != 0 {
             return None;
         }
         let mut dev = std::ptr::null_mut();
-        let mut u = Util { gpu: 0, memory: 0 };
-        let ok = handle(0, &mut dev) == 0 && rates(dev, &mut u) == 0;
-        ok.then_some((u.gpu, u.memory))
-    }
+        if handle(0, &mut dev) != 0 {
+            return None;
+        }
+        Some(Nvml { dev: dev as usize, rates, memory })
+    })
+    .as_ref()
+}
+
+/// How busy the first NVIDIA card is: percent of time running GPU work, and memory traffic.
+#[cfg(windows)]
+pub fn gpu_load() -> Option<(u32, u32)> {
+    let n = nvml()?;
+    let mut u = [0u32; 2];
+    (unsafe { (n.rates)(n.dev as *mut _, &mut u) } == 0).then_some((u[0], u[1]))
+}
+
+/// The first NVIDIA card's video memory: (used, total) bytes.
+#[cfg(windows)]
+pub fn gpu_memory() -> Option<(u64, u64)> {
+    let n = nvml()?;
+    let mut m = [0u64; 3]; // total, free, used
+    (unsafe { (n.memory)(n.dev as *mut _, &mut m) } == 0).then_some((m[2], m[0]))
+}
+
+#[cfg(not(windows))]
+pub fn gpu_memory() -> Option<(u64, u64)> {
+    None
 }
 
 #[cfg(not(windows))]
@@ -296,6 +322,42 @@ pub struct Engine {
     /// Time spent per frame, summed: getting the frame ready, copying it in, the model itself, the answer out.
     stats: [f64; 4],
     stats_n: u32,
+    /// Pairs skipped (a gap or the first frame) and scene cuts since the last stats, and when those began.
+    skips: u32,
+    cuts: u32,
+    since: Instant,
+}
+
+/// What the engine has been doing lately (for the toolbar's details panel and oxide.log).
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    /// Average milliseconds a frame: frame in (CPU), inputs (CPU), model (upload + RIFE + download), answer out (CPU).
+    pub prep: f32,
+    pub inputs: f32,
+    pub model: f32,
+    pub out: f32,
+    /// In-between maps made per second, and pairs skipped / scene cuts in the same time.
+    pub fps: f32,
+    pub frames: u32,
+    pub skips: u32,
+    pub cuts: u32,
+    /// The GPU's load (percent busy, memory traffic) and video memory (used, total bytes), from its driver.
+    pub load: Option<(u32, u32)>,
+    pub vram: Option<(u64, u64)>,
+}
+
+impl Stats {
+    pub fn total(&self) -> f32 {
+        self.prep + self.inputs + self.model + self.out
+    }
+    pub fn line(&self) -> String {
+        let load = self.load.map_or("unknown".into(), |(g, m)| format!("{g}% (memory {m}%)"));
+        format!(
+            "{:.1} ms a frame: frame in {:.1} ms (CPU), inputs {:.1} ms (CPU), model {:.1} ms (upload + RIFE on the GPU + \
+             download), answer out {:.1} ms (CPU); {:.1} maps a second, {} skipped, {} cuts; GPU busy {load}",
+            self.total(), self.prep, self.inputs, self.model, self.out, self.fps, self.skips, self.cuts
+        )
+    }
 }
 
 /// Where the engine runs.
@@ -400,7 +462,8 @@ impl Engine {
                 (session, "CPU")
             }
         };
-        Ok(Engine { session, w, h, prev: HashMap::new(), backend: name, placement, stats: [0.0; 4], stats_n: 0 })
+        Ok(Engine { session, w, h, prev: HashMap::new(), backend: name, placement, stats: [0.0; 4], stats_n: 0,
+            skips: 0, cuts: 0, since: Instant::now() })
     }
 
     /// Runs once on a blank pair (the first run is the slow one), returning how long a run takes.
@@ -412,21 +475,29 @@ impl Engine {
         Ok(t.elapsed().as_secs_f32() * 1000.0)
     }
 
-    /// Every 150 frames: where the time went, on average, and how busy the graphics card was.
-    pub fn take_stats(&mut self) -> Option<String> {
-        if self.stats_n < 150 {
+    /// About every two seconds while working: where the time went, and how busy the graphics card was.
+    pub fn take_stats(&mut self) -> Option<Stats> {
+        let secs = self.since.elapsed().as_secs_f32();
+        if secs < 2.0 || self.stats_n == 0 {
             return None;
         }
         let n = self.stats_n as f64;
-        let [prep, copy, model, out] = self.stats.map(|x| x / n);
+        let [prep, inputs, model, out] = self.stats.map(|x| (x / n) as f32);
+        let stats = Stats {
+            prep, inputs, model, out,
+            fps: self.stats_n as f32 / secs,
+            frames: self.stats_n,
+            skips: self.skips,
+            cuts: self.cuts,
+            load: gpu_load(),
+            vram: gpu_memory(),
+        };
         self.stats = [0.0; 4];
         self.stats_n = 0;
-        let load = gpu_load().map_or("unknown".into(), |(g, m)| format!("{g}% (memory {m}%)"));
-        Some(format!(
-            "{:.1} ms a frame on average: frame in {prep:.1} ms (CPU), inputs {copy:.1} ms (CPU), model {model:.1} ms \
-             (upload + RIFE on the GPU + download), answer out {out:.1} ms (CPU); NVIDIA driver says the GPU is busy {load}",
-            prep + copy + model + out
-        ))
+        self.skips = 0;
+        self.cuts = 0;
+        self.since = Instant::now();
+        Some(stats)
     }
 
     /// Forgets a page's previous frame.
@@ -445,10 +516,12 @@ impl Engine {
         let cur = rgba[..bytes].to_vec();
         let Some((prev_id, prev)) = self.prev.remove(&key) else {
             self.prev.insert(key, (id, cur));
+            self.skips += 1;
             return Ok(Outcome::Skip);
         };
         if prev_id.wrapping_add(1) != id {
             self.prev.insert(key, (id, cur));
+            self.skips += 1;
             return Ok(Outcome::Skip);
         }
         // A cut: the average difference is large (sampled, colour channels only).
@@ -461,6 +534,7 @@ impl Engine {
         }
         if diff as f64 / n as f64 > 0.22 * 255.0 {
             self.prev.insert(key, (id, cur));
+            self.cuts += 1;
             return Ok(Outcome::Cut);
         }
         self.stats[0] += t_prep.elapsed().as_secs_f64() * 1000.0;
@@ -512,8 +586,8 @@ pub enum Job {
 pub enum Reply {
     /// Ready, on `gpu`, a run taking `ms`.
     Ready { backend: &'static str, ms: f32, placement: String },
-    /// Where the time goes, now and then (for oxide.log).
-    Stats(String),
+    /// What the engine has been doing lately (about every two seconds while it works).
+    Stats(Stats),
     /// It couldn't start; AI motion stays on WebGPU.
     Failed(String),
     Flow { key: u64, id: u32, flow: Vec<u16>, mask: Vec<u16>, ms: f32 },
@@ -555,6 +629,7 @@ pub fn spawn(pack: PathBuf, model: PathBuf, cache: PathBuf, send: impl Fn(Reply)
                         }
                         Job::Frame { key, id, rgba } => {
                             if let Some((old, _)) = latest.insert(key, (id, rgba)) {
+                                engine.skips += 1;
                                 send(Reply::Skip { key, id: old });
                             }
                         }

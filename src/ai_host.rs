@@ -17,6 +17,8 @@ pub enum AiStatus {
     /// Not looked at yet (AI motion hasn't been used since Oxide started).
     #[default]
     Idle,
+    /// Looking at the graphics card (on a background thread: NVIDIA's driver library can take a second to open).
+    Checking,
     /// This PC runs AI motion on WebGPU (the reason, for Settings).
     WebGpu(String),
     /// Downloading TensorRT for RTX (percent, card name).
@@ -36,6 +38,12 @@ pub struct AiState {
     pub gpu: Option<ai_native::Gpu>,
     /// The toolbar pill shows "ready" or a failure until then.
     pub pill_until: Option<std::time::Instant>,
+    /// For the details panel: the latest stats (and when they came), where ONNX Runtime placed the model, how
+    /// long the first run took, and when the stats were last written to oxide.log.
+    pub stats: Option<(std::time::Instant, ai_native::Stats)>,
+    pub placement: String,
+    pub warm_ms: f32,
+    pub logged: Option<std::time::Instant>,
 }
 
 impl AiStatus {
@@ -43,6 +51,7 @@ impl AiStatus {
     pub fn describe(&self) -> (&'static str, String) {
         match self {
             AiStatus::Idle => ("idle", "Looks at your graphics card when AI motion is first used.".into()),
+            AiStatus::Checking => ("preparing", "Looking at your graphics card…".into()),
             AiStatus::WebGpu(why) => ("webgpu", format!("{why}.")),
             AiStatus::Downloading(p, gpu) => (
                 "preparing",
@@ -135,7 +144,20 @@ impl App {
             // Try again after a failure only when the setting is switched off and on.
             _ => return,
         }
-        let gpu = ai_native::detect_gpu();
+        // The card is looked at on a background thread, so nothing in Oxide (or a playing video) waits for it.
+        self.shared.ai.lock().unwrap().status = AiStatus::Checking;
+        self.ai_push_pill();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let _ = proxy.send_event(UserEvent::AiDetected(ai_native::detect_gpu()));
+        });
+    }
+
+    /// The graphics card has been looked at: download or start the engine as needed.
+    pub(crate) fn ai_detected(&mut self, gpu: Option<ai_native::Gpu>) {
+        if !matches!(self.shared.ai.lock().unwrap().status, AiStatus::Checking) {
+            return; // switched off meanwhile
+        }
         let next = match &gpu {
             None => AiStatus::WebGpu("No NVIDIA RTX graphics card was found, so AI motion runs on WebGPU".into()),
             Some(g) if !g.supported() => AiStatus::WebGpu(g.why_not()),
@@ -216,9 +238,29 @@ impl App {
     /// Something from the engine. Replies about a tab arrive with that tab's window current.
     pub(crate) fn ai_reply(&mut self, reply: Reply) {
         match reply {
-            Reply::Stats(text) => builtin::log(&self.shared.data_dir, &format!("AI motion: {text}")),
+            Reply::Stats(stats) => {
+                let now = std::time::Instant::now();
+                let write = {
+                    let mut ai = self.shared.ai.lock().unwrap();
+                    ai.stats = Some((now, stats.clone()));
+                    let due = ai.logged.map_or(true, |t| now.duration_since(t).as_secs() >= 30);
+                    if due {
+                        ai.logged = Some(now);
+                    }
+                    due
+                };
+                if write {
+                    builtin::log(&self.shared.data_dir, &format!("AI motion: {}", stats.line()));
+                }
+                self.ai_push_details();
+            }
             Reply::Ready { backend, ms, placement } => {
                 builtin::log(&self.shared.data_dir, &format!("AI motion: model placement: {placement}"));
+                {
+                    let mut ai = self.shared.ai.lock().unwrap();
+                    ai.placement = placement;
+                    ai.warm_ms = ms;
+                }
                 // Switched off while it was starting.
                 if self.shared.ai.lock().unwrap().jobs.is_none() {
                     return;
@@ -399,13 +441,16 @@ impl App {
             .tabs
             .get(self.active)
             .and_then(|t| t.ai_live)
-            .filter(|(t, _)| t.elapsed().as_millis() < 2500)
+            .filter(|(t, _)| t.elapsed().as_millis() < 4000)
             .map(|(_, ms)| ms);
         let gpu = ai.gpu.as_ref().map(|g| g.name.clone()).unwrap_or_default();
         match &ai.status {
             AiStatus::Downloading(p, _) => json!({
                 "text": format!("AI motion {p}%"), "pct": p, "kind": "busy",
                 "title": format!("Downloading NVIDIA TensorRT for RTX for your {gpu} (about 120 MB, once only). AI motion runs on WebGPU until it's ready. Click for Settings."),
+            }),
+            AiStatus::Checking => json!({
+                "text": "AI motion: setting up", "pct": -1, "kind": "busy", "title": "Looking at your graphics card.",
             }),
             AiStatus::Preparing(_) => json!({
                 "text": "AI motion: setting up", "pct": -1, "kind": "busy",
@@ -415,7 +460,7 @@ impl App {
                 let ms = live.unwrap_or(0.0);
                 json!({
                     "text": format!("AI motion \u{25CF} {ms:.0} ms"), "pct": -1, "kind": "live",
-                    "title": format!("WideGlide is drawing this video's in-between frames with RIFE on {engine} on your {gpu} ({ms:.1} ms a frame)."),
+                    "title": format!("WideGlide is drawing this video's in-between frames with RIFE on {engine} on your {gpu} ({ms:.1} ms a frame). Click for details."),
                 })
             }
             AiStatus::Ready(engine, _, ms) if recent => json!({
@@ -428,6 +473,57 @@ impl App {
             }),
             _ => Value::Null,
         }
+    }
+
+    /// Everything the toolbar's AI motion details panel shows ("stats for nerds").
+    pub(crate) fn ai_details(&self) -> Value {
+        let ai = self.shared.ai.lock().unwrap();
+        let (state, text) = ai.status.describe();
+        let gpu = ai.gpu.as_ref();
+        let fresh = ai.stats.as_ref().filter(|(t, _)| t.elapsed().as_secs() < 5).map(|(_, s)| s.clone());
+        let last = ai.stats.as_ref().map(|(_, s)| s.clone()).or_else(|| Some(ai_native::Stats { load: ai_native::gpu_load(), vram: ai_native::gpu_memory(), ..Default::default() }));
+        // Page frames using the engine right now, across every window.
+        #[cfg(windows)]
+        let frames: usize = self.tabs.iter().map(|t| t.ai_bufs.len()).sum::<usize>()
+            + self.others.iter().flat_map(|w| w.tabs.iter()).map(|t| t.ai_bufs.len()).sum::<usize>();
+        #[cfg(not(windows))]
+        let frames = 0usize;
+        let stats = |s: &ai_native::Stats| json!({
+            "prep": s.prep, "inputs": s.inputs, "model": s.model, "out": s.out, "total": s.total(),
+            "fps": s.fps, "frames": s.frames, "skips": s.skips, "cuts": s.cuts,
+            "load": s.load.map(|(g, _)| g), "memLoad": s.load.map(|(_, m)| m),
+            "vramUsed": s.vram.map(|(u, _)| u), "vramTotal": s.vram.map(|(_, t)| t),
+        });
+        json!({
+            "state": state,
+            "status": text,
+            "engine": match ai.status { AiStatus::Ready(..) | AiStatus::Preparing(_) => format!("NVIDIA TensorRT for RTX 1.8 (ONNX Runtime plug-in 0.5.1) on ONNX Runtime 1.32.0"), _ => "WebGPU in WideGlide (ONNX Runtime Web)".into() },
+            "gpu": gpu.map(|g| g.name.clone()),
+            "cc": gpu.map(|g| format!("{}.{}", g.cc.0, g.cc.1)),
+            "cuda": gpu.map(|g| format!("{}.{}", g.cuda_driver / 1000, (g.cuda_driver % 1000) / 10)),
+            "model": format!("RIFE 4.25 lite, half precision, {}x{}, one TensorRT engine", ai_native::W, ai_native::H),
+            "placement": ai.placement.clone(),
+            "warm": ai.warm_ms,
+            "live": fresh.as_ref().map(stats),
+            "last": last.as_ref().map(stats),
+            "frames": frames,
+            "sharedMb": (frames * (FRAME_BYTES + FLOW_BYTES + MASK_BYTES)) as f64 / 1_048_576.0,
+            "pack": ai_native::pack_dir(&self.shared.root_dir).to_string_lossy(),
+            "cache": self.shared.root_dir.join("ai").join("cache").to_string_lossy(),
+        })
+    }
+
+    /// Updates the details panel wherever it's open.
+    pub(crate) fn ai_push_details(&mut self) {
+        let details = self.ai_details();
+        let js = format!("window.rbPopupData && window.rbPopupData({details})");
+        self.for_all_windows(|app| {
+            if app.popup_shown && app.popup_kind == "ai" {
+                if let Some(view) = &app.popup {
+                    let _ = view.evaluate_script(&js);
+                }
+            }
+        });
     }
 
     /// Shows the pill's "ready" or failure for a few seconds.

@@ -134,6 +134,8 @@ enum UserEvent {
     FrameMessage { tab: u32, frame: u32, body: String },
     /// The AI motion set-up moved on (download progress): the toolbars' pill is updated.
     AiProgress,
+    /// The graphics card was looked at (None: no NVIDIA card or driver).
+    AiDetected(Option<ai_native::Gpu>),
     /// A message from a window's toolbar (tabs, address bar, buttons).
     Toolbar(tao::window::WindowId, String),
     /// A message from a web page in a tab. `source` is the page that sent it.
@@ -3233,6 +3235,7 @@ impl App {
                        "containers": if self.app_mode.is_some() { json!([]) } else { json!(container_list) }})
             }
             "newmenu" => json!({"containers": container_list}),
+            "ai" => self.ai_details(),
             "siteinfo" => {
                 let tab = self.active_tab();
                 let url = tab.map(|t| t.url.clone()).unwrap_or_default();
@@ -5376,6 +5379,7 @@ impl App {
             UserEvent::Ai(reply) => self.ai_reply(reply),
             UserEvent::AiPackDone(ok) => self.ai_pack_done(ok),
             UserEvent::AiProgress => self.ai_push_pill(),
+            UserEvent::AiDetected(gpu) => self.ai_detected(gpu),
             UserEvent::FrameMessage { tab, frame, body } => {
                 let msg: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                 match msg.get("t").and_then(Value::as_str) {
