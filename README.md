@@ -56,7 +56,7 @@ unknown publisher because the installer isn't code-signed.
   the ONNX export is from vs-mlrt, and it runs in ONNX Runtime Web (MIT, Microsoft); see
   `extensions/wideglide/ai/NOTICE.txt`.
   On an NVIDIA GeForce RTX 30-series card or newer (with a driver that supports CUDA 13), Oxide runs RIFE natively
-  instead, with NVIDIA TensorRT for RTX, at 1280x768 (about 18 ms a frame on an RTX 5070 Ti). Nothing to choose:
+  instead, with NVIDIA TensorRT for RTX, at 1280x768 (about 11 ms a frame on an RTX 5070 Ti; the model takes the frames as bytes and does its own conversions on the GPU, and oxide.log shows where each frame's time goes). Nothing to choose:
   Oxide reads the card through the NVIDIA driver's nvml.dll and, only on a supported card, downloads Microsoft's
   ONNX Runtime and NVIDIA's TensorRT for RTX plug-in once from PyPI (about 120 MB, checked against SHA-256s in
   `src/ai_native.rs`) into `%LOCALAPPDATA%\OxideBrowser\ai`. A pill in the toolbar shows the download and set-up.

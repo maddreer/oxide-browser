@@ -74,7 +74,7 @@ impl Reply {
     pub fn tab(&self) -> Option<u32> {
         match self {
             Reply::Flow { key, .. } | Reply::Skip { key, .. } | Reply::Cut { key, .. } => Some((key >> 32) as u32),
-            Reply::Ready { .. } | Reply::Failed(_) => None,
+            Reply::Ready { .. } | Reply::Failed(_) | Reply::Stats(_) => None,
         }
     }
 }
@@ -200,7 +200,7 @@ impl App {
     fn ai_spawn(&mut self) {
         let pack = ai_native::pack_dir(&self.shared.root_dir);
         let cache = self.shared.root_dir.join("ai").join("cache");
-        let model = builtin::wideglide_folder(&self.shared.data_dir).join("ai").join("rife_flow_fp16.onnx");
+        let model = builtin::wideglide_folder(&self.shared.data_dir).join("ai").join("rife_native.onnx");
         if !model.is_file() {
             self.shared.ai.lock().unwrap().status = AiStatus::Failed("WideGlide's model file is missing".into());
             self.ai_answer_all();
@@ -216,7 +216,9 @@ impl App {
     /// Something from the engine. Replies about a tab arrive with that tab's window current.
     pub(crate) fn ai_reply(&mut self, reply: Reply) {
         match reply {
-            Reply::Ready { backend, ms } => {
+            Reply::Stats(text) => builtin::log(&self.shared.data_dir, &format!("AI motion: {text}")),
+            Reply::Ready { backend, ms, placement } => {
+                builtin::log(&self.shared.data_dir, &format!("AI motion: model placement: {placement}"));
                 // Switched off while it was starting.
                 if self.shared.ai.lock().unwrap().jobs.is_none() {
                     return;
@@ -248,10 +250,11 @@ impl App {
                 #[cfg(windows)]
                 if let Some(buf) = self.tabs[index].ai_bufs.get_mut(&frame) {
                     let bytes = buf.bytes_mut();
-                    let as_bytes = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+                    // Half floats as the page reads them (little-endian, as on every Windows PC): a straight copy.
+                    let as_bytes = |v: &[u16]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) };
                     if flow.len() * 2 == FLOW_BYTES && mask.len() * 2 == MASK_BYTES {
-                        bytes[FRAME_BYTES..FRAME_BYTES + FLOW_BYTES].copy_from_slice(&as_bytes(&flow));
-                        bytes[FRAME_BYTES + FLOW_BYTES..FRAME_BYTES + FLOW_BYTES + MASK_BYTES].copy_from_slice(&as_bytes(&mask));
+                        bytes[FRAME_BYTES..FRAME_BYTES + FLOW_BYTES].copy_from_slice(as_bytes(&flow));
+                        bytes[FRAME_BYTES + FLOW_BYTES..FRAME_BYTES + FLOW_BYTES + MASK_BYTES].copy_from_slice(as_bytes(&mask));
                         self.ai_tell(index, frame, json!({"op": "flow", "id": id, "ms": (ms * 10.0).round() / 10.0}));
                         self.ai_mark_live(index, ms);
                         return;

@@ -236,6 +236,39 @@ pub fn detect_gpu() -> Option<Gpu> {
     None
 }
 
+/// How busy the first NVIDIA card is (percent of time running GPU work, and memory traffic), from its driver.
+#[cfg(windows)]
+pub fn gpu_load() -> Option<(u32, u32)> {
+    use windows::core::{s, w};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    #[repr(C)]
+    struct Util {
+        gpu: u32,
+        memory: u32,
+    }
+    type Init = unsafe extern "C" fn() -> i32;
+    type Handle = unsafe extern "C" fn(u32, *mut *mut std::ffi::c_void) -> i32;
+    type Rates = unsafe extern "C" fn(*mut std::ffi::c_void, *mut Util) -> i32;
+    unsafe {
+        let lib = LoadLibraryExW(w!("nvml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let init: Init = std::mem::transmute(GetProcAddress(lib, s!("nvmlInit_v2"))?);
+        let handle: Handle = std::mem::transmute(GetProcAddress(lib, s!("nvmlDeviceGetHandleByIndex_v2"))?);
+        let rates: Rates = std::mem::transmute(GetProcAddress(lib, s!("nvmlDeviceGetUtilizationRates"))?);
+        if init() != 0 {
+            return None;
+        }
+        let mut dev = std::ptr::null_mut();
+        let mut u = Util { gpu: 0, memory: 0 };
+        let ok = handle(0, &mut dev) == 0 && rates(dev, &mut u) == 0;
+        ok.then_some((u.gpu, u.memory))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn gpu_load() -> Option<(u32, u32)> {
+    None
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // The engine
 
@@ -254,12 +287,15 @@ pub struct Engine {
     session: ort::session::Session,
     w: usize,
     h: usize,
-    /// The model's input [1, 11, H, W]: earlier frame RGB, later frame RGB, the moment (0.5), the
-    /// horizontal and vertical position grids, and the size of a pixel on each axis.
-    input: Vec<f32>,
-    /// Each page's previous frame (RGB planes, 0..1) and its number.
-    prev: HashMap<u64, (u32, Vec<f32>)>,
+    /// Each page's previous frame (RGBA bytes, as the page sent it) and its number. The model takes the two
+    /// frames as bytes and builds the rest of its input on the GPU.
+    prev: HashMap<u64, (u32, Vec<u8>)>,
     pub backend: &'static str,
+    /// Where ONNX Runtime put the model's parts, as it reported it.
+    pub placement: String,
+    /// Time spent per frame, summed: getting the frame ready, copying it in, the model itself, the answer out.
+    stats: [f64; 4],
+    stats_n: u32,
 }
 
 /// Where the engine runs.
@@ -273,6 +309,7 @@ pub enum Backend<'a> {
 impl Engine {
     pub fn new(backend: Backend, model: &Path, w: usize, h: usize) -> Result<Engine, String> {
         let err = |e: &dyn std::fmt::Display| e.to_string();
+        let mut placement = String::new();
         let (session, name) = match backend {
             Backend::TensorRtRtx { pack, cache } => {
                 #[cfg(windows)]
@@ -284,7 +321,19 @@ impl Engine {
                 // ONNX Runtime's own messages, kept to explain a failure.
                 let log: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
                 let sink = log.clone();
+                // Where ONNX Runtime put each part of the model (any part on the CPU would be slow).
+                let placed: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+                let placed_sink = placed.clone();
                 let logger: ort::logging::LoggerFunction = std::sync::Arc::new(move |level, _cat, _id, _loc, msg: &str| {
+                    let low = msg.to_ascii_lowercase();
+                    if low.contains("placed on") || low.contains("node placements") || low.contains("assigned to") || low.contains("fallback")
+                        || low.contains("not supported") || low.contains("unsupported") || (low.contains("nvtensorrtrtx") && level >= ort::logging::LogLevel::Warning)
+                    {
+                        let mut p = placed_sink.lock().unwrap();
+                        if p.len() < 25 {
+                            p.push(msg.chars().take(400).collect());
+                        }
+                    }
                     if level >= ort::logging::LogLevel::Info {
                         let mut l = sink.lock().unwrap();
                         if l.len() >= 40 {
@@ -320,20 +369,26 @@ impl Engine {
                 // Options are named after the provider exactly as it reports itself.
                 let ep = devices[0].ep().unwrap_or(EP).to_string();
                 let _ = fs::create_dir_all(cache);
-                let shape = format!("input:1x11x{h}x{w}");
+                // The model's size is fixed (W x H), so no shape profiles are needed.
                 let opts: Vec<(String, String)> = vec![
                     (format!("{ep}.nv_runtime_cache_path"), cache.to_string_lossy().into_owned()),
-                    (format!("{ep}.nv_profile_min_shapes"), shape.clone()),
-                    (format!("{ep}.nv_profile_opt_shapes"), shape.clone()),
-                    (format!("{ep}.nv_profile_max_shapes"), shape),
                     (format!("{ep}.enable_cuda_graph"), "0".into()),
                 ];
                 let session = ort::session::Session::builder(&env)
+                    .map_err(|e| err(&e))?
+                    .with_log_level(ort::logging::LogLevel::Verbose)
                     .map_err(|e| err(&e))?
                     .with_devices(devices, Some(&opts))
                     .map_err(|e| err(&e))?
                     .commit_from_file(model)
                     .map_err(|e| explain(format!("TensorRT for RTX could not prepare RIFE: {e}")))?;
+                let p = placed.lock().unwrap();
+                placement = if p.is_empty() { "ONNX Runtime didn't report where it placed the model".into() } else { p.join(" | ") };
+                // Any part of the model on the CPU makes it far too slow (seconds a frame): refuse the engine, so
+                // AI motion stays on WebGPU, and say why.
+                if placement.contains("CPUExecutionProvider") {
+                    return Err(format!("TensorRT for RTX didn't take the whole model, so it would run on the CPU ({placement})"));
+                }
                 (session, "TensorRT for RTX")
             }
             Backend::Cpu { dylib } => {
@@ -345,28 +400,33 @@ impl Engine {
                 (session, "CPU")
             }
         };
-        let plane = w * h;
-        let mut input = vec![0f32; 11 * plane];
-        for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                input[6 * plane + i] = 0.5;
-                input[7 * plane + i] = 2.0 * x as f32 / (w - 1) as f32 - 1.0;
-                input[8 * plane + i] = 2.0 * y as f32 / (h - 1) as f32 - 1.0;
-                input[9 * plane + i] = 2.0 / (w - 1) as f32;
-                input[10 * plane + i] = 2.0 / (h - 1) as f32;
-            }
-        }
-        Ok(Engine { session, w, h, input, prev: HashMap::new(), backend: name })
+        Ok(Engine { session, w, h, prev: HashMap::new(), backend: name, placement, stats: [0.0; 4], stats_n: 0 })
     }
 
     /// Runs once on a blank pair (the first run is the slow one), returning how long a run takes.
     pub fn warm_up(&mut self) -> Result<f32, String> {
-        let blank = vec![0f32; 3 * self.w * self.h];
-        self.run(&blank.clone(), &blank)?;
+        let blank = vec![0u8; 4 * self.w * self.h];
+        self.run(&blank, &blank)?;
         let t = Instant::now();
-        self.run(&blank.clone(), &blank)?;
+        self.run(&blank, &blank)?;
         Ok(t.elapsed().as_secs_f32() * 1000.0)
+    }
+
+    /// Every 150 frames: where the time went, on average, and how busy the graphics card was.
+    pub fn take_stats(&mut self) -> Option<String> {
+        if self.stats_n < 150 {
+            return None;
+        }
+        let n = self.stats_n as f64;
+        let [prep, copy, model, out] = self.stats.map(|x| x / n);
+        self.stats = [0.0; 4];
+        self.stats_n = 0;
+        let load = gpu_load().map_or("unknown".into(), |(g, m)| format!("{g}% (memory {m}%)"));
+        Some(format!(
+            "{:.1} ms a frame on average: frame in {prep:.1} ms (CPU), inputs {copy:.1} ms (CPU), model {model:.1} ms \
+             (upload + RIFE on the GPU + download), answer out {out:.1} ms (CPU); NVIDIA driver says the GPU is busy {load}",
+            prep + copy + model + out
+        ))
     }
 
     /// Forgets a page's previous frame.
@@ -377,64 +437,63 @@ impl Engine {
     /// A new frame from page `key`: `rgba` is W x H x 4 bytes, top row first. Frames must be numbered in order;
     /// a frame that doesn't follow the previous one only starts a new pair.
     pub fn frame(&mut self, key: u64, id: u32, rgba: &[u8]) -> Result<Outcome, String> {
-        let plane = self.w * self.h;
-        if rgba.len() < plane * 4 {
+        let t_prep = Instant::now();
+        let bytes = self.w * self.h * 4;
+        if rgba.len() < bytes {
             return Err("frame too small".into());
         }
-        let mut cur = vec![0f32; 3 * plane];
-        for (i, px) in rgba[..plane * 4].chunks_exact(4).enumerate() {
-            cur[i] = px[0] as f32 / 255.0;
-            cur[plane + i] = px[1] as f32 / 255.0;
-            cur[2 * plane + i] = px[2] as f32 / 255.0;
-        }
-        let before = self.prev.insert(key, (id, cur));
-        let Some((prev_id, prev)) = before else { return Ok(Outcome::Skip) };
+        let cur = rgba[..bytes].to_vec();
+        let Some((prev_id, prev)) = self.prev.remove(&key) else {
+            self.prev.insert(key, (id, cur));
+            return Ok(Outcome::Skip);
+        };
         if prev_id.wrapping_add(1) != id {
+            self.prev.insert(key, (id, cur));
             return Ok(Outcome::Skip);
         }
-        let cur = &self.prev[&key].1;
-        // A cut: the average difference is large.
-        let mut diff = 0f32;
-        let step = 7;
-        let mut n = 0;
-        for i in (0..3 * plane).step_by(step) {
-            diff += (cur[i] - prev[i]).abs();
-            n += 1;
+        // A cut: the average difference is large (sampled, colour channels only).
+        let (mut diff, mut n) = (0u64, 0u64);
+        for i in (0..bytes).step_by(28) {
+            for c in 0..3 {
+                diff += (cur[i + c] as i32 - prev[i + c] as i32).unsigned_abs() as u64;
+            }
+            n += 3;
         }
-        if diff / n as f32 > 0.22 {
+        if diff as f64 / n as f64 > 0.22 * 255.0 {
+            self.prev.insert(key, (id, cur));
             return Ok(Outcome::Cut);
         }
-        let cur = cur.clone();
+        self.stats[0] += t_prep.elapsed().as_secs_f64() * 1000.0;
         let t = Instant::now();
-        let (flow, mask) = self.run(&prev, &cur)?;
+        let result = self.run(&prev, &cur);
+        self.prev.insert(key, (id, cur));
+        let (flow, mask) = result?;
+        self.stats_n += 1;
         Ok(Outcome::Flow { flow, mask, ms: t.elapsed().as_secs_f32() * 1000.0 })
     }
 
-    /// RIFE on one pair of frames (RGB planes): the motion map, interleaved, and the mask, as half floats.
-    fn run(&mut self, a: &[f32], b: &[f32]) -> Result<(Vec<u16>, Vec<u16>), String> {
+    /// RIFE on one pair of frames (RGBA bytes): the motion map (RGBA half floats) and the mask (half floats),
+    /// both made on the GPU in the form WideGlide draws from.
+    fn run(&mut self, a: &[u8], b: &[u8]) -> Result<(Vec<u16>, Vec<u16>), String> {
         let plane = self.w * self.h;
-        self.input[..3 * plane].copy_from_slice(&a[..3 * plane]);
-        self.input[3 * plane..6 * plane].copy_from_slice(&b[..3 * plane]);
-        let shape = [1usize, 11, self.h, self.w];
-        let tensor = ort::value::TensorRef::from_array_view((shape, &self.input[..])).map_err(|e| e.to_string())?;
-        let outputs = self.session.run(ort::inputs!["input" => tensor]).map_err(|e| e.to_string())?;
-        let (_, f) = outputs["flow"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
-        let (_, m) = outputs["mask"].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+        let t0 = Instant::now();
+        let shape = [1usize, self.h, self.w, 4];
+        let ta = ort::value::TensorRef::from_array_view((shape, a)).map_err(|e| e.to_string())?;
+        let tb = ort::value::TensorRef::from_array_view((shape, b)).map_err(|e| e.to_string())?;
+        let t1 = Instant::now();
+        let outputs = self.session.run(ort::inputs!["a" => ta, "b" => tb]).map_err(|e| e.to_string())?;
+        let t2 = Instant::now();
+        self.stats[1] += (t1 - t0).as_secs_f64() * 1000.0;
+        self.stats[2] += (t2 - t1).as_secs_f64() * 1000.0;
+        let (_, f) = outputs["flow16"].try_extract_tensor::<half::f16>().map_err(|e| e.to_string())?;
+        let (_, m) = outputs["mask16"].try_extract_tensor::<half::f16>().map_err(|e| e.to_string())?;
         if f.len() < 4 * plane || m.len() < plane {
             return Err("RIFE returned the wrong size".into());
         }
-        use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
-        let mut planes = vec![0u16; 4 * plane];
-        planes.as_mut_slice().reinterpret_cast_mut::<half::f16>().convert_from_f32_slice(&f[..4 * plane]);
-        let mut flow = vec![0u16; 4 * plane];
-        for i in 0..plane {
-            flow[4 * i] = planes[i];
-            flow[4 * i + 1] = planes[plane + i];
-            flow[4 * i + 2] = planes[2 * plane + i];
-            flow[4 * i + 3] = planes[3 * plane + i];
-        }
-        let mut mask = vec![0u16; plane];
-        mask.as_mut_slice().reinterpret_cast_mut::<half::f16>().convert_from_f32_slice(&m[..plane]);
+        use half::slice::HalfFloatSliceExt;
+        let flow = f[..4 * plane].reinterpret_cast().to_vec();
+        let mask = m[..plane].reinterpret_cast().to_vec();
+        self.stats[3] += t2.elapsed().as_secs_f64() * 1000.0;
         Ok((flow, mask))
     }
 }
@@ -452,7 +511,9 @@ pub enum Job {
 /// What the engine sends back.
 pub enum Reply {
     /// Ready, on `gpu`, a run taking `ms`.
-    Ready { backend: &'static str, ms: f32 },
+    Ready { backend: &'static str, ms: f32, placement: String },
+    /// Where the time goes, now and then (for oxide.log).
+    Stats(String),
     /// It couldn't start; AI motion stays on WebGPU.
     Failed(String),
     Flow { key: u64, id: u32, flow: Vec<u16>, mask: Vec<u16>, ms: f32 },
@@ -471,7 +532,7 @@ pub fn spawn(pack: PathBuf, model: PathBuf, cache: PathBuf, send: impl Fn(Reply)
                 .and_then(|mut e| e.warm_up().map(|ms| (e, ms)));
             let mut engine = match started {
                 Ok((e, ms)) => {
-                    send(Reply::Ready { backend: e.backend, ms });
+                    send(Reply::Ready { backend: e.backend, ms, placement: e.placement.clone() });
                     e
                 }
                 Err(e) => {
@@ -507,6 +568,9 @@ pub fn spawn(pack: PathBuf, model: PathBuf, cache: PathBuf, send: impl Fn(Reply)
                         Err(_) => send(Reply::Skip { key, id }),
                     }
                 }
+                if let Some(stats) = engine.take_stats() {
+                    send(Reply::Stats(stats));
+                }
             }
         })
         .expect("thread");
@@ -524,8 +588,8 @@ mod tests {
     #[ignore]
     fn rife_finds_the_motion() {
         let Some(dylib) = std::env::var_os("ORT_TEST_DYLIB") else { return };
-        let model = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("extensions/wideglide/ai/rife_flow_fp16.onnx");
-        let (w, h) = (384, 256);
+        let model = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("extensions/wideglide/ai/rife_native.onnx");
+        let (w, h) = (W, H); // the model's fixed size
         let mut e = Engine::new(Backend::Cpu { dylib: Path::new(&dylib) }, &model, w, h).unwrap();
         let pic = |dx: usize, dy: usize| {
             let mut v = vec![0u8; w * h * 4];
