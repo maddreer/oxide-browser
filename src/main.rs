@@ -732,7 +732,7 @@ fn serve_internal(shared: &Shared, request: Request<Vec<u8>>) -> Response<Cow<'s
             },
             "theme": s.theme,
             "themes": themes,
-            "glass": {"mode": s.glass_mode, "text": s.glass_text, "clear": s.glass_clear, "dark": s.glass_dark, "darkAll": s.dark_all},
+            "glass": {"mode": s.glass_mode, "text": s.glass_text, "clear": s.glass_clear, "dark": s.glass_dark, "darkAll": s.dark_all, "bookmarksBar": s.show_bookmarks_bar},
         });
         return Response::builder()
             .header("Content-Type", "application/json")

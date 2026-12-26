@@ -157,7 +157,7 @@
   <button class="ri" data-p="network"><svg viewBox="0 0 24 24"><path d="M12 3l7.5 3v5.5c0 4.8-3.2 8.3-7.5 9.5-4.3-1.2-7.5-4.7-7.5-9.5V6z"/><path d="M9 12.5l2 2 4-4.5"/></svg><span class="tip">Proxy &amp; VPN</span></button>
   <button class="ri" data-p="perf"><svg viewBox="0 0 24 24"><path d="M4.5 17a8.5 8.5 0 1 1 15 0"/><path d="M12 14l4.5-4.5"/><circle cx="12" cy="14" r="1.3"/></svg><span class="tip">Performance</span></button>
   <div id="ram">…</div>
-  <button class="ri" data-p="glass"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 14l5-5M10.5 17l6.5-6.5"/></svg><span class="tip">Glass &amp; Dark</span></button>
+  <button class="ri" data-p="glass"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 14l5-5M10.5 17l6.5-6.5"/></svg><span class="tip">Customize</span></button>
   <button class="ri" data-p="themes"><svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18c1.2 0 1.8-.8 1.8-1.7 0-1.1-.9-1.4-.9-2.4 0-.9.7-1.6 1.6-1.6H17a4 4 0 0 0 4-4C21 6.6 17 3 12 3z"/><circle cx="7.5" cy="11" r="1.1"/><circle cx="10" cy="7" r="1.1"/><circle cx="14.5" cy="7" r="1.1"/></svg><span class="tip">Themes</span></button>
   <button class="ri" data-p="updates"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4v4.5h-4.5"/><path d="M12 8v4.5l3 1.8"/></svg><span class="dot"></span><span class="tip">Updates</span></button>
   <div class="spacer"></div>
@@ -181,7 +181,7 @@ let data = null, panel = null, isOpen = false, openedAt = 0, poll = null, sig = 
 const PANELS = {
   network: { title: 'Proxy & VPN', sub: 'Choose how Oxide connects to the internet', render: renderNetwork },
   perf: { title: 'Performance', sub: 'Memory saver and RAM limiter', render: renderPerf, live: livePerf },
-  glass: { title: 'Glass & Dark', sub: 'See your desktop through web pages, or make every site dark', render: renderGlass },
+  glass: { title: 'Customize', sub: 'Bookmarks bar, glass, and dark mode for every site', render: renderGlass },
   themes: { title: 'Themes', sub: 'Make Oxide yours', render: renderThemes },
   updates: { title: 'Updates', sub: 'Oxide Browser keeps itself up to date', render: renderUpdates, live: liveUpdates },
 };
@@ -313,6 +313,10 @@ function renderGlass() {
   setTimeout(movePill, 0);
   return `
   <div class="card">
+    <div class="row"><div class="grow"><h2>🔖 Bookmarks bar</h2><div class="sub">Your bookmarks in a row under the address bar, one click away. Also Ctrl+Shift+B.</div></div>
+      <label class="sw"><input type="checkbox" id="bbar" ${g.bookmarksBar ? 'checked' : ''}><span></span></label></div>
+  </div>
+  <div class="card">
     <div class="row"><div class="grow"><h2>🌙 Dark mode for every site</h2><div class="sub">Sites with a dark theme switch to it; light sites without one get their white turned dark grey and their text made light. Pictures and colours stay as they are.</div></div>
       <label class="sw"><input type="checkbox" id="darkall" ${g.darkAll ? 'checked' : ''}><span></span></label></div>
   </div>
@@ -429,6 +433,7 @@ function wire() {
   on('glassclear', 'input', () => { $('glassval').textContent = $('glassclear').value + '%'; act('set_glass', { clear: +$('glassclear').value }); });
   on('glassclear', 'change', () => setTimeout(load, 250));
   on('darkall', 'change', e => { act('set_glass', { darkAll: e.target.checked }); setTimeout(load, 250); });
+  on('bbar', 'change', e => { act('set_bookmarks_bar', { on: e.target.checked }); setTimeout(load, 250); });
   on('glassdark', 'change', e => { act('set_glass', { dark: e.target.checked }); setTimeout(load, 250); });
   // Network
   document.querySelectorAll('.mode').forEach(m => m.onclick = () => {
