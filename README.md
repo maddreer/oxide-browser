@@ -70,11 +70,13 @@ unknown publisher because the installer isn't code-signed.
   Crunchyroll) can't be read by any page or extension, so it gets no AI motion.
 - **WideGlide keeps its id across updates**: its manifest has a fixed public key, so each new version updates the
   loaded copy in place and its settings stay.
-- **Dark mode for every site**: one switch in the side bar's Glass & Dark panel. Sites with a dark theme of their own
+- **Bookmarks bar**: a row of your bookmarks under the address bar. Switch it on in the side bar's Customize panel, in
+  Settings or with Ctrl+Shift+B. Off by default.
+- **Dark mode for every site**: one switch in the side bar's Customize panel. Sites with a dark theme of their own
   switch to it; light sites without one get their white turned dark grey and their text made light (pictures and
   colours stay as they are).
 - **Glass**: web pages' backgrounds turn into glass, so your desktop wallpaper shows through. Pick **Clear** (sharp)
-  or **Frosted** (blurred) in the Glass panel of the side bar. Oxide draws your wallpaper behind its pages, lined up
+  or **Frosted** (blurred) in the side bar's Customize panel. Oxide draws your wallpaper behind its pages, lined up
   with where it sits on your desktop: each monitor's Windows wallpaper, or what Wallpaper Engine shows (video
   wallpapers play; scenes show their preview picture). Dark text on glass turns light with a soft shadow, or stays
   dark with a white glow; a slider sets how clear the glass is. With **Dark pages too** on, dark-mode sites (YouTube,
