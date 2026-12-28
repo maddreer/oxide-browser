@@ -92,6 +92,9 @@ unknown publisher because the installer isn't code-signed.
     RTX 50 cards; also in the Netflix chip's menu.
 
   Settings also shows the card and driver version, and oxide.log notes them with both switches at every start.
+- **Crunchyroll helper**: Crunchyroll gives Edge-type browsers PlayReady copy protection first, which fails on some PCs
+  ("KAT-6007"). Oxide takes Crunchyroll's Chrome route (Widevine) instead, and if the player still shows an error code it
+  switches to the other route and reloads once.
 - **Netflix helper** (for the ads plan): a Netflix chip appears next to the address bar on Netflix. While Netflix's
   ad countdown shows, Oxide plays the ad muted, hidden and at 3× speed (ads are part of Netflix's video stream, so
   they can't be blocked outright), then puts sound, speed and picture back. It also closes the ad shown when you

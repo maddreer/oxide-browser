@@ -61,6 +61,7 @@ const CONTENT_JS: &str = include_str!("content.js");
 const YOUTUBE_JS: &str = include_str!("youtube.js");
 const SPONSORBLOCK_JS: &str = include_str!("sponsorblock.js");
 const NETFLIX_JS: &str = include_str!("netflix.js");
+const CRUNCHYROLL_JS: &str = include_str!("crunchyroll.js");
 /// The page side of the experimental native AI motion (in each page's top frame).
 const AI_BRIDGE_JS: &str = include_str!("ai_bridge.js");
 const GLASS_JS: &str = include_str!("glass.js");
@@ -1948,6 +1949,7 @@ impl App {
                 .with_initialization_script_for_main_only(YOUTUBE_JS, true)
                 .with_initialization_script_for_main_only(SPONSORBLOCK_JS, true)
                 .with_initialization_script_for_main_only(NETFLIX_JS, true)
+                .with_initialization_script_for_main_only(CRUNCHYROLL_JS, true)
                 .with_initialization_script_for_main_only(glass_cfg_js(&glass), true)
                 .with_initialization_script_for_main_only(GLASS_JS, true)
                 .with_initialization_script_for_main_only(ai_motion_js(ai_motion), false)
