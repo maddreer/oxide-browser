@@ -567,6 +567,13 @@ fn settings(ctx: &PageContext) -> String {
      Other cards use WebGPU. There's nothing to choose.</p>
   <p id="aistate" style="margin:6px 0 0"></p>
 </div>
+<div class="card">
+  <label><input type="checkbox" id="drmfix" {drm_fix}> GPU crash fix for Netflix and other copy-protected video</label>
+  <p class="muted">For screens going black or the graphics driver crashing during Netflix. Video is decrypted outside the
+     graphics card (Widevine instead of PlayReady), so Netflix may top out at 1080p or lower, without 4K. On by default
+     on GeForce RTX 50 cards. Takes effect after restarting Oxide.{nv_driver}</p>
+  {drm_restart}
+</div>
 <h2>On startup</h2>
 <div class="card">
   <label style="display:block; margin:4px 0"><input type="radio" name="startup" value="restore" {restore_on}> Continue where you left off</label>
@@ -734,11 +741,22 @@ fn settings(ctx: &PageContext) -> String {
         autoplay = if s.block_autoplay { "checked" } else { "" },
         wideglide = if s.wideglide { "checked" } else { "" },
         ai_motion = if s.ai_motion { "checked" } else { "" },
+        drm_fix = if crate::network::drm_gpu_fix(s) { "checked" } else { "" },
+        nv_driver = crate::network::nvidia_cards()
+            .first()
+            .map(|(name, v)| format!("<br>Your card: {}, driver {}.", escape(name), escape(v)))
+            .unwrap_or_default(),
+        drm_restart = if ctx.restart_needed {
+            r#"<button class="primary" onclick="act('restart_browser')">Restart Oxide to apply</button>"#
+        } else {
+            ""
+        },
     );
     let script = r#"
 document.getElementById('ab').addEventListener('change', e => act('set_adblock', {on: e.target.checked}));
 document.getElementById('autoplay').addEventListener('change', e => act('set_autoplay', {on: e.target.checked}));
 document.getElementById('wideglide').addEventListener('change', e => act('set_wideglide', {on: e.target.checked}));
+document.getElementById('drmfix').addEventListener('change', e => act('set_drm_fix', {on: e.target.checked}));
 document.getElementById('aimotion').addEventListener('change', e => act('set_ai_motion', {on: e.target.checked}));
 (function aiState() {
   const el = document.getElementById('aistate');

@@ -4775,6 +4775,14 @@ impl App {
                 }
                 self.reload_internal_pages("settings");
             }
+            "set_drm_fix" => {
+                {
+                    let mut st = store.lock().unwrap();
+                    st.settings.drm_gpu_fix = Some(msg.get("on").and_then(Value::as_bool).unwrap_or(true));
+                    st.save_settings();
+                }
+                self.reload_internal_pages("settings");
+            }
             "restart_browser" => {
                 self.restart = true;
                 self.quit = true;
