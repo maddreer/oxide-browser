@@ -92,6 +92,9 @@ unknown publisher because the installer isn't code-signed.
     RTX 50 cards; also in the Netflix chip's menu.
 
   Settings also shows the card and driver version, and oxide.log notes them with both switches at every start.
+- **Gmail loads properly after a restart**: WebView2 has an open bug that can leave a site's service worker starting for
+  ever when requests are being filtered (Gmail then says "Not connected"). Oxide notices within a few seconds and
+  restarts the worker.
 - **Crunchyroll helper**: Crunchyroll gives Edge-type browsers PlayReady copy protection first, which fails on some PCs
   ("KAT-6007"). Oxide takes Crunchyroll's Chrome route (Widevine) instead, and if the player still shows an error code it
   switches to the other route and reloads once.

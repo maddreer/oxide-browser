@@ -1300,6 +1300,49 @@ pub fn capture_screenshot(webview: &WebView, full: bool, done: impl FnOnce(std::
 
 // ---- Sound, zoom, focus -----------------------------------------------------------------------------
 
+/// Listens for service workers starting, so ones that hang can be stopped (see workers.rs). `on_start` gets each
+/// one that begins: look at it again after `workers::PATIENCE` with `Watch::is_stuck`.
+pub fn watch_service_workers(
+    webview: &WebView,
+    watch: Rc<RefCell<crate::workers::Watch>>,
+    on_start: impl Fn(String, u64) + 'static,
+) -> windows::core::Result<()> {
+    unsafe {
+        let core = webview.webview();
+        let events = core.GetDevToolsProtocolEventReceiver(&HSTRING::from("ServiceWorker.workerVersionUpdated"))?;
+        let mut token = 0i64;
+        events.add_DevToolsProtocolEventReceived(
+            &DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut json = PWSTR::null();
+                args.ParameterObjectAsJson(&mut json)?;
+                let fresh = watch.borrow_mut().update(&take_pwstr(json));
+                for (id, start) in fresh {
+                    on_start(id, start);
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        core.CallDevToolsProtocolMethod(
+            &HSTRING::from("ServiceWorker.enable"),
+            &HSTRING::from("{}"),
+            &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
+        )
+    }
+}
+
+/// Stops a service worker that hangs while starting. Its waiting requests then go through and it starts afresh.
+pub fn stop_worker(webview: &WebView, id: &str) {
+    unsafe {
+        let _ = webview.webview().CallDevToolsProtocolMethod(
+            &HSTRING::from("ServiceWorker.stopWorker"),
+            &HSTRING::from(serde_json::json!({"versionId": id}).to_string()),
+            &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
+        );
+    }
+}
+
 /// Calls `on_change(playing, muted)` whenever the tab starts or stops playing sound, or is muted or unmuted.
 pub fn watch_audio(webview: &WebView, on_change: impl Fn(bool, bool) + Clone + 'static) -> windows::core::Result<()> {
     fn state(core: &ICoreWebView2) -> (bool, bool) {

@@ -21,6 +21,8 @@ mod themes;
 mod webstore;
 #[cfg(windows)]
 mod win;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod workers;
 
 use std::{
     borrow::Cow,
@@ -177,6 +179,8 @@ enum UserEvent {
     Screenshot { title: String, result: Result<Vec<u8>, String> },
     /// A tab started or stopped playing sound, or was muted / unmuted.
     Audio { tab: u32, playing: bool, muted: bool },
+    /// A service worker began starting a few seconds ago: is it still at it?
+    WorkerCheck { tab: u32, worker: String, start: u64 },
     /// A tab's zoom changed.
     Zoom { tab: u32, factor: f64 },
     /// SponsorBlock's segments for a YouTube video, for the tab that asked.
@@ -348,6 +352,9 @@ struct App {
     /// Each tab's iframes (by tab id), for AI motion in embedded video players.
     #[cfg(windows)]
     tab_frames: std::collections::HashMap<u32, win::Frames>,
+    /// Service workers that are starting, per tab (see workers.rs).
+    #[cfg(windows)]
+    tab_workers: std::collections::HashMap<u32, Rc<RefCell<workers::Watch>>>,
     /// Tab groups (in any window; a tab keeps its group when it moves to another window).
     groups: Vec<TabGroup>,
     next_group: u32,
@@ -2098,6 +2105,19 @@ impl App {
                 let _ = p_frame.send_event(UserEvent::FrameMessage { tab: id, frame, body });
             });
             self.tab_frames.insert(id, frames);
+            // Service workers that WebView2 leaves starting for ever (Gmail's "Not connected").
+            let watch = Rc::new(RefCell::new(workers::Watch::default()));
+            let p_worker = self.proxy.clone();
+            if let Err(e) = win::watch_service_workers(&webview, watch.clone(), move |worker, start| {
+                let p = p_worker.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(workers::PATIENCE);
+                    let _ = p.send_event(UserEvent::WorkerCheck { tab: id, worker, start });
+                });
+            }) {
+                eprintln!("service workers could not be watched: {e}");
+            }
+            self.tab_workers.insert(id, watch);
             let p_focus = self.proxy.clone();
             win::on_got_focus(&webview, move || {
                 let _ = p_focus.send_event(UserEvent::TabFocused(id));
@@ -2385,6 +2405,8 @@ impl App {
         let closed = self.tabs.remove(index); // dropping the WebView destroys it
         #[cfg(windows)]
         self.tab_frames.remove(&id);
+        #[cfg(windows)]
+        self.tab_workers.remove(&id);
         if !closed.private && closed.url != HOME {
             self.closed_tabs.push(closed.url.clone());
             if self.closed_tabs.len() > 25 {
@@ -5647,6 +5669,16 @@ impl App {
                 }
             }
             UserEvent::Zoom { tab, factor } => self.record_zoom(tab, factor),
+            #[cfg(windows)]
+            UserEvent::WorkerCheck { tab, worker, start } => {
+                let stuck = self.tab_workers.get(&tab).map_or(false, |w| w.borrow_mut().is_stuck(&worker, start));
+                if let (true, Some(i)) = (stuck, self.tab_index(tab)) {
+                    win::stop_worker(&self.tabs[i].webview, &worker);
+                    builtin::log(&self.shared.data_dir, "A site's service worker hung while starting (WebView2 bug 5764); restarted it");
+                }
+            }
+            #[cfg(not(windows))]
+            UserEvent::WorkerCheck { .. } => {}
             UserEvent::Sponsor { tab, video, segments } => {
                 self.eval_in_tab(tab, &format!("window.__oxideSb && __oxideSb({}, {})", json!(video), json!(segments)));
             }
@@ -5943,6 +5975,8 @@ fn main() -> wry::Result<()> {
         update_bar_hidden: false,
         #[cfg(windows)]
         tab_frames: std::collections::HashMap::new(),
+        #[cfg(windows)]
+        tab_workers: std::collections::HashMap::new(),
         groups: Vec::new(),
         next_group: 1,
         popup_kind: String::new(),
@@ -6072,6 +6106,7 @@ fn main() -> wry::Result<()> {
                     | UserEvent::Blocked(tab)
                     | UserEvent::Audio { tab, .. }
                     | UserEvent::Zoom { tab, .. }
+                    | UserEvent::WorkerCheck { tab, .. }
                     | UserEvent::UrlChanged { tab, .. }
                     | UserEvent::Sponsor { tab, .. }
                     | UserEvent::TabFocused(tab)
