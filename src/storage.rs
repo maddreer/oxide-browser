@@ -78,6 +78,9 @@ pub struct Settings {
     pub netflix_skip_intros: bool,
     /// Netflix: answer "Are you still watching?" automatically.
     pub netflix_still_watching: bool,
+    /// GPU crash fix for copy-protected video (Netflix and others): keep PlayReady's decryption out of the
+    /// graphics card, so sites use Widevine. Not set: on for GeForce RTX 50 cards.
+    pub drm_gpu_fix: Option<bool>,
     /// Glass: "off", "clear" (see the desktop through the white on pages) or "frosted" (blurred).
     pub glass_mode: String,
     /// Glass: text on glass is made "light" (with a dark shadow) or kept dark with a white "glow".
@@ -153,6 +156,7 @@ impl Default for Settings {
             netflix_skip_ads: true,
             netflix_skip_intros: false,
             netflix_still_watching: true,
+            drm_gpu_fix: None,
             glass_mode: "off".into(),
             glass_text: "light".into(),
             glass_clear: 100,

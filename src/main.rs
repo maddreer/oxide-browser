@@ -3269,7 +3269,10 @@ impl App {
             }
             "netflix" => {
                 let st = &self.shared.store.lock().unwrap().settings;
-                json!({"ads": st.netflix_skip_ads, "intros": st.netflix_skip_intros, "still": st.netflix_still_watching})
+                let card = network::nvidia_cards().first();
+                json!({"ads": st.netflix_skip_ads, "intros": st.netflix_skip_intros, "still": st.netflix_still_watching,
+                       "gpuFix": network::drm_gpu_fix(st), "gpu": card.map(|c| c.0.clone()), "driver": card.map(|c| c.1.clone()),
+                       "gpuFixRunning": self.shared.started_args.contains("EdgePlayReadyDrmWin10")})
             }
             "share" => {
                 let tab = self.active_tab();
@@ -3676,7 +3679,7 @@ impl App {
                 let gid = msg.get("group").and_then(Value::as_u64).map(|v| v as u32);
                 let a = s("a");
                 // Most choices close the menu; editing a group's name or color keeps it open.
-                let closes = !matches!(a.as_str(), "group_set" | "profile_add" | "profile_remove" | "ts_close" | "zoom_in" | "zoom_out" | "zoom_reset" | "perm_set" | "container_rule" | "sb_set" | "ai_res");
+                let closes = !matches!(a.as_str(), "group_set" | "profile_add" | "profile_remove" | "ts_close" | "zoom_in" | "zoom_out" | "zoom_reset" | "perm_set" | "container_rule" | "sb_set" | "ai_res" | "nf_set");
                 if closes {
                     self.hide_popup();
                 }
@@ -3927,6 +3930,10 @@ impl App {
                     "yt_premium" => self.set_youtube_premium(msg.get("on").and_then(Value::as_bool).unwrap_or(false)),
                     // The Netflix chip's menu: skip ads, skip intros, answer "Are you still watching?".
                     "nf_set" => self.set_netflix(&msg),
+                    "nf_restart" => {
+                        self.restart = true;
+                        self.quit = true;
+                    }
                     // Glass: the wallpaper layer has loaded and wants to know where it is.
                     "glass_ready" => self.position_glass_backdrop(),
                     // SponsorBlock on/off and which kinds of segment to skip (YouTube chip menu).
@@ -5127,6 +5134,8 @@ impl App {
             if let Some(v) = msg.get("ads").and_then(Value::as_bool) { st.settings.netflix_skip_ads = v; }
             if let Some(v) = msg.get("intros").and_then(Value::as_bool) { st.settings.netflix_skip_intros = v; }
             if let Some(v) = msg.get("still").and_then(Value::as_bool) { st.settings.netflix_still_watching = v; }
+            // The GPU crash fix is a start-up switch of the engine: it takes effect after a restart.
+            if let Some(v) = msg.get("gpuFix").and_then(Value::as_bool) { st.settings.drm_gpu_fix = Some(v); }
             st.save_settings();
             netflix_settings_js(&st.settings)
         };

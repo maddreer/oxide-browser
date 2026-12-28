@@ -1778,6 +1778,27 @@ fn process_running(names: &[&str]) -> bool {
     }
 }
 
+/// The graphics cards Windows has a driver for: name and driver version (from the display class in the registry).
+pub fn display_adapters() -> Vec<(String, String)> {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    let read = |key: &HSTRING, value: PCWSTR| -> Option<String> {
+        let mut buf = [0u16; 260];
+        let mut size = (buf.len() * 2) as u32;
+        let r = unsafe {
+            RegGetValueW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), value, RRF_RT_REG_SZ, None,
+                Some(buf.as_mut_ptr() as *mut _), Some(&mut size))
+        };
+        r.is_ok().then(|| String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(0)]))
+    };
+    (0..16)
+        .filter_map(|i| {
+            let key = HSTRING::from(format!("SYSTEM\\CurrentControlSet\\Control\\Class\\{{4d36e968-e325-11ce-bfc1-08002be10318}}\\{i:04}"));
+            Some((read(&key, w!("DriverDesc"))?, read(&key, w!("DriverVersion")).unwrap_or_default()))
+        })
+        .collect()
+}
+
 /// Steam's game libraries (Steam's own folder, and the others listed in its libraryfolders.vdf).
 fn steam_libraries() -> Vec<std::path::PathBuf> {
     use windows::core::w;
