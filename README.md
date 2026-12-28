@@ -87,6 +87,8 @@ unknown publisher because the installer isn't code-signed.
   graphics card (PlayReady) can turn the screen black or crash the driver. This starts the engine without PlayReady
   and hardware decryption, so Netflix and others use Widevine instead (up to 1080p or lower, no 4K). On by default on
   GeForce RTX 50 cards; switch it in Settings under Experimental or in the Netflix chip's menu, which also show the driver version.
+- **Video on the processor**: Settings > Experimental can switch off the graphics card's video decoding, for drivers that
+  still crash on video. Off by default.
 - **Netflix helper** (for the ads plan): a Netflix chip appears next to the address bar on Netflix. While Netflix's
   ad countdown shows, Oxide plays the ad muted, hidden and at 3× speed (ads are part of Netflix's video stream, so
   they can't be blocked outright), then puts sound, speed and picture back. It also closes the ad shown when you

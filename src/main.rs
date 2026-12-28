@@ -4775,6 +4775,14 @@ impl App {
                 }
                 self.reload_internal_pages("settings");
             }
+            "set_cpu_video" => {
+                {
+                    let mut st = store.lock().unwrap();
+                    st.settings.cpu_video = msg.get("on").and_then(Value::as_bool).unwrap_or(false);
+                    st.save_settings();
+                }
+                self.reload_internal_pages("settings");
+            }
             "set_drm_fix" => {
                 {
                     let mut st = store.lock().unwrap();
@@ -5797,6 +5805,17 @@ fn main() -> wry::Result<()> {
         let _ = fs::write(&readme, EXTENSIONS_README);
     }
 
+    // Which version and video switches this run has (to match against a crash later).
+    {
+        let s = Store::load(&data_dir).settings;
+        let cards = network::nvidia_cards().iter().map(|(n, v)| format!("{n} (driver {v})")).collect::<Vec<_>>().join(", ");
+        builtin::log(&data_dir, &format!(
+            "Oxide {} started; GPU crash fix {}, video decoded on the {}; {cards}",
+            env!("CARGO_PKG_VERSION"),
+            if network::drm_gpu_fix(&s) { "on" } else { "off" },
+            if s.cpu_video { "processor" } else { "graphics card" },
+        ));
+    }
     let shared = Arc::new(Shared {
         store: Arc::new(Mutex::new(Store::load(&data_dir))),
         extensions: Arc::new(Mutex::new(Vec::new())),

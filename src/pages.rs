@@ -572,6 +572,10 @@ fn settings(ctx: &PageContext) -> String {
   <p class="muted">For screens going black or the graphics driver crashing during Netflix. Video is decrypted outside the
      graphics card (Widevine instead of PlayReady), so Netflix may top out at 1080p or lower, without 4K. On by default
      on GeForce RTX 50 cards. Takes effect after restarting Oxide.{nv_driver}</p>
+  <label style="display:block; margin-top:14px"><input type="checkbox" id="cpuvideo" {cpu_video}> Decode video on the processor, not the graphics card</label>
+  <p class="muted">The next step if video still crashes the graphics driver with the fix above on. For every site; uses more
+     processor and power, and 4K or 60 fps video may stutter on slower PCs. Off by default. Takes effect after
+     restarting Oxide.</p>
   {drm_restart}
 </div>
 <h2>On startup</h2>
@@ -742,6 +746,7 @@ fn settings(ctx: &PageContext) -> String {
         wideglide = if s.wideglide { "checked" } else { "" },
         ai_motion = if s.ai_motion { "checked" } else { "" },
         drm_fix = if crate::network::drm_gpu_fix(s) { "checked" } else { "" },
+        cpu_video = if s.cpu_video { "checked" } else { "" },
         nv_driver = crate::network::nvidia_cards()
             .first()
             .map(|(name, v)| format!("<br>Your card: {}, driver {}.", escape(name), escape(v)))
@@ -757,6 +762,7 @@ document.getElementById('ab').addEventListener('change', e => act('set_adblock',
 document.getElementById('autoplay').addEventListener('change', e => act('set_autoplay', {on: e.target.checked}));
 document.getElementById('wideglide').addEventListener('change', e => act('set_wideglide', {on: e.target.checked}));
 document.getElementById('drmfix').addEventListener('change', e => act('set_drm_fix', {on: e.target.checked}));
+document.getElementById('cpuvideo').addEventListener('change', e => act('set_cpu_video', {on: e.target.checked}));
 document.getElementById('aimotion').addEventListener('change', e => act('set_ai_motion', {on: e.target.checked}));
 (function aiState() {
   const el = document.getElementById('aistate');

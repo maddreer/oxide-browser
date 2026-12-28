@@ -81,6 +81,9 @@ pub fn browser_args(s: &Settings) -> String {
         // No PlayReady and no decryption inside the graphics card: Netflix and others use Widevine instead.
         args.push_str(",HardwareSecureDecryption,EdgePlayReadyDrmWin10");
     }
+    if s.cpu_video {
+        args.push_str(" --disable-accelerated-video-decode");
+    }
     match s.proxy_mode.as_str() {
         "direct" => args.push_str(" --no-proxy-server"),
         "manual" if proxy_active(s) => {
@@ -125,6 +128,12 @@ mod tests {
         assert!(a.starts_with("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,HardwareSecureDecryption,EdgePlayReadyDrmWin10 "), "{a}");
         assert_eq!(a.matches("--disable-features").count(), 1);
         assert!(!browser_args(&Settings { drm_gpu_fix: Some(false), ..Settings::default() }).contains("PlayReady"));
+    }
+
+    #[test]
+    fn cpu_video_switch() {
+        assert!(browser_args(&Settings { cpu_video: true, ..Settings::default() }).contains(" --disable-accelerated-video-decode"));
+        assert!(!browser_args(&Settings::default()).contains("video-decode"));
     }
 
     #[test]
